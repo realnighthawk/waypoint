@@ -2,18 +2,18 @@
 //! router, and on the control stream says who it is and what it serves, says when something agents see changed, and hands over the
 //! outbox a batch at a time, forgetting a batch only once Tower has committed it. Reconnects with backoff.
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use anyhow::{Context, bail};
-use axum::Router;
-use common::link::{self, Declaration, Down, Frames, HELLO_TIMEOUT, Up};
+use axum::{Router, http::StatusCode};
+use common::link::{self, Declaration, Down, Frames, HELLO_TIMEOUT, NotTaken, Up};
 use common::tls::NotTheTower;
 use futures_util::StreamExt;
 use hyper_util::{rt::TokioIo, service::TowerToHyperService};
 use tokio::task::JoinHandle;
 use tokio_yamux::StreamHandle;
 
-use crate::{api::AppState, events, store::Db};
+use crate::{api::AppState, events, login::Login, oauth::NotSignedIn, store::Db};
 
 const RETRY_MIN: Duration = Duration::from_secs(1);
 const RETRY_MAX: Duration = Duration::from_secs(60);
@@ -48,7 +48,14 @@ pub async fn trust_anew(state: &AppState) -> sqlx::Result<()> {
 pub struct Device {
     pub id: String,
     pub kind: Option<String>,
+    /// How its person signs in to Tower, for a device that can show them a browser. One without is known by its network.
+    pub login: Option<Arc<Login>>,
 }
+
+/// Tower knows its devices by their person's sign-in, and this one has none.
+#[derive(Debug, thiserror::Error)]
+#[error("sign in to link this device")]
+pub struct SignedOut;
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub enum Linked {
@@ -59,6 +66,8 @@ pub enum Linked {
     No(String),
     /// Another Tower answered than the one this device knows. The person may say to trust it (`trust`).
     NotTheTower,
+    /// The person must sign in first (`login`).
+    SignedOut,
 }
 
 /// Holds the link to Tower at `tower` (its base URL), dialed with `client`, as `device`, serving Tower's requests with `router`, until aborted.
@@ -70,7 +79,13 @@ pub fn spawn(state: AppState, router: Router, client: reqwest::Client, device: D
             let ended = ended.unwrap_err();
             let why = format!("{ended:#}");
             tracing::warn!(error = why, retry_in = ?retry, "link to Tower down");
-            state.signals.linked.send_replace(if ended.is::<NotTheTower>() { Linked::NotTheTower } else { Linked::No(why) });
+            state.signals.linked.send_replace(if ended.is::<NotTheTower>() {
+                Linked::NotTheTower
+            } else if ended.is::<SignedOut>() {
+                Linked::SignedOut
+            } else {
+                Linked::No(why)
+            });
             tokio::select! {
                 () = tokio::time::sleep(retry) => {}
                 () = state.signals.dial.notified() => retry = RETRY_MIN,
@@ -92,8 +107,22 @@ async fn session(
     let known: Option<Vec<u8>> =
         sqlx::query_scalar("SELECT fingerprint FROM towers WHERE url = $1").bind(tower).fetch_optional(&state.db).await?;
     let known = known.map(|k| k.try_into().map_err(|_| anyhow::anyhow!("the known Tower's fingerprint is damaged"))).transpose()?;
-    let (mut link, found) =
-        tokio::time::timeout(HELLO_TIMEOUT, link::dial(client, tower, known)).await.context("Tower did not answer")??;
+    let (token, key) = match &device.login {
+        Some(login) => match login.token().await {
+            Ok(token) => (token, login.key().await?),
+            Err(NotSignedIn::NeedsSignIn) => return Err(SignedOut.into()),
+            Err(NotSignedIn::Failed(e)) => return Err(e.context("renewing your sign-in")),
+        },
+        None => (None, None),
+    };
+    let dialed =
+        tokio::time::timeout(HELLO_TIMEOUT, link::dial(client, tower, token.as_deref(), known)).await.context("Tower did not answer")?;
+    let (mut link, found) = dialed.map_err(|e| match (e.downcast_ref::<NotTaken>().map(|n| n.status), &token) {
+        (Some(StatusCode::UNAUTHORIZED), None) => SignedOut.into(),
+        (Some(StatusCode::UNAUTHORIZED), Some(_)) => e.context("Tower did not accept your sign-in"),
+        (Some(StatusCode::NOT_FOUND), Some(_)) => e.context("there is no Tower for your account yet; a new account's takes a few minutes"),
+        _ => e,
+    })?;
     let mut control = link.control();
     // Driving the link carries every stream; the streams Tower opens are its requests.
     let serve = async {
@@ -104,10 +133,16 @@ async fn session(
     };
     let talk = async {
         let mut frames = Frames::new(control.open_stream().await?);
-        frames.send(&Up::Hello { device: device.id.clone(), kind: device.kind.clone() }).await?;
+        frames.send(&Up::Hello { device: device.id.clone(), kind: device.kind.clone(), key }).await?;
         match tokio::time::timeout(HELLO_TIMEOUT, frames.next()).await.context("Tower did not answer hello")?? {
             Down::Welcome => {}
-            Down::Refused { reason } => bail!("Tower refused the link: {reason}"),
+            Down::Refused { removed: true, .. } => {
+                if let Some(login) = &device.login {
+                    login.removed().await?;
+                }
+                return Err(SignedOut.into());
+            }
+            Down::Refused { reason, .. } => bail!("Tower refused the link: {reason}"),
             other => bail!("Tower answered {other:?} to hello"),
         }
         *retry = RETRY_MIN;
@@ -179,7 +214,7 @@ async fn talk(state: &AppState, frames: &mut Frames) -> anyhow::Result<()> {
                     let (_, ids) = in_flight.take().expect("checked");
                     events::delivered(&state.db, &ids).await?;
                 }
-                Down::Refused { reason } => bail!("Tower dropped the link: {reason}"),
+                Down::Refused { reason, .. } => bail!("Tower dropped the link: {reason}"),
                 other => bail!("Tower sent {other:?} out of turn"),
             },
         }

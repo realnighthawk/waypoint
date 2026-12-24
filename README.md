@@ -42,13 +42,14 @@ A Mac joins with its own app ([`apps/macos`](apps/macos)), which offers its Cale
 ## Build
 
 Rust stable, one Cargo workspace: `cargo test`. The tests that start a Tower need Docker, for its Postgres. The Mac app: `apps/macos/build.sh`, with Xcode 26
-and `xcodegen`. It is signed for this Mac only unless `WAYPOINT_TEAM` names your Apple developer team (or the file `apps/macos/team` does).
+and `xcodegen`. It is signed for this Mac only unless `WAYPOINT_TEAM` names your Apple developer team (or the file `apps/macos/team` does). `WAYPOINT_HUB` (or the
+file `apps/macos/hub`) is where its people sign in; without one, each names their own Tower.
 
 ## Run
 
 Tower needs a Postgres (`TOWER_DATABASE_URL`) and listens on 8100. A Pilot keeps its own data in SQLite, and is told where Tower is
 (`PILOT_TOWER_URL`) and what this device is called (`PILOT_DEVICE_ID`). It dials Tower, so a device needs no open port, only a way to reach it: the
-same network, a VPN, or a tunnel. Every setting is described in `crates/tower/src/config.rs` and `crates/pilot-server/src/config.rs`.
+same network, a VPN, or a tunnel. A Mac can also link from anywhere by its person's sign-in ([Clerk](docs/adapters/clerk.md#devices-that-sign-in)). Every setting is described in `crates/tower/src/config.rs` and `crates/pilot-server/src/config.rs`.
 
 Before Tower can be reached by anyone else, turn on a caller-identity adapter: without one it serves whoever reaches it.
 

@@ -31,6 +31,9 @@ async fn main() -> anyhow::Result<()> {
             let accepts =
                 config.clerk_accepts.filter(|a| !a.is_empty()).context("TOWER_CLERK_ACCEPTS is required with TOWER_CLERK_ISSUER")?;
             let mut identities: Vec<Arc<dyn CallerIdentity>> = vec![Arc::new(Clerk::new(&issuer, accepts.clone(), config.clerk_audience)?)];
+            if let Some(audience) = config.clerk_device_audience.filter(|a| !a.is_empty()) {
+                tower.logins = Some(Arc::new(Clerk::new(&issuer, accepts.clone(), Some(audience))?));
+            }
             let workloads: Vec<String> = config.kubernetes_accepts.split(',').filter(|w| !w.is_empty()).map(Into::into).collect();
             if !workloads.is_empty() {
                 identities.push(Arc::new(Kubernetes::in_cluster(workloads, accepts)?));

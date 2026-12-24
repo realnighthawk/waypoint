@@ -10,16 +10,7 @@ struct Panel: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             StatusHeader(status: device.shown, name: device.inUse.first?.sentence ?? device.name)
-            VStack(spacing: 0) {
-                ForEach(device.capabilities, id: \.name) { capability in
-                    if capability.name != device.capabilities.first?.name { Divider().padding(.leading, 48) }
-                    CapabilityRow(title: capability.title, symbol: capability.symbol, allowed: device.allowed.contains(capability.name)) { await device.allow(capability) }
-                        .contextMenu {
-                            if let ours = capability as? any Forbiddable, device.allowed.contains(ours.name) { Button("Don’t Allow") { device.forbid(ours) } }
-                        }
-                }
-            }
-            .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 12))
+            if device.status == .signedOut { SignInButton().controlSize(.large) } else { CapabilityList(device: device) }
             controls
         }
         .padding(16)
@@ -33,7 +24,7 @@ struct Panel: View {
     private var controls: some View {
         GlassEffectContainer(spacing: 8) {
             HStack(spacing: 8) {
-                if device.running, device.status != .linked {
+                if device.running, device.status != .linked, device.status != .signedOut {
                     Button("Try now", systemImage: "arrow.clockwise") { device.dial() }
                         .labelStyle(.iconOnly)
                         .help("Try Tower again now")
@@ -58,6 +49,26 @@ struct Panel: View {
             }
             .buttonStyle(.glass)
         }
+    }
+}
+
+/// What agents may use on this Mac, each with its permission.
+struct CapabilityList: View {
+    let device: Device
+    /// Says what each is for, where there is room.
+    var explained = false
+
+    var body: some View {
+        VStack(spacing: 0) {
+            ForEach(device.capabilities, id: \.name) { capability in
+                if capability.name != device.capabilities.first?.name { Divider().padding(.leading, 48) }
+                CapabilityRow(title: capability.title, summary: explained ? capability.summary : nil, symbol: capability.symbol, allowed: device.allowed.contains(capability.name)) { await device.allow(capability) }
+                    .contextMenu {
+                        if let ours = capability as? any Forbiddable, device.allowed.contains(ours.name) { Button("Don’t Allow") { device.forbid(ours) } }
+                    }
+            }
+        }
+        .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 12))
     }
 }
 
@@ -102,6 +113,7 @@ struct StatusHeader: View {
 
 struct CapabilityRow: View {
     let title: String
+    var summary: String?
     let symbol: String
     let allowed: Bool
     let allow: () async -> Void
@@ -109,12 +121,15 @@ struct CapabilityRow: View {
     var body: some View {
         HStack(spacing: 12) {
             Image(systemName: symbol).frame(width: 20).foregroundStyle(.secondary).accessibilityHidden(true)
-            Text(title)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(title)
+                if let summary { Text(summary).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
+            }
             Spacer()
             if allowed {
                 Label("Allowed", systemImage: "checkmark").font(.callout).foregroundStyle(.secondary)
             } else {
-                Button("Allow…") { Task { await allow() } }.buttonStyle(.glassProminent).controlSize(.small)
+                Button("Allow…") { Task { await allow() } }.buttonStyle(.glass).controlSize(.small).accessibilityLabel("Allow \(title)")
             }
         }
         .frame(minHeight: 24)

@@ -11,6 +11,7 @@ publish.workspace = true
 rmcp = { workspace = true, features = ["client", "transport-streamable-http-client-reqwest", "reqwest", "auth"] }
 reqwest.workspace = true
 http.workspace = true
+bytes.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -27,6 +28,7 @@ futures-util.workspace = true
 tracing.workspace = true
 anyhow.workspace = true
 tokio-util.workspace = true
+tokio-tungstenite.workspace = true
 
 [features]
 # An MCP engine to test against, for this crate's tests and Tower's and Pilot's.

@@ -1,21 +1,30 @@
 //! The link: the one connection a device holds to its Tower. The device dials it, so nothing ever connects in to a device, and
 //! everything between them travels over it.
 //!
-//! It is an HTTP upgrade on Tower's port, inside TLS with Tower's own key (`tls`), split into streams by yamux (`tokio-yamux`), whose keepalive also finds a dead link. The
-//! device opens the first stream and talks the control frames below on it, one JSON object per line. Tower opens a stream for every
+//! It is a WebSocket on Tower's port, which passes any proxy on the way. Its messages carry TLS with Tower's own key (`tls`), split into streams by
+//! yamux (`tokio-yamux`), whose keepalive also finds a dead link. The device opens the first stream and talks the control frames below on it, one JSON object per line. Tower opens a stream for every
 //! request it sends the device, and speaks plain HTTP/1.1 on it, so Pilot serves those with its ordinary router.
 //!
 //! From Zenoh, and only this: the open link is the device's liveliness, and what it declares (names only) lives as long as the link.
 
 use std::time::Duration;
 
+use anyhow::Context;
 use axum::body::Body;
-use futures_util::{SinkExt, StreamExt};
+use bytes::Bytes;
+use futures_util::{Sink, SinkExt, Stream, StreamExt, future};
 use http::{Request, Response, header};
 use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio_util::codec::{Framed, LinesCodec};
+use tokio_tungstenite::{
+    WebSocketStream,
+    tungstenite::{Message, handshake::client::generate_key, protocol::Role},
+};
+use tokio_util::{
+    codec::{Framed, LinesCodec},
+    io::{CopyToBytes, SinkWriter, StreamReader},
+};
 use tokio_yamux::{Config, Control, Session, StreamHandle};
 
 use crate::{
@@ -25,9 +34,12 @@ use crate::{
 
 /// Where a device opens its link on Tower.
 pub const LINK_PATH: &str = "/device/link";
-/// The protocol named in the `Upgrade` header: the link inside TLS (`tls`).
+/// Beside it, for a Tower that devices sign in to: the app as an OAuth client (a client ID metadata document), which whoever fronts Tower serves.
+pub const CLIENT_PATH: &str = "/device/client.json";
+/// The WebSocket's subprotocol: the link inside TLS (`tls`), in binary messages.
 pub const PROTOCOL: &str = "waypoint-link-tls";
-/// The link without TLS. Tower still takes it from a device on an older version; no device asks for it any more, whatever answers.
+/// The link without TLS, straight on an `Upgrade` of this name, as `PROTOCOL` once was too. Tower still takes both from a device on an older
+/// version; no device asks for them any more, whatever answers.
 pub const OLD_PROTOCOL: &str = "waypoint-link";
 /// How long the first exchange may take.
 pub const HELLO_TIMEOUT: Duration = Duration::from_secs(30);
@@ -60,6 +72,9 @@ pub enum Up {
         /// What it is (`mac`), for a flavour that knows. One that does not leaves Tower with what it had.
         #[serde(default)]
         kind: Option<String>,
+        /// Which of the person's installs it is, if Tower knows it by their sign-in: a secret of its own.
+        #[serde(default)]
+        key: Option<String>,
     },
     Declare(Declaration),
     /// Something agents see (tools, a connection's status) may have changed; Tower asks the device again when it needs to.
@@ -78,7 +93,12 @@ pub enum Down {
     /// The link is accepted.
     Welcome,
     /// The link is refused, and why. Tower closes it.
-    Refused { reason: String },
+    Refused {
+        reason: String,
+        /// The person removed this device. It signs itself out, and does not try again.
+        #[serde(default)]
+        removed: bool,
+    },
     /// Tower has committed the batch; the device may forget it.
     Committed { batch: u64 },
 }
@@ -102,16 +122,58 @@ impl Frames {
     }
 }
 
-/// The device's side: dials Tower, upgrades the request into the link, and refuses a Tower other than the `known` one. Gives the Tower it found.
+/// What the bytes of a link travel in.
+pub trait Io: AsyncRead + AsyncWrite + Send + Unpin {}
+impl<T: AsyncRead + AsyncWrite + Send + Unpin> Io for T {}
+
+/// The bytes a WebSocket's binary messages carry, whichever library's it is: `wrap` and `open` make and read its messages.
+pub fn over_socket<S, M, E>(socket: S, wrap: fn(Bytes) -> M, open: fn(M) -> Option<Bytes>) -> Box<dyn Io>
+where
+    S: Stream<Item = Result<M, E>> + Sink<M, Error = E> + Send + 'static,
+    M: Send + 'static,
+    E: std::error::Error + Send + Sync + 'static,
+{
+    let (send, receive) = socket.split();
+    let receive = receive.filter_map(move |m| future::ready(m.map(open).map_err(std::io::Error::other).transpose()));
+    let send = send.sink_map_err(std::io::Error::other).with(move |bytes| future::ok::<_, std::io::Error>(wrap(bytes)));
+    Box::new(tokio::io::join(StreamReader::new(receive), SinkWriter::new(CopyToBytes::new(send))))
+}
+
+/// Why Tower, or what is in front of it, did not take a link.
+#[derive(Debug, thiserror::Error)]
+#[error("{url} answered {status}")]
+pub struct NotTaken {
+    pub url: String,
+    pub status: http::StatusCode,
+}
+
+/// The device's side: dials Tower, with `token` if the person signed in there, and refuses a Tower other than the `known` one. Gives the Tower it
+/// found. `client` must speak HTTP/1.1, the only one with upgrades.
 pub async fn dial(
     client: &reqwest::Client,
     tower: &str,
+    token: Option<&str>,
     known: Option<Fingerprint>,
-) -> anyhow::Result<(Session<DialedStream<reqwest::Upgraded>>, Fingerprint)> {
+) -> anyhow::Result<(Session<DialedStream<Box<dyn Io>>>, Fingerprint)> {
     let url = format!("{}{LINK_PATH}", tower.trim_end_matches('/'));
-    let answer = client.get(&url).header(header::CONNECTION, "upgrade").header(header::UPGRADE, PROTOCOL).send().await?;
-    anyhow::ensure!(answer.status() == http::StatusCode::SWITCHING_PROTOCOLS, "{url} answered {} instead of switching", answer.status());
-    let (stream, found) = tls::connect(answer.upgrade().await?, known).await?;
+    let mut request = client
+        .get(&url)
+        .header(header::CONNECTION, "upgrade")
+        .header(header::UPGRADE, "websocket")
+        .header(header::SEC_WEBSOCKET_VERSION, "13")
+        .header(header::SEC_WEBSOCKET_KEY, generate_key())
+        .header(header::SEC_WEBSOCKET_PROTOCOL, PROTOCOL);
+    if let Some(token) = token {
+        request = request.bearer_auth(token);
+    }
+    let answer = request.send().await?;
+    if answer.status() != http::StatusCode::SWITCHING_PROTOCOLS {
+        return Err(NotTaken { url, status: answer.status() }.into());
+    }
+    let upgraded = answer.upgrade().await.context("opening the WebSocket")?;
+    let socket = WebSocketStream::from_raw_socket(upgraded, Role::Client, None).await;
+    let io = over_socket(socket, Message::Binary, |m| if let Message::Binary(bytes) = m { Some(bytes) } else { None });
+    let (stream, found) = tls::connect(io, known).await?;
     Ok((Session::new_client(stream, config()), found))
 }
 

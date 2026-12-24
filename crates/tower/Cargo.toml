@@ -19,7 +19,8 @@ common.workspace = true
 rmcp = { workspace = true, features = ["server", "transport-streamable-http-server"] }
 anyhow.workspace = true
 async-trait.workspace = true
-axum.workspace = true
+axum = { workspace = true, features = ["ws"] }
+bytes.workspace = true
 figment.workspace = true
 futures-util.workspace = true
 http.workspace = true

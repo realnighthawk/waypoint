@@ -81,7 +81,7 @@ impl Config {
 
     /// The client the link dials Tower with.
     pub fn tower_client(&self) -> reqwest::Result<reqwest::Client> {
-        let client = reqwest::Client::builder();
+        let client = reqwest::Client::builder().http1_only();
         match &self.tower_proxy {
             Some(proxy) => client.proxy(reqwest::Proxy::all(proxy)?),
             None => client,

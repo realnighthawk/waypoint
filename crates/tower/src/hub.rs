@@ -184,13 +184,16 @@ async fn add_device(State(tower): State<Tower>, Path(id): Path<String>, Json(new
     }
 }
 
-/// Forgets a device. One still linked is listed again (and recorded) at its next link; take it off the network first.
+/// Forgets a device and ends its link. One that links by its network is listed again if it links again; take it off the network first.
 async fn forget_device(State(tower): State<Tower>, Path(id): Path<String>) -> Response {
     if id == "home" {
         return refuse(StatusCode::BAD_REQUEST, "the workspace's own device stays");
     }
     match records::forget(&tower.db, &id).await {
-        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(true) => {
+            tower.devices.close(&id).await;
+            StatusCode::NO_CONTENT.into_response()
+        }
         Ok(false) => refuse(StatusCode::NOT_FOUND, format!("no device {id:?}")),
         Err(e) => refuse(StatusCode::INTERNAL_SERVER_ERROR, format!("forgetting the device: {e}")),
     }

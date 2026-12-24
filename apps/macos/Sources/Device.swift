@@ -1,4 +1,5 @@
 import AppKit
+import AuthenticationServices
 import Foundation
 import Network
 import Observation
@@ -7,9 +8,16 @@ import SwiftUI
 /// This Mac as a Waypoint device: its settings, its Pilot while running, and what it may do.
 @MainActor @Observable
 final class Device {
-    var towerURL = UserDefaults.standard.string(forKey: "tower") ?? "" { didSet { UserDefaults.standard.set(towerURL, forKey: "tower") } }
-    var name = UserDefaults.standard.string(forKey: "device") ?? "mac" { didSet { UserDefaults.standard.set(name, forKey: "device") } }
+    /// The address of the person's own Tower, if they run one; without it, this Mac goes by their account, at `hub`.
+    var ownTower = UserDefaults.standard.string(forKey: "tower") ?? "" { didSet { UserDefaults.standard.set(ownTower, forKey: "tower") } }
+    var name = UserDefaults.standard.string(forKey: "device") ?? suggestedName { didSet { UserDefaults.standard.set(name, forKey: "device") } }
     private(set) var status = Status.off
+    /// Who is signed in, if Tower asks for that.
+    private(set) var account: String?
+    /// The person has been through the first window.
+    var welcomed = UserDefaults.standard.bool(forKey: "welcomed") { didSet { UserDefaults.standard.set(welcomed, forKey: "welcomed") } }
+    /// Nothing can work before the person signs in, or names a Tower of their own.
+    var needsSignIn: Bool { status == .signedOut || status == .off }
     /// The person's stop: nothing runs here until they resume, also after the app is opened again.
     var stopped = UserDefaults.standard.bool(forKey: "stopped") {
         didSet {
@@ -27,14 +35,14 @@ final class Device {
     private(set) var allowed: Set<String> = []
     let capabilities: [any OnDevice] = [CalendarCapability(), RemindersCapability(), ShortcutsCapability(), NotesCapability(), ChromeCapability(), InterfaceCapability()]
     var running: Bool { pilot != nil }
-    var canStart: Bool { Self.usable(tower: towerURL, name: name) }
+    private var tower: String { ownTower.isEmpty ? Self.hub ?? "" : ownTower }
 
     @ObservationIgnored private var pilot: Pilot?
     @ObservationIgnored private let network = NWPathMonitor()
 
     init() {
         allowed = Set(capabilities.filter(\.allowed).map(\.name))
-        if canStart { start() }
+        if Self.usable(tower: tower), Self.usable(name: name) { start() }
         // Back on a network, or awake: Tower may be reachable now, and the next retry could be a minute away.
         network.pathUpdateHandler = { [weak self] path in
             guard path.status == .satisfied else { return }
@@ -60,18 +68,44 @@ final class Device {
 
     func start() {
         // The old one lets go of its link first, or Tower would refuse this one as already linked.
-        (pilot, status, inUse) = (nil, .connecting, [])
+        (pilot, status, inUse, account) = (nil, .connecting, [], nil)
         do {
             let folder = URL.applicationSupportDirectory.appending(path: "Waypoint", directoryHint: .isDirectory)
-            let settings = Settings(dataDir: folder.path(percentEncoded: false), secretKey: try SecretKey.load(), deviceId: name, kind: "mac", towerUrl: towerURL, stopped: stopped)
+            let settings = Settings(dataDir: folder.path(percentEncoded: false), secretKey: try SecretKey.load(), deviceId: name, kind: "mac", towerUrl: tower, signInRedirect: "\(Self.scheme):/signed-in", stopped: stopped)
             pilot = try Pilot.start(settings: settings, offers: capabilities.map { $0.offer(on: name) }, observer: PilotObserver { [weak self] state in
-                Task { @MainActor in self?.status = Status(state) }
+                Task { @MainActor in await self?.linkChanged(to: state) }
             } used: { [weak self] calls in
                 Task { @MainActor in self?.inUse = calls }
             })
         } catch {
             status = .failed(error.localizedDescription)
         }
+    }
+
+    private func linkChanged(to state: LinkState) async {
+        status = Status(state)
+        account = try? await pilot?.account()
+    }
+
+    func rename(to new: String) {
+        guard new != name else { return }
+        name = new
+        start()
+    }
+
+    /// Signs in through the person's browser. Closing it is an answer, not a problem.
+    func signIn(in browser: WebAuthenticationSession) async throws {
+        guard let pilot, let url = URL(string: try await pilot.signIn()) else { throw failed("Waypoint is not running") }
+        do {
+            let returned = try await browser.authenticate(using: url, callback: .customScheme(Self.scheme), additionalHeaderFields: [:])
+            try await pilot.finishSignIn(returned: returned.absoluteString)
+            status = .connecting
+        } catch ASWebAuthenticationSessionError.canceledLogin {} catch is CancellationError {}
+    }
+
+    func signOut() async throws {
+        try await pilot?.signOut()
+        start() // the open link goes with the old one
     }
 
     func allow(_ capability: any OnDevice) async {
@@ -97,8 +131,10 @@ final class Device {
 
 extension Device {
     enum Status: Equatable {
-        /// Not set up yet.
+        /// Not set up yet: no Tower is named.
         case off
+        /// Tower asks who this is.
+        case signedOut
         case connecting, linked
         /// Linked, and the person has stopped agents from using it.
         case stopped
@@ -115,12 +151,14 @@ extension Device {
             case .linked: self = .linked
             case .down(let reason): self = .down(reason)
             case .notTheTower: self = .notTheTower
+            case .signedOut: self = .signedOut
             }
         }
 
         var title: String {
             switch self {
             case .off: "Not set up"
+            case .signedOut: "Signed out"
             case .connecting: "Connecting"
             case .linked: "Connected"
             case .stopped: "Stopped"
@@ -133,6 +171,7 @@ extension Device {
         var detail: String? {
             switch self {
             case .off: "Add your Tower’s address in Settings."
+            case .signedOut: "Sign in, and your agents can use this Mac."
             case .connecting, .linked: nil
             case .stopped: "Agents can’t use this Mac."
             case .down(let reason), .failed(let reason): reason
@@ -143,6 +182,7 @@ extension Device {
         var symbol: String {
             switch self {
             case .off, .connecting: "point.3.connected.trianglepath.dotted"
+            case .signedOut: "person.crop.circle.badge.exclamationmark"
             case .linked: "point.3.filled.connected.trianglepath.dotted"
             case .stopped: "stop.circle"
             case .down, .failed, .notTheTower: "exclamationmark.triangle"
@@ -153,15 +193,32 @@ extension Device {
             switch self {
             case .off, .connecting: .secondary
             case .linked: .green
-            case .stopped, .down, .failed, .notTheTower: .orange
+            case .signedOut, .stopped, .down, .failed, .notTheTower: .orange
             }
         }
     }
 
-    /// Whether Pilot would take these: a web address, and a name Tower accepts.
-    nonisolated static func usable(tower: String, name: String) -> Bool {
+    /// Where this build's accounts are (build.sh). None: everyone who uses it names a Tower of their own.
+    nonisolated static let hub = (Bundle.main.object(forInfoDictionaryKey: "WaypointHub") as? String).flatMap { usable(tower: $0) ? $0 : nil }
+    /// The app's own, in which the browser returns the person after signing in.
+    nonisolated static let scheme = "org.nighthawklabs.waypoint"
+
+    /// Whether Pilot would dial it.
+    nonisolated static func usable(tower: String) -> Bool {
         guard let url = URL(string: tower.trimmingCharacters(in: .whitespaces)), ["http", "https"].contains(url.scheme) else { return false }
-        return url.host() != nil && usable(name: name)
+        return url.host() != nil
+    }
+
+    nonisolated static let nameRule = "Use lowercase letters, digits and hyphens."
+
+    /// This Mac's own name, as Tower takes one: “Ana’s MacBook Air” is `anas-macbook-air`.
+    nonisolated static var suggestedName: String { deviceName(from: Host.current().localizedName ?? "") }
+
+    nonisolated static func deviceName(from name: String) -> String {
+        let plain = name.folding(options: [.diacriticInsensitive, .caseInsensitive, .widthInsensitive], locale: Locale(identifier: "en_US"))
+        let words = plain.replacing(/['’]/, with: "").split { !($0.isASCII && ($0.isLetter || $0.isNumber)) }
+        let joined = String(words.joined(separator: "-").lowercased().prefix(40)).trimmingCharacters(in: ["-"])
+        return usable(name: joined) ? joined : "mac"
     }
 
     nonisolated static func usable(name: String) -> Bool {

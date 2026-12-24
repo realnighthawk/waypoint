@@ -19,6 +19,14 @@ struct WaypointApp: App {
             // Opened by the person, from the menu bar or by opening the app again; not each time the Mac starts.
             .defaultLaunchBehavior(.suppressed)
 
+        Window("Welcome to Waypoint", id: "welcome") { Welcome(device: device) }
+            .windowStyle(.hiddenTitleBar)
+            .windowResizability(.contentSize)
+            .windowBackgroundDragBehavior(.enabled)
+            .defaultPosition(.center)
+            .defaultLaunchBehavior(.suppressed) // opened by MenuBarIcon, the first time
+            .restorationBehavior(.disabled)
+
         SwiftUI.Settings { SettingsView(device: device) }
     }
 }
@@ -32,9 +40,18 @@ private struct MenuBarIcon: View {
         Label("Waypoint", systemImage: device.inUse.isEmpty ? device.shown.symbol : "bolt.horizontal.circle.fill")
             .labelStyle(.iconOnly)
             .onReceive(NotificationCenter.default.publisher(for: AppDelegate.reopened)) { _ in
-                openWindow(id: "main")
-                NSApplication.shared.activate()
+                open(device.welcomed || !device.needsSignIn ? "main" : "welcome")
             }
+            .onChange(of: device.needsSignIn, initial: true) { _, needed in
+                if needed, !device.welcomed { open("welcome") }
+            }
+    }
+}
+
+private extension MenuBarIcon {
+    func open(_ window: String) {
+        openWindow(id: window)
+        NSApplication.shared.activate()
     }
 }
 

@@ -33,11 +33,13 @@ pub struct Tower {
     pub key: common::tls::TowerKey,
     /// Names each caller. Without one, whoever reaches Tower is served.
     pub auth: Option<auth::Auth>,
+    /// Names the person a device's link is signed in as, for devices on no network that `peers` knows. Without one, no device signs in.
+    pub logins: Option<Arc<dyn auth::CallerIdentity>>,
 }
 
 impl Tower {
     pub fn new(db: PgPool, key: common::tls::TowerKey) -> Self {
-        Self { db, key, devices: Arc::default(), committed: Arc::new(watch::channel(()).0), peers: None, auth: None }
+        Self { db, key, devices: Arc::default(), committed: Arc::new(watch::channel(()).0), peers: None, auth: None, logins: None }
     }
 }
 
@@ -50,7 +52,7 @@ pub fn router(tower: Tower) -> Router {
         .merge(auth::routes())
         .route_service("/hub/mcp", mcp::service(tower.clone()))
         .route_layer(middleware::from_fn_with_state(tower.clone(), auth::check))
-        // Below here nobody is asked who they are: devices are known by their node (`peer`), and the open routes carry no token by design.
+        // Below here nobody is asked who they are: devices are known by their node (`peer`) or their person's sign-in (`logins`), which `link` asks for, and the open routes carry no token by design.
         .merge(hub::open_routes())
         .route("/healthz", get(|| async { "ok" }))
         .route(common::link::LINK_PATH, get(link::accept))

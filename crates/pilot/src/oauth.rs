@@ -85,18 +85,26 @@ impl SignIn {
         Ok(Plan { url: target.url, grant, scopes: scopes.split_whitespace().map(str::to_owned).collect(), redirect_uri, secrets })
     }
 
-    /// A manager for one connection's provider, its metadata resolved. The flag says whether the provider accepts a client named by the
+    /// A manager for the provider that `url` says to sign in with, its metadata resolved. The flag says whether the provider accepts a client named by the
     /// address of its metadata document (CIMD).
-    async fn provider(&self, connection: &str, url: &str) -> Result<(AuthorizationManager, bool), AuthError> {
+    pub(crate) async fn provider(
+        &self,
+        url: &str,
+        tokens: impl CredentialStore + 'static,
+    ) -> Result<(AuthorizationManager, bool), AuthError> {
         // Engines live on private addresses; every URL here was registered by whoever runs the device.
         let mut manager = AuthorizationManager::new_allowing_private_addresses(url).await?;
-        manager.set_credential_store(Tokens { db: self.db.clone(), sealer: self.sealer.clone(), connection: connection.to_owned() });
+        manager.set_credential_store(tokens);
         manager.set_state_store(States { db: self.db.clone(), sealer: self.sealer.clone() });
         let metadata = manager.resolve_metadata().await?.metadata;
         let accepts_document =
             metadata.additional_fields.get("client_id_metadata_document_supported").and_then(Value::as_bool) == Some(true);
         manager.set_metadata(metadata);
         Ok((manager, accepts_document))
+    }
+
+    fn tokens(&self, connection: &str) -> Tokens {
+        Tokens { db: self.db.clone(), sealer: self.sealer.clone(), connection: connection.to_owned() }
     }
 
     /// The client to sign in as, registering one when needed. The second value is its secret, if it has one.
@@ -146,7 +154,7 @@ impl SignIn {
         if plan.grant == Grant::ClientCredentials {
             return Err(ApiError::BadRequest(format!("{connection:?} is a machine client and signs itself in")));
         }
-        let (mut manager, accepts_document) = self.provider(connection, &plan.url).await.map_err(provider)?;
+        let (mut manager, accepts_document) = self.provider(&plan.url, self.tokens(connection)).await.map_err(provider)?;
         let (id, secret) = self.client(connection, &mut plan, &mut manager, accepts_document).await?;
         let mut request =
             AuthorizationRequest::new(plan.redirect_uri.clone()).with_preregistered_client(id).with_scopes(plan.scopes.clone());
@@ -162,7 +170,7 @@ impl SignIn {
         let plan = self.plan(connection).await?;
         let id =
             plan.secrets.client_id.clone().ok_or_else(|| ApiError::BadRequest(format!("no sign-in was started for {connection:?}")))?;
-        let (mut manager, _) = self.provider(connection, &plan.url).await.map_err(provider)?;
+        let (mut manager, _) = self.provider(&plan.url, self.tokens(connection)).await.map_err(provider)?;
         Self::configure(&mut manager, &plan, id, plan.secrets.client_secret.clone()).map_err(provider)?;
         manager.exchange_code_for_token_with_issuer(code, state, issuer).await.map_err(provider)?;
         Ok(())
@@ -171,7 +179,7 @@ impl SignIn {
     /// A manager holding a usable token for a link, refreshed when it is about to expire.
     pub async fn authorized(&self, connection: &str) -> Result<AuthorizationManager, NotSignedIn> {
         let plan = self.plan(connection).await.map_err(|e| anyhow::anyhow!("{e}"))?;
-        let (mut manager, _) = self.provider(connection, &plan.url).await.map_err(anyhow::Error::from)?;
+        let (mut manager, _) = self.provider(&plan.url, self.tokens(connection)).await.map_err(anyhow::Error::from)?;
         match plan.grant {
             Grant::AuthorizationCode => {
                 let Some(id) = plan.secrets.client_id.clone() else {
@@ -229,7 +237,7 @@ struct Tokens {
     connection: String,
 }
 
-fn store_error(e: impl std::fmt::Display) -> AuthError {
+pub(crate) fn store_error(e: impl std::fmt::Display) -> AuthError {
     AuthError::CredentialStoreError(e.to_string())
 }
 

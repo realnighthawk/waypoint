@@ -4,7 +4,7 @@ import Security
 /// The key that seals credentials Pilot stores, kept in this Mac's keychain and made the first time.
 enum SecretKey {
     private static var item: [CFString: Any] {
-        [kSecClass: kSecClassGenericPassword, kSecAttrService: "org.nighthawklabs.waypoint", kSecAttrAccount: "secret-key"]
+        [kSecClass: kSecClassGenericPassword, kSecAttrService: Bundle.main.bundleIdentifier ?? "org.nighthawklabs.waypoint", kSecAttrAccount: "secret-key"]
     }
 
     static func load() throws -> String {

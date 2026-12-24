@@ -4,54 +4,98 @@
 use std::{
     net::SocketAddr,
     sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
 };
 
 use anyhow::{Context, bail};
 use axum::{
-    extract::{ConnectInfo, Request, State},
-    http::{StatusCode, header},
+    extract::{ConnectInfo, FromRequest, Request, State, WebSocketUpgrade, ws::Message},
+    http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use common::{
     contract::check_connection_name,
-    link::{self, Down, Frames, HELLO_TIMEOUT, OLD_PROTOCOL, PROTOCOL, Up},
-    tls::AcceptedStream,
+    link::{self, Down, Frames, HELLO_TIMEOUT, Io, OLD_PROTOCOL, PROTOCOL, Up, over_socket},
 };
 use futures_util::StreamExt;
 use hyper_util::rt::TokioIo;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_yamux::Session;
 
-use crate::{Tower, events, records};
+use crate::{
+    Tower, events,
+    records::{self, Install},
+};
+
+/// How long a refused device may take to hear why.
+const LAST_WORDS: Duration = Duration::from_secs(5);
+
+/// What a link's device is known by.
+#[derive(Clone, Copy)]
+enum Via {
+    /// Its person's sign-in, for this Tower, checked. Which of their installs it is, it says itself.
+    SignIn,
+    /// The node it comes from, if Tower can tell nodes apart.
+    Node(Option<SocketAddr>),
+}
+
+/// A token is checked, whatever network it comes by. Without one, a device must be on a network Tower knows, or, where devices sign in, do that.
+async fn via(tower: &Tower, headers: &HeaderMap, from: Option<SocketAddr>) -> anyhow::Result<Via> {
+    match &tower.logins {
+        Some(logins) if headers.contains_key(header::AUTHORIZATION) => logins.identify(headers).await.map(|_| Via::SignIn),
+        Some(_) if tower.peers.is_none() => bail!("no sign-in"),
+        _ => Ok(Via::Node(from)),
+    }
+}
 
 pub async fn accept(State(tower): State<Tower>, request: Request) -> Response {
-    let asked = request.headers().get(header::UPGRADE).map(|v| v.as_bytes().to_ascii_lowercase()).unwrap_or_default();
-    let Some(protocol) = [PROTOCOL, OLD_PROTOCOL].into_iter().find(|p| p.as_bytes() == asked) else {
-        return (StatusCode::BAD_REQUEST, format!("a device link needs `Upgrade: {PROTOCOL}`")).into_response();
-    };
     let from = request.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0);
+    let headers = request.headers().clone();
+    let via = match via(&tower, &headers, from).await {
+        Ok(via) => via,
+        Err(why) => {
+            tracing::warn!(why = %format!("{why:#}"), "a device's sign-in was not accepted");
+            return (StatusCode::UNAUTHORIZED, [(header::WWW_AUTHENTICATE, "Bearer")], "sign in first").into_response();
+        }
+    };
+    let asked = headers.get(header::UPGRADE).map(|v| v.as_bytes().to_ascii_lowercase()).unwrap_or_default();
+    if asked == b"websocket" {
+        let socket = match WebSocketUpgrade::from_request(request, &()).await {
+            Ok(socket) => socket.protocols([PROTOCOL]),
+            Err(refused) => return refused.into_response(),
+        };
+        return socket.on_upgrade(async move |socket| {
+            let io = over_socket(socket, Message::Binary, |m| if let Message::Binary(bytes) = m { Some(bytes) } else { None });
+            ended(serve_secured(&tower, via, io).await);
+        });
+    }
+    let Some(protocol) = [PROTOCOL, OLD_PROTOCOL].into_iter().find(|p| p.as_bytes() == asked) else {
+        return (StatusCode::BAD_REQUEST, "a device link is a WebSocket").into_response();
+    };
     let upgrade = hyper::upgrade::on(request);
     tokio::spawn(async move {
-        let ended = match upgrade.await {
-            Ok(io) if protocol == OLD_PROTOCOL => serve(&tower, from, link::accepted(TokioIo::new(io))).await,
-            Ok(io) => match secured(&tower, TokioIo::new(io)).await {
-                Ok(stream) => serve(&tower, from, link::accepted(stream)).await,
-                Err(e) => Err(e.context("proving to a device that this is Tower")),
-            },
+        ended(match upgrade.await {
+            Ok(io) if protocol == OLD_PROTOCOL => serve(&tower, via, link::accepted(TokioIo::new(io))).await,
+            Ok(io) => serve_secured(&tower, via, Box::new(TokioIo::new(io))).await,
             Err(e) => Err(e.into()),
-        };
-        tracing::warn!(error = %format!("{:#}", ended.unwrap_err()), "device link ended");
+        });
     });
     ([(header::CONNECTION, "upgrade"), (header::UPGRADE, protocol)], StatusCode::SWITCHING_PROTOCOLS).into_response()
 }
 
-/// The connection inside TLS, with Tower's key.
-async fn secured<T: AsyncRead + AsyncWrite + Unpin>(tower: &Tower, io: T) -> anyhow::Result<AcceptedStream<T>> {
-    Ok(tokio::time::timeout(HELLO_TIMEOUT, tower.key.acceptor()?.accept(io)).await??)
+fn ended(link: anyhow::Result<()>) {
+    tracing::warn!(error = %format!("{:#}", link.unwrap_err()), "device link ended");
+}
+
+/// A link inside TLS, with Tower's key.
+async fn serve_secured(tower: &Tower, via: Via, io: Box<dyn Io>) -> anyhow::Result<()> {
+    let secured = tokio::time::timeout(HELLO_TIMEOUT, tower.key.acceptor()?.accept(io)).await;
+    let stream = secured.map_err(anyhow::Error::from).and_then(|s| Ok(s?)).context("proving to a device that this is Tower")?;
+    serve(tower, via, link::accepted(stream)).await
 }
 
 /// One device's link, until it ends. Returns only with why.
-async fn serve<T: AsyncRead + AsyncWrite + Unpin>(tower: &Tower, from: Option<SocketAddr>, mut session: Session<T>) -> anyhow::Result<()> {
+async fn serve<T: AsyncRead + AsyncWrite + Unpin>(tower: &Tower, via: Via, mut session: Session<T>) -> anyhow::Result<()> {
     static LINKS: AtomicU64 = AtomicU64::new(0);
     let link = LINKS.fetch_add(1, Ordering::Relaxed);
     let control = session.control();
@@ -67,16 +111,22 @@ async fn serve<T: AsyncRead + AsyncWrite + Unpin>(tower: &Tower, from: Option<So
         bail!("the link closed")
     };
     let talk = async {
-        let (device, kind) = match tokio::time::timeout(HELLO_TIMEOUT, frames.next()).await.context("no hello")?? {
-            Up::Hello { device, kind } => (device, kind.filter(|k| check_connection_name(k).is_ok())),
+        let (device, kind, key) = match tokio::time::timeout(HELLO_TIMEOUT, frames.next()).await.context("no hello")?? {
+            Up::Hello { device, kind, key } => (device, kind.filter(|k| check_connection_name(k).is_ok()), key),
             other => bail!("the first frame was {other:?}, not hello"),
         };
         let admitted = match check_connection_name(&device) {
-            Ok(()) => bind(tower, &device, from).await.and_then(|()| tower.devices.attach(&device, link, control)),
-            Err(e) => Err(e.to_string()),
+            Ok(()) => match via {
+                Via::Node(from) => bind(tower, &device, from).await,
+                Via::SignIn => bind_install(tower, &device, key.as_deref()).await,
+            },
+            Err(e) => Err(e.to_string().into()),
         };
-        if let Err(reason) = admitted {
-            frames.send(&Down::Refused { reason: reason.clone() }).await?;
+        let admitted = admitted.and_then(|()| Ok(tower.devices.attach(&device, link, control, matches!(via, Via::SignIn))?));
+        if let Err(Refusal { reason, removed }) = admitted {
+            frames.send(&Down::Refused { reason: reason.clone(), removed }).await?;
+            // The device hangs up once it has heard; hanging up first could cut the reason off.
+            let _ = tokio::time::timeout(LAST_WORDS, frames.next::<Up>()).await;
             bail!("refused {device:?}: {reason}");
         }
         tracing::info!(device, "device linked");
@@ -90,8 +140,36 @@ async fn serve<T: AsyncRead + AsyncWrite + Unpin>(tower: &Tower, from: Option<So
     }
 }
 
-/// Holds the device id to its node, if Tower can tell nodes apart. The reason is told to the peer; what went wrong here is only logged.
-async fn bind(tower: &Tower, device: &str, from: Option<SocketAddr>) -> Result<(), String> {
+/// Why a device is not admitted, told to it. What went wrong here is only logged.
+struct Refusal {
+    reason: String,
+    removed: bool,
+}
+
+impl<T: Into<String>> From<T> for Refusal {
+    fn from(reason: T) -> Self {
+        Self { reason: reason.into(), removed: false }
+    }
+}
+
+/// Holds the device id to the install that first linked as it.
+async fn bind_install(tower: &Tower, device: &str, key: Option<&str>) -> Result<(), Refusal> {
+    let key = key.filter(|k| k.len() >= 32 && k.len() <= 128).ok_or("a device that signs in needs a key of its own")?;
+    match records::bind_install(&tower.db, device, key).await {
+        Ok(Install::Bound) => Ok(()),
+        Ok(Install::Taken) => {
+            Err(format!("you have another device named {device:?}; give this one another name, or remove that one in the Hub").into())
+        }
+        Ok(Install::Removed) => Err(Refusal { reason: "this device was removed".into(), removed: true }),
+        Err(e) => {
+            tracing::error!(device, error = %e, "binding an install");
+            Err("Tower could not look this device up".into())
+        }
+    }
+}
+
+/// Holds the device id to its node, if Tower can tell nodes apart.
+async fn bind(tower: &Tower, device: &str, from: Option<SocketAddr>) -> Result<(), Refusal> {
     let Some(peers) = &tower.peers else { return Ok(()) };
     let bound = async {
         let from = from.context("the link's address is unknown")?;
@@ -104,7 +182,8 @@ async fn bind(tower: &Tower, device: &str, from: Option<SocketAddr>) -> Result<(
             tracing::warn!(device, peer, "a link was refused: the id is another node's, or the node is another device");
             Err(format!(
                 "device {device:?} belongs to another machine, or this machine to another device; remove it in the Hub to link anew"
-            ))
+            )
+            .into())
         }
         Err(e) => {
             tracing::error!(device, error = %format!("{e:#}"), "a link's peer was not identified");
@@ -126,7 +205,7 @@ impl Drop for Attached<'_> {
         tracing::info!(device = self.device, "device unlinked");
         let (db, id) = (self.tower.db.clone(), self.device.to_owned());
         tokio::spawn(async move {
-            if let Err(e) = records::seen(&db, &id, None).await {
+            if let Err(e) = records::left(&db, &id).await {
                 tracing::error!(device = id, error = %e, "recording the device unlinked");
             }
         });

@@ -18,7 +18,15 @@
    (View > Developer > Allow JavaScript from Apple Events). **Interface** is for apps without one: one
    connection that reads, presses and types through Accessibility, only in the apps the person adds to it, and never in password apps or Waypoint.
    Screenshots, and clicks by position, come only if that falls short.
-5. **It brings no network of its own:** the Mac must already reach Tower. With a peer-identity adapter it is bound to its node like any device.
+5. **It brings no network of its own.** A Mac that reaches Tower links to it, and with a peer-identity adapter is bound to its node like any device.
+   Anywhere else, **the person signs in** and the link carries their token (2026-12-24): a Mac is on one VPN at a time, often not Tower's.
+   - It is the sign-in an MCP client makes: the browser, to the provider the address names (RFC 9728, PKCE), as the client described at
+     `/device/client.json` beside it. Pilot makes it and keeps the tokens, sealed; the app only opens the browser. No provider's SDK is in the app.
+   - The token must be for `/device/link`, so one an agent holds never adds a device.
+   - The link is a WebSocket, which any proxy on the way passes on. Inside is the same TLS with Tower's own key, so none of them can read it.
+   - A person's installs are told apart by a key each makes for itself. The same name on another Mac is refused; a renamed Mac stays the same device;
+     one removed in the Hub is signed out and stays away until the person signs in there again.
+   - Which address people sign in at is the build's (`WAYPOINT_HUB`). Without one, and by choice with one, a person names their own Tower.
 5a. **Its window shows what Pilot knows:** the call log, the connections with their tools and switches, and the agents that have called, with what
    they are doing now. It reads Pilot's own API in-process. It sets no permissions per agent: agents have their own lists of allowed tools.
 5b. **Stop ends every running call and refuses new ones** until the person resumes, also after the app or the Mac restarts. The agent hears that

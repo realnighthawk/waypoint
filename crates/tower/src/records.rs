@@ -42,6 +42,36 @@ pub async fn seen(db: &PgPool, id: &str, kind: Option<&str>) -> sqlx::Result<()>
     Ok(())
 }
 
+/// A device's link ended. Not for one the person removed meanwhile.
+pub async fn left(db: &PgPool, id: &str) -> sqlx::Result<()> {
+    sqlx::query("UPDATE devices SET last_seen = now() WHERE id = $1").bind(id).execute(db).await?;
+    Ok(())
+}
+
+/// What marks a `peer` as an install that links by the person's sign-in, not a node of a network.
+const INSTALL: &str = "key:";
+
+pub enum Install {
+    Bound,
+    Taken,
+    Removed,
+}
+
+/// `bind` for an install, by its own key. The person may rename it: it takes its record along, if the new name is free.
+pub async fn bind_install(db: &PgPool, id: &str, key: &str) -> sqlx::Result<Install> {
+    let peer = format!("{INSTALL}{key}");
+    let removed = sqlx::query_scalar("SELECT EXISTS (SELECT FROM removed_devices WHERE peer = $1)").bind(&peer).fetch_one(db).await?;
+    if removed {
+        return Ok(Install::Removed);
+    }
+    sqlx::query("UPDATE devices SET id = $1 WHERE peer = $2 AND id <> $1 AND NOT EXISTS (SELECT FROM devices WHERE id = $1)")
+        .bind(id)
+        .bind(&peer)
+        .execute(db)
+        .await?;
+    Ok(if bind(db, id, &peer).await? { Install::Bound } else { Install::Taken })
+}
+
 /// Binds a device id to the node linking as it, on its first identified link. False if the id is another node's, or the node another device's.
 pub async fn bind(db: &PgPool, id: &str, peer: &str) -> sqlx::Result<bool> {
     let bound = sqlx::query(
@@ -73,9 +103,15 @@ pub async fn add(db: &PgPool, id: &str, kind: &str, wait_secs: i64) -> sqlx::Res
     Ok(added.rows_affected() == 1)
 }
 
-/// Forgets a device. False if there was none.
+/// Forgets a device. False if there was none. An install is remembered as removed: its sign-in alone would bring it back.
 pub async fn forget(db: &PgPool, id: &str) -> sqlx::Result<bool> {
-    Ok(sqlx::query("DELETE FROM devices WHERE id = $1").bind(id).execute(db).await?.rows_affected() == 1)
+    let peer: Option<Option<String>> =
+        sqlx::query_scalar("DELETE FROM devices WHERE id = $1 RETURNING peer").bind(id).fetch_optional(db).await?;
+    let Some(peer) = peer else { return Ok(false) };
+    if let Some(install) = peer.filter(|p| p.starts_with(INSTALL)) {
+        sqlx::query("INSERT INTO removed_devices (peer) VALUES ($1) ON CONFLICT DO NOTHING").bind(install).execute(db).await?;
+    }
+    Ok(true)
 }
 
 pub async fn all(db: &PgPool) -> sqlx::Result<Vec<Record>> {

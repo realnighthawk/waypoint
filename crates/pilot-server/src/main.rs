@@ -33,7 +33,13 @@ async fn main() -> anyhow::Result<()> {
     let options = Options { adapter: Arc::new(mcp), events_poll: Duration::from_millis(config.events_poll_millis), icons };
     let state = AppState::new(db, sealer, sign_in, options);
     state.links.start_all().await?;
-    link::spawn(state.clone(), router(state.clone()), tower, link::Device { id: config.device_id, kind: None }, config.tower_url);
+    link::spawn(
+        state.clone(),
+        router(state.clone()),
+        tower,
+        link::Device { id: config.device_id, kind: None, login: None },
+        config.tower_url,
+    );
     calls::prune_daily(state.db.clone(), config.call_log_days);
     tracing::info!(listen = %config.listen, "pilot serving");
     // Returning drops the runtime, closing the link to Tower at once, so the replacement device links without waiting on this one.

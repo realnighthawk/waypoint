@@ -29,9 +29,12 @@ struct MainWindow: View {
             List(Section.allCases, selection: Binding { section } set: { section = $0 ?? section }) { Label($0.rawValue, systemImage: $0.symbol) }
                 .navigationSplitViewColumnWidth(min: 180, ideal: 200)
                 .safeAreaInset(edge: .bottom) {
-                    StatusHeader(status: device.shown, name: device.inUse.first?.sentence ?? device.name)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(16)
+                    VStack(alignment: .leading, spacing: 12) {
+                        StatusHeader(status: device.shown, name: device.inUse.first?.sentence ?? device.name)
+                        if device.status == .signedOut { SignInButton() }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(16)
                 }
         } detail: {
             Group {
@@ -60,9 +63,7 @@ struct MainWindow: View {
                 try? await Task.sleep(for: .seconds(2))
             }
         }
-        // In the Dock, with a menu bar of its own, while it is open.
-        .onAppear { NSApplication.shared.setActivationPolicy(.regular) }
-        .onDisappear { NSApplication.shared.setActivationPolicy(.accessory) }
+        .inDock()
     }
 }
 

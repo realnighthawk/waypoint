@@ -23,6 +23,9 @@ pub struct Config {
     pub clerk_accepts: Option<String>,
     /// `TOWER_CLERK_AUDIENCE`: what an agent's access token must be for (the hub's public MCP address). Unset, agents are not accepted.
     pub clerk_audience: Option<String>,
+    /// `TOWER_CLERK_DEVICE_AUDIENCE`: what a device's token must be for (the public address of `/device/link`), so that no agent's token adds a
+    /// device. Unset, devices are not signed in.
+    pub clerk_device_audience: Option<String>,
     /// `TOWER_KUBERNETES_ACCEPTS`: service accounts (`system:serviceaccount:<namespace>:<name>`, comma-separated) whose workloads act for the
     /// person of `TOWER_CLERK_ACCEPTS`. Needs Tower's own service-account token mounted.
     #[serde(default)]

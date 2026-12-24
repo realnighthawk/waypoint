@@ -24,15 +24,17 @@ targets:
   Waypoint:
     type: application
     platform: macOS
-    sources: [Sources, Generated/pilot_native.swift]
+    sources: [Sources, Assets.xcassets, Generated/pilot_native.swift]
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: org.nighthawklabs.waypoint
         CODE_SIGN_ENTITLEMENTS: Waypoint.entitlements
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
     info:
       path: Generated/Info.plist
       properties:
         CFBundleDisplayName: Waypoint
+        WaypointHub: ${WAYPOINT_HUB} # build.sh sets it
         LSApplicationCategoryType: public.app-category.utilities
         LSUIElement: true # in the menu bar, not the Dock
         NSAppleEventsUsageDescription: So the agents you allow can use your Chrome tabs and your notes.

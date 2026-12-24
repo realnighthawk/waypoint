@@ -11,6 +11,7 @@ pub mod events;
 pub mod icons;
 pub mod link;
 pub mod links;
+pub mod login;
 pub mod mcp;
 pub mod oauth;
 pub mod policy;

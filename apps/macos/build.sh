@@ -7,6 +7,9 @@ root=../..
 export MACOSX_DEPLOYMENT_TARGET=26.0
 # Your Apple developer team, from the environment or the file `team`. Without one the app is signed to run on this Mac only.
 export WAYPOINT_TEAM=${WAYPOINT_TEAM:-$(cat team 2>/dev/null || true)}
+# Where this build's people sign in: the public address in front of their Towers, from the environment or the file `hub`. Without one, everyone
+# names a Tower of their own in Settings.
+export WAYPOINT_HUB=${WAYPOINT_HUB:-$(cat hub 2>/dev/null || true)}
 [ -n "$WAYPOINT_TEAM" ] || signing="CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY=-"
 cargo build --manifest-path $root/Cargo.toml --release --locked -p pilot-native --lib
 lib=$root/target/release/libpilot_native.a

@@ -13,6 +13,7 @@ use common::contract::check_connection_name;
 use pilot::{
     api::{AppState, Options, router},
     calls, link,
+    login::Login,
     oauth::SignIn,
     secrets::Sealer,
     services, store,
@@ -40,8 +41,10 @@ pub struct Settings {
     pub device_id: String,
     /// What it is, for the Hub to show: `mac`.
     pub kind: String,
-    /// Tower's address, `http://<host>:<port>`.
+    /// Tower's address, `http://<host>:<port>`, or that of what is in front of it.
     pub tower_url: String,
+    /// Where the browser returns the person to after signing in to Tower: an address in a scheme of the app's own.
+    pub sign_in_redirect: String,
     /// Whether the person had stopped it when the app last ran.
     pub stopped: bool,
 }
@@ -66,6 +69,8 @@ pub enum LinkState {
     },
     /// Another Tower answered than the one this device knows; `DELETE /api/tower` takes it from then on.
     NotTheTower,
+    /// Tower takes this device only once the person has signed in: `sign_in`, then `finish_sign_in`.
+    SignedOut,
 }
 
 /// A call running now.
@@ -102,6 +107,7 @@ pub enum RequestError {
 #[derive(uniffi::Object)]
 pub struct Pilot {
     state: AppState,
+    login: Arc<Login>,
     /// Every request goes in here: Tower's over the link, and this app's own.
     pub app: Router,
     // Last, so it outlives what runs on it; dropped in the background, since the app may drop Pilot from an async context.
@@ -114,8 +120,8 @@ impl Pilot {
     pub fn start(settings: Settings, offers: Vec<Offer>, observer: Arc<dyn Observer>) -> Result<Arc<Self>, StartError> {
         let started = || {
             let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
-            let (state, app) = runtime.block_on(start(settings, offers, observer))?;
-            anyhow::Ok(Arc::new(Self { state, app, runtime: Some(runtime) }))
+            let (state, login, app) = runtime.block_on(start(settings, offers, observer))?;
+            anyhow::Ok(Arc::new(Self { state, login, app, runtime: Some(runtime) }))
         };
         started().map_err(|e| StartError::Failed { reason: format!("{e:#}") })
     }
@@ -147,10 +153,41 @@ impl Pilot {
     /// answer is JSON, empty if there is none.
     pub async fn request(&self, method: String, path: String, body: Option<String>) -> Result<String, RequestError> {
         let app = self.app.clone();
-        // On Pilot's runtime: the app awaits this from its own.
-        let sent =
-            self.runtime.as_ref().expect("until dropped").spawn(async move { send(&app, &method, &path, body.unwrap_or_default()).await });
-        sent.await.map_err(anyhow::Error::from).and_then(|answer| answer).map_err(|e| RequestError::Failed { reason: format!("{e:#}") })
+        self.run(async move { send(&app, &method, &path, body.unwrap_or_default()).await }).await
+    }
+
+    /// The address to open in a browser for the person to sign in to Tower. It returns them to `sign_in_redirect`.
+    pub async fn sign_in(&self) -> Result<String, RequestError> {
+        let login = self.login.clone();
+        self.run(async move { login.start().await }).await
+    }
+
+    /// Takes the whole address the browser returned with, and links.
+    pub async fn finish_sign_in(&self, returned: String) -> Result<(), RequestError> {
+        let login = self.login.clone();
+        self.run(async move { login.finish(&returned).await }).await?;
+        self.dial();
+        Ok(())
+    }
+
+    /// Forgets the sign-in. Drop this Pilot after it: a link that is open stays until then.
+    pub async fn sign_out(&self) -> Result<(), RequestError> {
+        let login = self.login.clone();
+        self.run(async move { login.sign_out().await }).await
+    }
+
+    /// Who is signed in, as their provider names them.
+    pub async fn account(&self) -> Result<Option<String>, RequestError> {
+        let login = self.login.clone();
+        self.run(async move { Ok(login.account().await?) }).await
+    }
+}
+
+impl Pilot {
+    /// On Pilot's runtime: the app awaits from its own.
+    async fn run<T: Send + 'static>(&self, work: impl Future<Output = anyhow::Result<T>> + Send + 'static) -> Result<T, RequestError> {
+        let done = self.runtime.as_ref().expect("until dropped").spawn(work).await;
+        done.map_err(anyhow::Error::from).and_then(|answer| answer).map_err(|e| RequestError::Failed { reason: format!("{e:#}") })
     }
 }
 
@@ -162,7 +199,7 @@ impl Drop for Pilot {
     }
 }
 
-async fn start(settings: Settings, offers: Vec<Offer>, observer: Arc<dyn Observer>) -> anyhow::Result<(AppState, Router)> {
+async fn start(settings: Settings, offers: Vec<Offer>, observer: Arc<dyn Observer>) -> anyhow::Result<(AppState, Arc<Login>, Router)> {
     check_connection_name(&settings.device_id).context("the device's name")?;
     let dir = PathBuf::from(settings.data_dir);
     let icons = dir.join("icons");
@@ -177,6 +214,7 @@ async fn start(settings: Settings, offers: Vec<Offer>, observer: Arc<dyn Observe
     };
     let icons = Arc::new(object_store::local::LocalFileSystem::new_with_prefix(icons)?);
     let options = Options { adapter: Arc::new(adapter), events_poll: EVENTS_POLL, icons };
+    let login = Arc::new(Login::new(db.clone(), sealer.clone(), sign_in.clone(), &settings.tower_url, settings.sign_in_redirect));
     let state = AppState::new(db, sealer, sign_in, options);
     state.activity.set_stopped(settings.stopped);
     let app = router(state.clone());
@@ -211,6 +249,7 @@ async fn start(settings: Settings, offers: Vec<Offer>, observer: Arc<dyn Observe
                 link::Linked::Connecting => LinkState::Connecting,
                 link::Linked::Yes => LinkState::Linked,
                 link::Linked::NotTheTower => LinkState::NotTheTower,
+                link::Linked::SignedOut => LinkState::SignedOut,
                 link::Linked::No(reason) => LinkState::Down { reason: reason.clone() },
             };
             if let Err(e) = observer.link_changed(now) {
@@ -221,10 +260,10 @@ async fn start(settings: Settings, offers: Vec<Offer>, observer: Arc<dyn Observe
             }
         }
     });
-    let device = link::Device { id: settings.device_id, kind: Some(settings.kind) };
-    link::spawn(state.clone(), app.clone(), reqwest::Client::new(), device, settings.tower_url);
+    let device = link::Device { id: settings.device_id, kind: Some(settings.kind), login: Some(login.clone()) };
+    link::spawn(state.clone(), app.clone(), reqwest::Client::builder().http1_only().build()?, device, settings.tower_url);
     calls::prune_daily(state.db.clone(), CALL_LOG_DAYS);
-    Ok((state, app))
+    Ok((state, login, app))
 }
 
 async fn send(app: &Router, method: &str, path: &str, body: String) -> anyhow::Result<String> {

@@ -4,3 +4,5 @@ deploy/charts/*/charts/
 dist/
 # The Apple developer team that signs the Mac app.
 apps/macos/team
+# Where the people of this copy of it sign in.
+apps/macos/hub

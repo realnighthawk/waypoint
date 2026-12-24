@@ -40,14 +40,18 @@ impl Default for Devices {
 }
 
 impl Devices {
-    /// Admits a device's link, unless another link holds the same id.
-    pub fn attach(&self, id: &str, link: u64, control: Control) -> Result<(), String> {
+    /// Admits a device's link, unless another link holds the same id. One `proven` to be the same device's takes the place of its last, which may
+    /// be dead without anybody having noticed: the device changed networks, say.
+    pub fn attach(&self, id: &str, link: u64, control: Control, proven: bool) -> Result<(), String> {
         let mut live = self.live.lock().unwrap();
-        if live.contains_key(id) {
+        if live.contains_key(id) && !proven {
             return Err(format!("device {id:?} is already linked"));
         }
-        live.insert(id.to_owned(), Live { link, control, declared: Declaration::default() });
+        let last = live.insert(id.to_owned(), Live { link, control, declared: Declaration::default() });
         drop(live);
+        if let Some(mut last) = last {
+            tokio::spawn(async move { last.control.close().await });
+        }
         self.notify();
         Ok(())
     }
@@ -82,6 +86,14 @@ impl Devices {
         };
         if removed {
             self.notify();
+        }
+    }
+
+    /// Ends a device's link, if it has one.
+    pub async fn close(&self, id: &str) {
+        let control = self.live.lock().unwrap().get(id).map(|l| l.control.clone());
+        if let Some(mut control) = control {
+            control.close().await;
         }
     }
 
@@ -150,7 +162,7 @@ mod tests {
     #[tokio::test]
     async fn routes_by_declaration_and_forgets_on_detach() {
         let devices = Devices::default();
-        devices.attach("pi", 1, control()).unwrap();
+        devices.attach("pi", 1, control(), false).unwrap();
         devices.declare("pi", serving(&["broker"]));
         assert_eq!(devices.serving_connection("broker").as_deref(), Some("pi"));
         devices.detach("pi", 2); // an older link's close
@@ -162,10 +174,10 @@ mod tests {
     #[tokio::test]
     async fn a_name_stays_with_the_first_device_and_an_id_with_its_link() {
         let devices = Devices::default();
-        devices.attach("pi", 1, control()).unwrap();
+        devices.attach("pi", 1, control(), false).unwrap();
         devices.declare("pi", serving(&["broker"]));
-        assert!(devices.attach("pi", 2, control()).is_err());
-        devices.attach("home", 3, control()).unwrap();
+        assert!(devices.attach("pi", 2, control(), false).is_err());
+        devices.attach("home", 3, control(), false).unwrap();
         devices.declare("home", serving(&["broker", "life"]));
         assert_eq!(devices.serving_connection("broker").as_deref(), Some("pi"));
         assert_eq!(devices.serving_connection("life").as_deref(), Some("home"));

@@ -61,8 +61,12 @@ fn link(pilot: &Pilot, id: &str, tower: SocketAddr) -> JoinHandle<()> {
 
 /// Links a device that says what it is, as a native app's does.
 fn link_as(pilot: &Pilot, id: &str, kind: Option<&str>, tower: SocketAddr) -> JoinHandle<()> {
-    let device = pilot::link::Device { id: id.into(), kind: kind.map(Into::into) };
-    pilot::link::spawn(pilot.state.clone(), pilot.app.clone(), reqwest::Client::new(), device, format!("http://{tower}"))
+    let device = pilot::link::Device { id: id.into(), kind: kind.map(Into::into), login: None };
+    pilot::link::spawn(pilot.state.clone(), pilot.app.clone(), http1(), device, format!("http://{tower}"))
+}
+
+fn http1() -> reqwest::Client {
+    reqwest::Client::builder().http1_only().build().unwrap()
 }
 
 async fn eventually(what: &str, check: impl AsyncFn() -> bool) {
@@ -667,4 +671,156 @@ async fn icons_go_through_the_hub_to_the_device_that_keeps_them() {
     assert_eq!(served.headers()["content-type"], "image/svg+xml");
     assert_eq!(served.bytes().await.unwrap().to_vec(), svg);
     assert_eq!(http.get(format!("{base}/hub/api/icons/nothing")).send().await.unwrap().status(), StatusCode::NOT_FOUND);
+}
+
+/// A provider that signs in whoever asks: it registers any client, and answers any code with the tokens of a person who has devices here.
+async fn provider() -> String {
+    use axum::{Json, Router, routing::get, routing::post};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let metadata = json!({ "issuer": url, "authorization_endpoint": format!("{url}/authorize"), "token_endpoint": format!("{url}/token"),
+                           "registration_endpoint": format!("{url}/register"), "response_types_supported": ["code"],
+                           "code_challenge_methods_supported": ["S256"], "scopes_supported": ["openid"] });
+    let id_token = format!("x.{}.x", base64_url(br#"{"email":"me@example.com"}"#));
+    let tokens =
+        json!({ "access_token": "device-token", "token_type": "Bearer", "expires_in": 3600, "refresh_token": "r", "id_token": id_token });
+    let app = Router::new()
+        .route("/.well-known/oauth-authorization-server", get(async move || Json(metadata)))
+        .route(
+            "/register",
+            post(async |Json(asked): Json<Value>| Json(json!({ "client_id": "c1", "redirect_uris": asked["redirect_uris"] }))),
+        )
+        .route("/token", post(async move || Json(tokens)));
+    tokio::spawn(axum::serve(listener, app).into_future());
+    url
+}
+
+fn base64_url(bytes: &[u8]) -> String {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    URL_SAFE_NO_PAD.encode(bytes)
+}
+
+/// Takes a device's own token and no other.
+struct DeviceTokens;
+
+#[async_trait::async_trait]
+impl CallerIdentity for DeviceTokens {
+    async fn identify(&self, headers: &axum::http::HeaderMap) -> anyhow::Result<Principal> {
+        anyhow::ensure!(headers["authorization"] == "Bearer device-token", "another token");
+        Ok(Principal { person: "user_a".into(), agent: Some("c1".into()), workload: false })
+    }
+}
+
+/// A Mac of the person's: its sign-in, and its link while `device` runs.
+struct Mac {
+    pilot: Pilot,
+    login: Arc<pilot::login::Login>,
+    address: String,
+}
+
+impl Mac {
+    async fn new(address: &str) -> Self {
+        let pilot = Pilot::start().await;
+        let sealer = pilot::secrets::Sealer::from_base64("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=").unwrap();
+        let (db, sign_in) = (pilot.state.db.clone(), pilot.state.sign_in.clone());
+        let login = Arc::new(pilot::login::Login::new(db, sealer, sign_in, address, "waypoint:/signed-in".into()));
+        Self { pilot, login, address: address.into() }
+    }
+
+    fn link(&self, id: &str) -> JoinHandle<()> {
+        let device = pilot::link::Device { id: id.into(), kind: Some("mac".into()), login: Some(self.login.clone()) };
+        pilot::link::spawn(self.pilot.state.clone(), self.pilot.app.clone(), http1(), device, self.address.clone())
+    }
+
+    /// What the browser would do: it is sent to the provider, and returns with a code.
+    async fn sign_in(&self) {
+        let asked = reqwest::Url::parse(&self.login.start().await.unwrap()).unwrap();
+        let get = |key: &str| asked.query_pairs().find(|(k, _)| k == key).map(|(_, v)| v.into_owned()).unwrap();
+        assert_eq!((get("redirect_uri").as_str(), get("resource")), ("waypoint:/signed-in", format!("{}/device/link", self.address)));
+        assert!(self.login.finish("waypoint:/signed-in?code=x&state=another").await.is_err(), "another sign-in's answer was taken");
+        let asked = reqwest::Url::parse(&self.login.start().await.unwrap()).unwrap();
+        let state = asked.query_pairs().find(|(k, _)| k == "state").unwrap().1.into_owned();
+        self.login.finish(&format!("waypoint:/signed-in?code=x&state={state}")).await.unwrap();
+        self.pilot.state.signals.dial.notify_waiters();
+    }
+
+    async fn stands(&self, what: &str, check: impl Fn(&pilot::link::Linked) -> bool) {
+        let mut linked = self.pilot.state.signals.linked.subscribe();
+        let found = tokio::time::timeout(Duration::from_secs(10), linked.wait_for(check)).await.is_ok();
+        assert!(found, "never {what}: {:?}", self.pilot.state.signals.linked.borrow());
+    }
+}
+
+#[tokio::test]
+async fn a_device_links_from_anywhere_once_its_person_signs_in() {
+    use pilot::link::Linked;
+    // Tower as `start_tower`, behind an address that says where to sign in.
+    let db = PgPool::connect(&fresh_database().await).await.unwrap();
+    MIGRATOR.run(&db).await.unwrap();
+    let mut tower = Tower::new(db.clone(), key::load(&db).await.unwrap());
+    tower.peers = Some(Arc::new(From(Mutex::new("")))); // it comes from no node of Tower's network
+    tower.logins = Some(Arc::new(DeviceTokens));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    let resource = json!({ "resource": format!("{address}/device/link"), "authorization_servers": [provider().await], "scopes_supported": ["openid"] });
+    let gate = async |request: axum::extract::Request, next: axum::middleware::Next| {
+        let link = request.uri().path() == common::link::LINK_PATH;
+        if link && !request.headers().contains_key("authorization") {
+            return axum::response::IntoResponse::into_response(StatusCode::UNAUTHORIZED);
+        }
+        next.run(request).await
+    };
+    let front = router(tower.clone())
+        .route("/.well-known/oauth-protected-resource/device/link", axum::routing::get(async move || axum::Json(resource)))
+        .layer(axum::middleware::from_fn(gate));
+    tokio::spawn(axum::serve(listener, front.into_make_service_with_connect_info::<SocketAddr>()).into_future());
+
+    let (first, second) = (Mac::new(&address).await, Mac::new(&address).await);
+    let running = first.link("macbook");
+    first.stands("asked to sign in", |l| *l == Linked::SignedOut).await;
+    first.sign_in().await;
+    first.stands("linked", |l| *l == Linked::Yes).await;
+    assert_eq!(first.login.account().await.unwrap().as_deref(), Some("me@example.com"));
+    // Tower's requests travel in the WebSocket, a large answer too.
+    let big = "x".repeat(1 << 20);
+    let (_engine, url) = TestEngine::serve(true).await;
+    let app = url.trim_end_matches("/mcp").to_owned() + "/app";
+    let service = json!({ "display_name": "Broker", "url": url, "auth": { "kind": "none" }, "app_url": app });
+    assert_eq!(first.pilot.send(Method::PUT, "/api/services/broker", Some(service)).await.0, StatusCode::OK);
+    let echo = axum::http::Request::post("/apps/broker/x").body(axum::body::Body::from(big.clone())).unwrap();
+    let answer = tower.devices.request("macbook", echo).await.unwrap();
+    let answer: Value = serde_json::from_slice(&axum::body::to_bytes(answer.into_body(), usize::MAX).await.unwrap()).unwrap();
+    assert_eq!(answer["body"].as_str().map(str::len), Some(big.len()));
+
+    // Another Mac of the same name is told so; under its own it links.
+    let other = second.link("macbook");
+    second.sign_in().await;
+    second.stands("refused", |l| matches!(l, Linked::No(why) if why.contains("another device named"))).await;
+    other.abort();
+    let _other = second.link("studio");
+    eventually("both are linked", async || tower.devices.linked() == ["macbook", "studio"]).await;
+
+    // Renamed, it is the same device; dialing while its last link still seems open, it takes that one's place.
+    let renamed = first.link("air");
+    eventually("its record goes with it", async || {
+        let ids: Vec<String> = sqlx::query_scalar("SELECT id FROM devices ORDER BY id").fetch_all(&db).await.unwrap();
+        ids == ["air", "studio"]
+    })
+    .await;
+    running.abort();
+    let again = first.link("air");
+    eventually("the new link holds", async || tower.devices.linked() == ["air", "studio"]).await;
+    renamed.abort();
+    first.stands("linked", |l| *l == Linked::Yes).await;
+
+    // Removed, it is signed out and stays away, though its token is still good; signing in makes it new.
+    let removed = reqwest::Client::new().delete(format!("{address}/hub/api/devices/air")).send().await.unwrap();
+    assert_eq!(removed.status(), 204);
+    first.stands("signed out", |l| *l == Linked::SignedOut).await;
+    assert_eq!(first.login.account().await.unwrap(), None);
+    let ids: Vec<String> = sqlx::query_scalar("SELECT id FROM devices").fetch_all(&db).await.unwrap();
+    assert_eq!(ids, ["studio"], "a removed device is not listed again");
+    first.sign_in().await;
+    eventually("it is back", async || tower.devices.linked() == ["air", "studio"]).await;
+    again.abort();
 }

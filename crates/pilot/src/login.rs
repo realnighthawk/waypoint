@@ -1,0 +1,164 @@
+//! Signing in to Tower, for a device on no network of Tower's: the person signs in through the browser, as an MCP client's would, and every link
+//! carries their token. Which provider that is, Tower's address says (RFC 9728); the client is the one described at `CLIENT_PATH` beside it, or one
+//! registered with the provider.
+
+use std::sync::Arc;
+
+use anyhow::Context;
+use async_trait::async_trait;
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use common::link::{CLIENT_PATH, LINK_PATH};
+use rmcp::transport::{
+    AuthError, AuthorizationRequest, AuthorizationSession, CredentialStore, StoredCredentials,
+    auth::{OAuthClientConfig, OAuthTokenResponse},
+};
+use serde_json::Value;
+use tokio::sync::Mutex;
+
+use crate::{
+    oauth::{NotSignedIn, SignIn, store_error},
+    secrets::Sealer,
+    store::Db,
+};
+
+const CLIENT_NAME: &str = "Waypoint";
+
+/// This device's sign-in at one Tower.
+pub struct Login {
+    db: Db,
+    sealer: Sealer,
+    sign_in: Arc<SignIn>,
+    tower: String,
+    /// Where the browser returns the person to: the app's own scheme.
+    redirect: String,
+    /// The sign-in the person is in the middle of. A new one takes its place.
+    pending: Mutex<Option<AuthorizationSession>>,
+}
+
+impl Login {
+    pub fn new(db: Db, sealer: Sealer, sign_in: Arc<SignIn>, tower: &str, redirect: String) -> Self {
+        Self { db, sealer, sign_in, tower: tower.trim_end_matches('/').to_owned(), redirect, pending: Mutex::default() }
+    }
+
+    fn resource(&self) -> String {
+        format!("{}{LINK_PATH}", self.tower)
+    }
+
+    fn tokens(&self) -> Tokens {
+        Tokens { db: self.db.clone(), sealer: self.sealer.clone(), tower: self.tower.clone() }
+    }
+
+    /// Where to send the person to sign in.
+    pub async fn start(&self) -> anyhow::Result<String> {
+        let (manager, _) = self.sign_in.provider(&self.resource(), self.tokens()).await.context("finding where to sign in")?;
+        let mut request = AuthorizationRequest::new(&self.redirect)
+            .with_client_name(CLIENT_NAME)
+            .with_application_type("native")
+            .with_initial_scope_selection();
+        if self.tower.starts_with("https://") {
+            request = request.with_client_metadata_url(format!("{}{CLIENT_PATH}", self.tower));
+        }
+        let session = AuthorizationSession::new(manager, request).await.map_err(|(_, e)| e)?;
+        let url = session.get_authorization_url().to_owned();
+        *self.pending.lock().await = Some(session);
+        Ok(url)
+    }
+
+    /// Takes the address the browser returned with, and stores the tokens its code is good for.
+    pub async fn finish(&self, returned: &str) -> anyhow::Result<()> {
+        let session = self.pending.lock().await.take().context("no sign-in was started")?;
+        let tokens = session.handle_callback_url(returned).await?;
+        sqlx::query("UPDATE tower_sign_ins SET account = $2 WHERE url = $1")
+            .bind(&self.tower)
+            .bind(email(&tokens))
+            .execute(&self.db)
+            .await?;
+        Ok(())
+    }
+
+    /// The token to link with, renewed if it is about to run out. None if this device is not signed in here.
+    pub(crate) async fn token(&self) -> Result<Option<String>, NotSignedIn> {
+        let Some(stored) = self.tokens().load().await.map_err(anyhow::Error::from)? else { return Ok(None) };
+        let (mut manager, _) = self.sign_in.provider(&self.resource(), self.tokens()).await.map_err(anyhow::Error::from)?;
+        manager.configure_client(OAuthClientConfig::new(stored.client_id, &self.redirect)).map_err(anyhow::Error::from)?;
+        match manager.get_access_token().await {
+            Ok(token) => Ok(Some(token)),
+            Err(AuthError::AuthorizationRequired) => Err(NotSignedIn::NeedsSignIn),
+            Err(e) => Err(anyhow::Error::from(e).into()),
+        }
+    }
+
+    /// What tells this install from the person's others.
+    pub(crate) async fn key(&self) -> sqlx::Result<Option<String>> {
+        sqlx::query_scalar("SELECT key FROM tower_sign_ins WHERE url = $1").bind(&self.tower).fetch_optional(&self.db).await
+    }
+
+    /// Whose sign-in it is, if there is one and it said.
+    pub async fn account(&self) -> sqlx::Result<Option<String>> {
+        let found = sqlx::query_scalar("SELECT account FROM tower_sign_ins WHERE url = $1 AND sealed IS NOT NULL");
+        Ok(found.bind(&self.tower).fetch_optional(&self.db).await?.flatten())
+    }
+
+    /// Forgets the tokens. A link that is open stays until it is dropped.
+    pub async fn sign_out(&self) -> anyhow::Result<()> {
+        Ok(self.tokens().clear().await?)
+    }
+
+    /// The person removed this device: signed out, and another install from now on.
+    pub(crate) async fn removed(&self) -> sqlx::Result<()> {
+        sqlx::query("DELETE FROM tower_sign_ins WHERE url = $1").bind(&self.tower).execute(&self.db).await?;
+        Ok(())
+    }
+}
+
+/// The address in the ID token. Not verified: it came from the provider itself, and is only shown.
+fn email(tokens: &OAuthTokenResponse) -> Option<String> {
+    let claims = tokens.extra_fields().0.get("id_token")?.as_str()?.split('.').nth(1)?.to_owned();
+    let claims: Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(claims).ok()?).ok()?;
+    claims["email"].as_str().map(str::to_owned)
+}
+
+struct Tokens {
+    db: Db,
+    sealer: Sealer,
+    tower: String,
+}
+
+impl Tokens {
+    fn owner(&self) -> String {
+        format!("tower:{}", self.tower)
+    }
+}
+
+#[async_trait]
+impl CredentialStore for Tokens {
+    async fn load(&self) -> Result<Option<StoredCredentials>, AuthError> {
+        let sealed: Option<Option<Vec<u8>>> = sqlx::query_scalar("SELECT sealed FROM tower_sign_ins WHERE url = $1")
+            .bind(&self.tower)
+            .fetch_optional(&self.db)
+            .await
+            .map_err(store_error)?;
+        let Some(sealed) = sealed.flatten() else { return Ok(None) };
+        serde_json::from_slice(&self.sealer.open(&self.owner(), &sealed).map_err(store_error)?).map(Some).map_err(store_error)
+    }
+
+    async fn save(&self, credentials: StoredCredentials) -> Result<(), AuthError> {
+        let sealed = self.sealer.seal(&self.owner(), &serde_json::to_vec(&credentials).map_err(store_error)?);
+        sqlx::query("INSERT INTO tower_sign_ins (url, sealed) VALUES ($1, $2) ON CONFLICT (url) DO UPDATE SET sealed = $2")
+            .bind(&self.tower)
+            .bind(sealed)
+            .execute(&self.db)
+            .await
+            .map_err(store_error)?;
+        Ok(())
+    }
+
+    async fn clear(&self) -> Result<(), AuthError> {
+        sqlx::query("UPDATE tower_sign_ins SET sealed = NULL, account = NULL WHERE url = $1")
+            .bind(&self.tower)
+            .execute(&self.db)
+            .await
+            .map_err(store_error)?;
+        Ok(())
+    }
+}
