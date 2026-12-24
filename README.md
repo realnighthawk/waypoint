@@ -10,6 +10,27 @@ One door to every capability, wherever it runs.
 
 Waypoint is tied to no identity provider and no network product: both come in through [adapters](docs/adapters/README.md).
 
+## Try it
+
+With Docker, on one machine:
+
+```sh
+curl -fsSLO https://raw.githubusercontent.com/realnighthawk/waypoint/main/compose.yaml
+echo "PILOT_SECRET_KEY=$(openssl rand -base64 32)" >> .env
+docker compose up -d
+```
+
+That is Tower and a first device, `home`. Give `home` something to offer, here a public MCP server that answers questions about GitHub repositories:
+
+```sh
+curl 'http://localhost:8100/hub/api/connections?device=home' -H 'content-type: application/json' \
+  -d '{"name": "deepwiki", "url": "https://mcp.deepwiki.com/mcp", "auth": {"kind": "none"}}'
+```
+
+Then point your agent at `http://localhost:8100/hub/mcp`. In Claude Code: `claude mcp add --transport http waypoint http://localhost:8100/hub/mcp`.
+
+A Mac joins with its own app ([`apps/macos`](apps/macos)), which offers its Calendar, Reminders, Notes, Chrome and more.
+
 ## Docs
 
 - [Adapters](docs/adapters/README.md): who is calling, and which device is linking

@@ -26,7 +26,7 @@ COPY --from=planner /src/recipe.json recipe.json
 RUN xx-cargo chef cook --release --recipe-path recipe.json
 COPY . .
 RUN xx-cargo build --release --bin pilot --bin tower \
-    && mkdir /out \
+    && mkdir -p /out/data \
     && cp target/$(xx-cargo --print-target-triple)/release/pilot target/$(xx-cargo --print-target-triple)/release/tower /out/ \
     && xx-verify /out/pilot /out/tower
 
@@ -36,12 +36,14 @@ FROM scratch AS pilot-binary
 COPY --from=build /out/pilot /pilot
 
 # glibc, CA certificates (rustls reads the system store) and a non-root user; nothing else.
-FROM gcr.io/distroless/cc-debian12:nonroot AS runtime
+FROM --platform=$TARGETPLATFORM gcr.io/distroless/cc-debian12:nonroot AS runtime
 LABEL org.opencontainers.image.source="https://github.com/realnighthawk/waypoint"
 USER nonroot:nonroot
 
 FROM runtime AS pilot
 COPY --from=build /out/pilot /usr/local/bin/pilot
+# Its own, so a volume put there is too.
+COPY --from=build --chown=nonroot:nonroot /out/data /data
 EXPOSE 8000
 ENTRYPOINT ["/usr/local/bin/pilot"]
 
