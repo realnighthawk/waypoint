@@ -15,7 +15,7 @@ settings:
     STRIP_STYLE: non-global
     ENABLE_HARDENED_RUNTIME: true
     ARCHS: arm64
-    MARKETING_VERSION: 0.1.0
+    MARKETING_VERSION: "1.0"
     CURRENT_PROJECT_VERSION: 1
     SWIFT_INCLUDE_PATHS: $(SRCROOT)/Generated/Modules
     LIBRARY_SEARCH_PATHS: $(SRCROOT)/Generated
@@ -34,6 +34,8 @@ targets:
       path: Generated/Info.plist
       properties:
         CFBundleDisplayName: Waypoint
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         WaypointHub: ${WAYPOINT_HUB} # build.sh sets it
         LSApplicationCategoryType: public.app-category.utilities
         LSUIElement: true # in the menu bar, not the Dock

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Makes the app as people install it: signed with Developer ID, notarized by Apple, in build/release/Waypoint.zip.
+# Makes the app as people install it: signed with Developer ID, notarized by Apple, in build/release/Waypoint.dmg.
 # Signing uses the Apple account in Xcode (Settings > Accounts). Notarizing uses a login kept in this Mac's keychain, saved once with:
 #   xcrun notarytool store-credentials waypoint
 # (Not Xcode's own upload, which has the login already: in Xcode 26.6 it crashes sending the file.)
@@ -22,14 +22,18 @@ cat > "$out/export.plist" <<PLIST
 PLIST
 xcodebuild -exportArchive -archivePath "$out/Waypoint.xcarchive" -exportOptionsPlist "$out/export.plist" -exportPath "$out/app" -allowProvisioningUpdates -quiet
 app=$out/app/Waypoint.app
-zip() { rm -f "$out/Waypoint.zip"; ditto -c -k --keepParent "$app" "$out/Waypoint.zip"; }
 
-zip
+ditto -c -k --keepParent "$app" "$out/Waypoint.zip"
 # Succeeds only if Apple accepted it; `xcrun notarytool log <id> --keychain-profile waypoint` says why not.
 xcrun notarytool submit "$out/Waypoint.zip" --keychain-profile waypoint --wait | tee "$out/notary.log"
 grep -q "status: Accepted" "$out/notary.log"
-# The ticket goes in the app, so it opens on a Mac that is offline, and the zip is made again around it.
+# The ticket goes in the app, so it opens on a Mac that is offline.
 xcrun stapler staple "$app"
 spctl --assess --type execute --verbose "$app"
-zip
-echo "$out/Waypoint.zip"
+# What people download: the app, and Applications to drag it to.
+mkdir "$out/dmg"
+ditto "$app" "$out/dmg/Waypoint.app"
+ln -s /Applications "$out/dmg/Applications"
+hdiutil create -volname Waypoint -srcfolder "$out/dmg" -fs HFS+ -format UDZO -quiet "$out/Waypoint.dmg"
+# To publish it: gh release create mac-<version> "$out/Waypoint.dmg". The website links to this name in the latest release.
+echo "$out/Waypoint.dmg"

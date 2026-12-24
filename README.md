@@ -29,7 +29,8 @@ curl 'http://localhost:8100/hub/api/connections?device=home' -H 'content-type: a
 
 Then point your agent at `http://localhost:8100/hub/mcp`. In Claude Code: `claude mcp add --transport http waypoint http://localhost:8100/hub/mcp`.
 
-A Mac joins with its own app ([`apps/macos`](apps/macos)), which offers its Calendar, Reminders, Notes, Chrome and more.
+A Mac joins with its own app, which offers its Calendar, Reminders, Notes, Chrome and more: [download it](https://github.com/realnighthawk/waypoint/releases/latest/download/Waypoint.dmg) (macOS 26, Apple silicon) or
+build it from [`apps/macos`](apps/macos). In its Settings, choose *My own Tower* and give this one's address, `http://localhost:8100` on the same Mac.
 
 ## Docs
 
