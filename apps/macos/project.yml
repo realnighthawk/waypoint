@@ -1,0 +1,50 @@
+# The Xcode project is made from this: `xcodegen` (see build.sh). Nothing generated is committed.
+name: Waypoint
+options:
+  bundleIdPrefix: org.nighthawklabs
+  deploymentTarget: { macOS: "26.0" }
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    # Pilot is called from its own threads; what touches the screen says so itself.
+    SWIFT_STRICT_CONCURRENCY: complete
+    CODE_SIGN_STYLE: Automatic
+    DEVELOPMENT_TEAM: ${WAYPOINT_TEAM} # build.sh sets it
+    DEAD_CODE_STRIPPING: true
+    DEPLOYMENT_POSTPROCESSING: true # strips it in every build, not only an archive
+    STRIP_STYLE: non-global
+    ENABLE_HARDENED_RUNTIME: true
+    ARCHS: arm64
+    MARKETING_VERSION: 0.1.0
+    CURRENT_PROJECT_VERSION: 1
+    SWIFT_INCLUDE_PATHS: $(SRCROOT)/Generated/Modules
+    LIBRARY_SEARCH_PATHS: $(SRCROOT)/Generated
+    OTHER_LDFLAGS: [-lpilot_native, -framework, SystemConfiguration, -framework, Security]
+targets:
+  Waypoint:
+    type: application
+    platform: macOS
+    sources: [Sources, Generated/pilot_native.swift]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.nighthawklabs.waypoint
+        CODE_SIGN_ENTITLEMENTS: Waypoint.entitlements
+    info:
+      path: Generated/Info.plist
+      properties:
+        CFBundleDisplayName: Waypoint
+        LSApplicationCategoryType: public.app-category.utilities
+        LSUIElement: true # in the menu bar, not the Dock
+        NSAppleEventsUsageDescription: So the agents you allow can use your Chrome tabs and your notes.
+        NSRemindersFullAccessUsageDescription: So the agents you allow can read your reminders, and add, change and complete them.
+        NSCalendarsFullAccessUsageDescription: So the agents you allow can read your calendars, and add and change events.
+  WaypointTests:
+    type: bundle.unit-test
+    platform: macOS
+    # With the app's code compiled in, not run inside it: a menu bar app does not start the way a test host must.
+    sources: [Tests, { path: Sources, excludes: [WaypointApp.swift] }, Generated/pilot_native.swift]
+    settings: { base: { GENERATE_INFOPLIST_FILE: true } }
+schemes:
+  Waypoint:
+    build: { targets: { Waypoint: all } }
+    test: { targets: [WaypointTests] }

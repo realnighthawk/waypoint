@@ -1,0 +1,15 @@
+[Unit]
+Description=Join the tenant's tailnet and start Pilot (once)
+ConditionPathExists=!/etc/waypoint/pilot.env
+Wants=network-online.target
+After=network-online.target tailscaled.service dietpi-firstboot.service
+Requires=tailscaled.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/waypoint-firstboot
+Restart=on-failure
+RestartSec=15
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,51 @@
+# Waypoint
+
+One door to every capability, wherever it runs.
+
+| Component | What it is |
+|---|---|
+| [`crates/tower`](crates/tower) | The per-tenant front door. Devices dial a link to it and declare what they serve by name; it sends each request over the link of the device that declared the name, asks devices live for any list, and keeps the event log. Serves `/hub/mcp`, `/hub/apps/*`, `/hub/api/*`, `/hub/oauth/*` and `/hub/events` (pull and SSE). |
+| [`crates/pilot`](crates/pilot) | A device's tool interface. It turns the device's built-in and external engines into tools and holds their credentials. All in Rust; on a Mac it runs inside a Swift app ([`apps/macos`](apps/macos)). |
+| [`crates/common`](crates/common) | What Tower and Pilot share: the device contract and the client for an MCP server further down. |
+
+Waypoint is tied to no identity provider and no network product: both come in through [adapters](docs/adapters/README.md).
+
+## Docs
+
+- [Adapters](docs/adapters/README.md): who is calling, and which device is linking
+- [ADR 0001: Tower is its own service, and devices sit behind it](docs/adr/0001-tower-is-its-own-service-and-devices-sit-behind-it.md)
+- [ADR 0002: A Raspberry Pi Pilot from one flashed image](docs/adr/0002-a-raspberry-pi-pilot-from-one-flashed-image.md)
+- [ADR 0003: Identity and capabilities come in through adapters](docs/adr/0003-identity-and-capabilities-come-in-through-adapters.md)
+- [ADR 0004: A Mac is a device, through a menu bar app](docs/adr/0004-a-mac-is-a-device-through-a-menu-bar-app.md)
+
+## Build
+
+Rust stable, one Cargo workspace: `cargo test`. The tests that start a Tower need Docker, for its Postgres. The Mac app: `apps/macos/build.sh`, with Xcode 26
+and `xcodegen`. It is signed for this Mac only unless `WAYPOINT_TEAM` names your Apple developer team (or the file `apps/macos/team` does).
+
+## Run
+
+Tower needs a Postgres (`TOWER_DATABASE_URL`) and listens on 8100. A Pilot keeps its own data in SQLite, and is told where Tower is
+(`PILOT_TOWER_URL`) and what this device is called (`PILOT_DEVICE_ID`). It dials Tower, so a device needs no open port, only a way to reach it: the
+same network, a VPN, or a tunnel. Every setting is described in `crates/tower/src/config.rs` and `crates/pilot-server/src/config.rs`.
+
+Before Tower can be reached by anyone else, turn on a caller-identity adapter: without one it serves whoever reaches it.
+
+- `Dockerfile` builds both services (`--target pilot`, `--target tower`), cross-compiled for linux/amd64 and linux/arm64, on a
+  distroless nonroot base.
+- `deploy/charts`: `tower` and `pilot`, each installed as its own release (a Pilot is a device, deployed apart from Tower), and
+  `waypoint-lib`, the templates they share.
+  ```sh
+  helm install tower oci://ghcr.io/realnighthawk/waypoint-charts/tower --set database.url=postgres://…
+  helm install home oci://ghcr.io/realnighthawk/waypoint-charts/pilot --set deviceId=home --set towerUrl=http://tower:8100 \
+    --set icons.endpoint=… --set icons.bucket=… --set icons.existingSecret.name=…
+  ```
+- CI (`.github/workflows/ci.yml`) tests, checks the charts against the Kubernetes schemas, and publishes the images and charts from `main`.
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md), and [SECURITY.md](SECURITY.md) for reporting a weakness.
+
+## License
+
+[Apache License 2.0](LICENSE).

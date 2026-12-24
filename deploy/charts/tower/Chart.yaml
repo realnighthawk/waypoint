@@ -1,0 +1,10 @@
+apiVersion: v2
+name: tower
+description: A tenant's Waypoint front door. Devices dial a link to it; it routes /hub/* over those links and keeps the event log.
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+dependencies:
+  - name: waypoint-lib
+    version: 0.1.0
+    repository: file://../waypoint-lib

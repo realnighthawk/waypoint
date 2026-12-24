@@ -1,0 +1,6 @@
+target/
+# Chart dependencies are built from deploy/charts (helm dependency build), never committed.
+deploy/charts/*/charts/
+dist/
+# The Apple developer team that signs the Mac app.
+apps/macos/team

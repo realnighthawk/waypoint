@@ -1,0 +1,40 @@
+[package]
+name = "waypoint-tower"
+description = "A tenant's front door: routes every call to the device that serves it, and keeps the event log."
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "tower_hub"
+
+[[bin]]
+name = "tower"
+path = "src/main.rs"
+
+[dependencies]
+common.workspace = true
+rmcp = { workspace = true, features = ["server", "transport-streamable-http-server"] }
+anyhow.workspace = true
+async-trait.workspace = true
+axum.workspace = true
+figment.workspace = true
+futures-util.workspace = true
+http.workspace = true
+jsonwebtoken.workspace = true
+reqwest = { workspace = true, features = ["rustls"] }
+thiserror.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+tokio-yamux.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sqlx = { workspace = true, features = ["postgres"] }
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

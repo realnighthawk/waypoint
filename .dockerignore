@@ -1,0 +1,6 @@
+target/
+docs/
+deploy/
+.git/
+.github/
+*.md

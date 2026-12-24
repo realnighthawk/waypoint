@@ -1,0 +1,259 @@
+//! The tools each connection offers (scope rows 2 and 4): stored as the service last described them, listed at the detail a client asks
+//! for, and switched off or on by the person.
+
+use std::collections::{BTreeMap, HashSet};
+
+use axum::{
+    Json,
+    extract::{Query, State},
+    http::{HeaderMap, StatusCode},
+};
+use common::contract::{AGENT_HEADER, CALLER_HEADER, OfferedTools, ToolCall, ToolName};
+use rmcp::model::{CallToolResult, JsonObject, Tool};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use sqlx::types::Json as SqlJson;
+
+use crate::calls::Outcome;
+use crate::policy;
+use crate::{
+    api::{ApiError, ApiResult, AppState},
+    connections::Status,
+    store::Db,
+};
+
+/// A hash of a tool's whole definition, so a changed tool can be noticed (and later held for approval).
+fn definition_hash(definition: &Value) -> String {
+    Sha256::digest(definition.to_string()).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Stores what a connection's service offers now, and marks the connection available. A switch survives a re-read.
+pub async fn replace(db: &Db, connection: &str, tools: Vec<Tool>) -> anyhow::Result<()> {
+    let mut tx = db.begin().await?;
+    let names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
+    sqlx::query("DELETE FROM tools WHERE connection = $1 AND name NOT IN (SELECT value FROM json_each($2))")
+        .bind(connection)
+        .bind(SqlJson(&names))
+        .execute(&mut *tx)
+        .await?;
+    for tool in &tools {
+        let definition = serde_json::to_value(tool)?;
+        sqlx::query(
+            "INSERT INTO tools (connection, name, definition, definition_hash) VALUES ($1, $2, $3, $4)
+             ON CONFLICT (connection, name) DO UPDATE SET definition = $3, definition_hash = $4",
+        )
+        .bind(connection)
+        .bind(tool.name.as_ref())
+        .bind(&definition)
+        .bind(definition_hash(&definition))
+        .execute(&mut *tx)
+        .await?;
+    }
+    sqlx::query("UPDATE connections SET status = $2, last_error = NULL, synced_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE name = $1")
+        .bind(connection)
+        .bind(Status::Available.as_str())
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Every tool agents may use now: switched on, of a connection whose service is reachable. Named as the service names them.
+pub async fn offered(db: &Db) -> sqlx::Result<Vec<(String, Tool)>> {
+    let rows: Vec<(String, SqlJson<Tool>)> = sqlx::query_as(
+        "SELECT t.connection, t.definition FROM tools t JOIN connections c ON c.name = t.connection
+         WHERE t.enabled AND c.enabled AND c.status = $1 ORDER BY t.connection, t.name",
+    )
+    .bind(Status::Available.as_str())
+    .fetch_all(db)
+    .await?;
+    Ok(rows.into_iter().map(|(c, t)| (c, t.0)).collect())
+}
+
+/// The offered tools the rules let `agent` use, each with its connection.
+async fn allowed(state: &AppState, agent: Option<&str>) -> anyhow::Result<Vec<(String, Tool)>> {
+    let rules = state.policy.rules(&state.db).await?;
+    let mut allowed = Vec::new();
+    for (connection, tool) in offered(&state.db).await? {
+        if policy::allows(&rules, agent, &connection, &tool.name)? {
+            allowed.push((connection, tool));
+        }
+    }
+    Ok(allowed)
+}
+
+/// The tools the agent in `headers` may use, named `<connection>__<tool>`.
+pub async fn offered_named(state: &AppState, headers: &HeaderMap) -> anyhow::Result<Vec<Tool>> {
+    Ok(allowed(state, named(headers, AGENT_HEADER))
+        .await?
+        .into_iter()
+        .filter_map(|(connection, mut tool)| {
+            tool.name = ToolName::new(connection, tool.name.to_string()).ok()?.to_string().into();
+            Some(tool)
+        })
+        .collect())
+}
+
+/// What Tower says of a request in one of its headers.
+fn named<'a>(headers: &'a HeaderMap, header: &str) -> Option<&'a str> {
+    headers.get(header).and_then(|v| v.to_str().ok())
+}
+
+/// Why a tool could not be run.
+#[derive(Debug, thiserror::Error)]
+pub enum CallFailure {
+    /// The caller asked for something that is not there or not allowed.
+    #[error("{0}")]
+    Invalid(String),
+    /// The tool's service could not run it.
+    #[error("{0}")]
+    Failed(String),
+}
+
+fn unavailable(name: &ToolName) -> CallFailure {
+    CallFailure::Invalid(format!("{name} is not available"))
+}
+
+/// Runs one tool, if it exists and is switched on, for the caller and agent Tower named in the request's `headers`, and logs the call.
+pub async fn call(state: &AppState, name: &str, arguments: Option<JsonObject>, headers: &HeaderMap) -> Result<CallToolResult, CallFailure> {
+    let (caller, agent) = (named(headers, CALLER_HEADER), named(headers, AGENT_HEADER));
+    let name = ToolName::parse(name).map_err(|e| CallFailure::Invalid(e.to_string()))?;
+    match enabled(&state.db, &name.connection, &name.tool).await.map_err(|e| CallFailure::Failed(e.to_string()))? {
+        Some(true) => {}
+        // Whether it is switched off, refused by a rule or not there at all is the person's to know, not the agent's.
+        None | Some(false) => return Err(unavailable(&name)),
+    }
+    let failed = |e: anyhow::Error| CallFailure::Failed(format!("checking the rules: {e:#}"));
+    let rules = state.policy.rules(&state.db).await.map_err(failed)?;
+    if !policy::allows(&rules, agent, &name.connection, &name.tool).map_err(failed)? {
+        crate::calls::record(&state.db, &name.connection, &name.tool, caller, agent, None, Outcome::Denied).await;
+        return Err(unavailable(&name));
+    }
+    if state.activity.stopped() {
+        crate::calls::record(&state.db, &name.connection, &name.tool, caller, agent, None, Outcome::Stopped).await;
+        return Err(unavailable(&name));
+    }
+    let detail = state.links.about(&name.connection, &name.tool, arguments.as_ref());
+    let _listed = state.activity.begin(&name.connection, &name.tool, agent, detail.as_deref());
+    let Some(result) = state.activity.until_stopped(state.links.call(&name.connection, &name.tool, arguments, caller)).await else {
+        let outcome = Outcome::Failed("stopped while it ran".to_owned());
+        crate::calls::record(&state.db, &name.connection, &name.tool, caller, agent, detail.as_deref(), outcome).await;
+        // Said, unlike the reason for a refusal: part of it may have been done.
+        return Err(CallFailure::Failed(format!("{name} was stopped before it finished")));
+    };
+    let outcome = match &result {
+        Ok(answer) if answer.is_error == Some(true) => {
+            Outcome::Failed(answer.content.iter().filter_map(|c| c.as_text()).map(|t| t.text.as_str()).collect::<Vec<_>>().join(" "))
+        }
+        Ok(_) => Outcome::Ok,
+        Err(e) => Outcome::Failed(e.to_string()),
+    };
+    crate::calls::record(&state.db, &name.connection, &name.tool, caller, agent, detail.as_deref(), outcome).await;
+    result.map_err(|e| CallFailure::Failed(e.to_string()))
+}
+
+/// `GET /api/tools/offered`: what Tower lists for this device to the agent it names.
+pub async fn offered_route(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Json<OfferedTools>> {
+    Ok(Json(OfferedTools { tools: offered_named(&state, &headers).await? }))
+}
+
+/// `POST /api/tools/call`: one tool, outside any MCP session, for Tower. The caller and the agent come in its headers.
+pub async fn call_route(State(state): State<AppState>, headers: HeaderMap, Json(call): Json<ToolCall>) -> ApiResult<Json<CallToolResult>> {
+    match self::call(&state, &call.name, call.arguments, &headers).await {
+        Ok(result) => Ok(Json(result)),
+        Err(CallFailure::Invalid(e)) => Err(ApiError::BadRequest(e)),
+        Err(CallFailure::Failed(e)) => Err(ApiError::BadGateway(e)),
+    }
+}
+
+/// Whether a connection has the tool, and whether both are switched on.
+pub async fn enabled(db: &Db, connection: &str, tool: &str) -> sqlx::Result<Option<bool>> {
+    sqlx::query_scalar(
+        "SELECT t.enabled AND c.enabled FROM tools t JOIN connections c ON c.name = t.connection WHERE t.connection = $1 AND t.name = $2",
+    )
+    .bind(connection)
+    .bind(tool)
+    .fetch_optional(db)
+    .await
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ListQuery {
+    #[serde(default)]
+    detail: Detail,
+    connection: Option<String>,
+}
+
+/// `name` is just where a tool lives; `summary` adds what it is and may do; `full` adds the schemas needed to call it.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Detail {
+    Name,
+    #[default]
+    Summary,
+    Full,
+}
+
+/// `GET /api/tools`: every tool for the person, switched off ones too; for an agent, those it may use.
+pub async fn list(State(state): State<AppState>, headers: HeaderMap, Query(query): Query<ListQuery>) -> ApiResult<Json<Value>> {
+    let offered: Option<HashSet<(String, String)>> = match named(&headers, AGENT_HEADER) {
+        Some(agent) => Some(allowed(&state, Some(agent)).await?.into_iter().map(|(c, t)| (c, t.name.into_owned())).collect()),
+        None => None,
+    };
+    let rows: Vec<(String, SqlJson<Tool>, String, bool)> = sqlx::query_as(
+        "SELECT connection, definition, definition_hash, enabled FROM tools WHERE $1 IS NULL OR connection = $1 ORDER BY connection, name",
+    )
+    .bind(&query.connection)
+    .fetch_all(&state.db)
+    .await?;
+    let items: Vec<Value> = rows
+        .into_iter()
+        .filter(|(connection, tool, ..)| {
+            offered.as_ref().is_none_or(|offered| offered.contains(&(connection.clone(), tool.name.to_string())))
+        })
+        .map(|(connection, SqlJson(tool), hash, enabled)| {
+            // `enabled` at every detail: a switch changes what this returns, which is how a client sees it.
+            let mut entry = json!({ "connection": connection, "tool": tool.name, "enabled": enabled });
+            if query.detail != Detail::Name {
+                entry["title"] = json!(tool.title);
+                entry["description"] = json!(tool.description);
+                entry["annotations"] = json!(tool.annotations);
+                entry["definition_hash"] = json!(hash);
+            }
+            if query.detail == Detail::Full {
+                entry["input_schema"] = json!(tool.input_schema);
+                entry["output_schema"] = json!(tool.output_schema);
+            }
+            entry
+        })
+        .collect();
+    Ok(Json(json!({ "items": items })))
+}
+
+/// `{"connection": "calendar", "tools": {"some_tool": false}}`. A tool switched off is not offered and a call to it is refused; the tool
+/// itself is kept, so switching it on again restores it.
+#[derive(Debug, Deserialize)]
+pub struct Switch {
+    connection: String,
+    tools: BTreeMap<String, bool>,
+}
+
+pub async fn switch(State(state): State<AppState>, Json(req): Json<Switch>) -> ApiResult<StatusCode> {
+    let mut tx = state.db.begin().await?;
+    for (tool, enabled) in &req.tools {
+        let found = sqlx::query("UPDATE tools SET enabled = $3 WHERE connection = $1 AND name = $2")
+            .bind(&req.connection)
+            .bind(tool)
+            .bind(enabled)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        if found == 0 {
+            return Err(ApiError::BadRequest(format!("{:?} has no tool {tool:?}", req.connection)));
+        }
+    }
+    tx.commit().await?;
+    state.signals.catalog.notify_one();
+    Ok(StatusCode::NO_CONTENT)
+}

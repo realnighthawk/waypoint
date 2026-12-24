@@ -1,0 +1,6 @@
+dependencies:
+- name: waypoint-lib
+  repository: file://../waypoint-lib
+  version: 0.1.0
+digest: sha256:8f6713ebd16e25c8853dbc219e15b97b7d40018adfddcc91640cd0eb5ccc10cf
+generated: "2026-12-05T23:14:31.23216-08:00"

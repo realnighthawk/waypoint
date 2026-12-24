@@ -1,0 +1,10 @@
+# Keys made for tests, which open nothing.
+[extend]
+useDefault = true
+
+[[allowlists]]
+paths = ['crates/tower/src/testdata/jwt-test-key\.pem']
+
+[[allowlists]]
+regexTarget = "line"
+regexes = ['AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=']

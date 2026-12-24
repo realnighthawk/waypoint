@@ -1,0 +1,187 @@
+//! Pilot's end of the link to Tower (`common::link`). Pilot dials Tower, serves every request Tower sends over the link with its own
+//! router, and on the control stream says who it is and what it serves, says when something agents see changed, and hands over the
+//! outbox a batch at a time, forgetting a batch only once Tower has committed it. Reconnects with backoff.
+
+use std::time::Duration;
+
+use anyhow::{Context, bail};
+use axum::Router;
+use common::link::{self, Declaration, Down, Frames, HELLO_TIMEOUT, Up};
+use common::tls::NotTheTower;
+use futures_util::StreamExt;
+use hyper_util::{rt::TokioIo, service::TowerToHyperService};
+use tokio::task::JoinHandle;
+use tokio_yamux::StreamHandle;
+
+use crate::{api::AppState, events, store::Db};
+
+const RETRY_MIN: Duration = Duration::from_secs(1);
+const RETRY_MAX: Duration = Duration::from_secs(60);
+/// How long to look for Tower's reason once the link has closed.
+const LAST_WORDS: Duration = Duration::from_millis(200);
+/// How many notices go in one batch.
+const BATCH: i64 = 100;
+/// How often the outbox is looked at when nothing says it has grown.
+const OUTBOX_POLL: Duration = Duration::from_secs(30);
+
+/// What tells the link there is something to say.
+#[derive(Default)]
+pub struct Signals {
+    /// What the device serves, or what agents see, may have changed.
+    pub catalog: tokio::sync::Notify,
+    /// The outbox has grown.
+    pub outbox: tokio::sync::Notify,
+    /// Dial Tower now rather than at the next retry: the network is back, say.
+    pub dial: tokio::sync::Notify,
+    /// How the link to Tower stands, for an app to show.
+    pub linked: tokio::sync::watch::Sender<Linked>,
+}
+
+/// Forgets which Tower this device knows, on the person's word: it takes the next that answers. For a Tower that was made anew.
+pub async fn trust_anew(state: &AppState) -> sqlx::Result<()> {
+    sqlx::query("DELETE FROM towers").execute(&state.db).await?;
+    state.signals.dial.notify_waiters();
+    Ok(())
+}
+
+/// Who this is to Tower.
+pub struct Device {
+    pub id: String,
+    pub kind: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub enum Linked {
+    #[default]
+    Connecting,
+    Yes,
+    /// Why not. It is tried again by itself.
+    No(String),
+    /// Another Tower answered than the one this device knows. The person may say to trust it (`trust`).
+    NotTheTower,
+}
+
+/// Holds the link to Tower at `tower` (its base URL), dialed with `client`, as `device`, serving Tower's requests with `router`, until aborted.
+pub fn spawn(state: AppState, router: Router, client: reqwest::Client, device: Device, tower: String) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut retry = RETRY_MIN;
+        loop {
+            let ended = session(&state, &router, &client, &device, &tower, &mut retry).await;
+            let ended = ended.unwrap_err();
+            let why = format!("{ended:#}");
+            tracing::warn!(error = why, retry_in = ?retry, "link to Tower down");
+            state.signals.linked.send_replace(if ended.is::<NotTheTower>() { Linked::NotTheTower } else { Linked::No(why) });
+            tokio::select! {
+                () = tokio::time::sleep(retry) => {}
+                () = state.signals.dial.notified() => retry = RETRY_MIN,
+            }
+            retry = (retry * 2).min(RETRY_MAX);
+        }
+    })
+}
+
+/// One link, from dialing until it fails. Returns only with why it ended.
+async fn session(
+    state: &AppState,
+    router: &Router,
+    client: &reqwest::Client,
+    device: &Device,
+    tower: &str,
+    retry: &mut Duration,
+) -> anyhow::Result<()> {
+    let known: Option<Vec<u8>> =
+        sqlx::query_scalar("SELECT fingerprint FROM towers WHERE url = $1").bind(tower).fetch_optional(&state.db).await?;
+    let known = known.map(|k| k.try_into().map_err(|_| anyhow::anyhow!("the known Tower's fingerprint is damaged"))).transpose()?;
+    let (mut link, found) =
+        tokio::time::timeout(HELLO_TIMEOUT, link::dial(client, tower, known)).await.context("Tower did not answer")??;
+    let mut control = link.control();
+    // Driving the link carries every stream; the streams Tower opens are its requests.
+    let serve = async {
+        while let Some(stream) = link.next().await {
+            tokio::spawn(serve_request(stream?, router.clone()));
+        }
+        bail!("Tower closed the link")
+    };
+    let talk = async {
+        let mut frames = Frames::new(control.open_stream().await?);
+        frames.send(&Up::Hello { device: device.id.clone(), kind: device.kind.clone() }).await?;
+        match tokio::time::timeout(HELLO_TIMEOUT, frames.next()).await.context("Tower did not answer hello")?? {
+            Down::Welcome => {}
+            Down::Refused { reason } => bail!("Tower refused the link: {reason}"),
+            other => bail!("Tower answered {other:?} to hello"),
+        }
+        *retry = RETRY_MIN;
+        // The first Tower to welcome this device at the address is the one it takes from then on.
+        sqlx::query("INSERT INTO towers (url, fingerprint) VALUES ($1, $2) ON CONFLICT DO NOTHING")
+            .bind(tower)
+            .bind(found.as_slice())
+            .execute(&state.db)
+            .await?;
+        tracing::info!(device = device.id, "linked to Tower");
+        state.signals.linked.send_replace(Linked::Yes);
+        talk(state, &mut frames).await
+    };
+    tokio::pin!(talk);
+    tokio::select! {
+        ended = &mut talk => ended,
+        // Tower says why it refuses, then closes; the reason may still be waiting to be read.
+        ended = serve => match tokio::time::timeout(LAST_WORDS, talk).await {
+            Ok(said) => said,
+            Err(_) => ended,
+        },
+    }
+}
+
+async fn serve_request(stream: StreamHandle, router: Router) {
+    let served = hyper::server::conn::http1::Builder::new().serve_connection(TokioIo::new(stream), TowerToHyperService::new(router)).await;
+    if let Err(e) = served {
+        tracing::debug!(error = %e, "a request from Tower ended early");
+    }
+}
+
+async fn declaration(db: &Db) -> sqlx::Result<Declaration> {
+    Ok(Declaration {
+        connections: sqlx::query_scalar("SELECT name FROM connections ORDER BY name").fetch_all(db).await?,
+        services: sqlx::query_scalar("SELECT name FROM services ORDER BY name").fetch_all(db).await?,
+        apps: sqlx::query_scalar("SELECT name FROM services WHERE app_url IS NOT NULL ORDER BY name").fetch_all(db).await?,
+    })
+}
+
+/// The control stream after the welcome: declarations, changes, and the outbox.
+async fn talk(state: &AppState, frames: &mut Frames) -> anyhow::Result<()> {
+    let mut declared = declaration(&state.db).await?;
+    frames.send(&Up::Declare(declared.clone())).await?;
+    // One batch at a time; a batch unconfirmed when the link drops goes again on the next, and Tower ignores repeats.
+    let mut in_flight: Option<(u64, Vec<String>)> = None;
+    let mut batches = 0;
+    loop {
+        if in_flight.is_none() {
+            let events = events::oldest(&state.db, BATCH).await?;
+            if !events.is_empty() {
+                batches += 1;
+                in_flight = Some((batches, events.iter().map(|e| e.event.event_id.clone()).collect()));
+                frames.send(&Up::Events { batch: batches, events }).await?;
+            }
+        }
+        tokio::select! {
+            () = state.signals.catalog.notified() => {
+                let now = declaration(&state.db).await?;
+                if now != declared {
+                    frames.send(&Up::Declare(now.clone())).await?;
+                    declared = now;
+                }
+                frames.send(&Up::Changed).await?;
+            }
+            () = state.signals.outbox.notified(), if in_flight.is_none() => {}
+            () = tokio::time::sleep(OUTBOX_POLL), if in_flight.is_none() => {}
+            down = frames.next::<Down>() => match down? {
+                Down::Committed { batch } if in_flight.as_ref().is_some_and(|(b, _)| *b == batch) => {
+                    let (_, ids) = in_flight.take().expect("checked");
+                    events::delivered(&state.db, &ids).await?;
+                }
+                Down::Refused { reason } => bail!("Tower dropped the link: {reason}"),
+                other => bail!("Tower sent {other:?} out of turn"),
+            },
+        }
+    }
+}

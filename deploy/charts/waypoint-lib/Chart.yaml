@@ -1,0 +1,5 @@
+apiVersion: v2
+name: waypoint-lib
+description: "What the charts of Tower and Pilot share. A library chart, so it renders nothing by itself."
+type: library
+version: 0.1.0

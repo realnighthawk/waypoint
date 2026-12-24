@@ -1,0 +1,52 @@
+import Foundation
+
+/// A capability as the app shows and offers it: what it is called, whether the person has allowed it, and how to ask them.
+protocol OnDevice: Capability {
+    /// The connection's name in the Hub, and the prefix of its tools.
+    var name: String { get }
+    var title: String { get }
+    var symbol: String { get }
+    var summary: String { get }
+    /// Its tools, a JSON array of MCP definitions.
+    static var definitions: String { get }
+    var allowed: Bool { get }
+    /// Asks the person. False if they refused, or had before.
+    func ask() async -> Bool
+    /// Where in System Settings a refusal is changed.
+    var privacyPane: String? { get }
+    func run(_ tool: String, _ input: Data) async throws -> any Encodable
+}
+
+/// One whose permission the app keeps itself, so the app can take it back too. The others are macOS's to take back, in System Settings.
+protocol Forbiddable: OnDevice {
+    func forbid()
+}
+
+extension OnDevice {
+    private var refusal: String { "Waypoint is not allowed to use \(title) on this Mac; allow it in the Waypoint menu" }
+
+    func tools() throws -> String {
+        guard allowed else { throw CapabilityError.Unavailable(reason: refusal) }
+        return Self.definitions
+    }
+
+    func call(tool: String, arguments: String) async throws -> String {
+        // Asked each time: a permission can be taken away while agents still see the tools.
+        guard allowed else { throw CapabilityError.Failed(reason: refusal) }
+        do {
+            return String(decoding: try Wire.encoder.encode(try await run(tool, Data(arguments.utf8))), as: UTF8.self)
+        } catch let error as CapabilityError {
+            throw error
+        } catch let error as DecodingError {
+            throw CapabilityError.Failed(reason: Wire.explain(error))
+        } catch {
+            throw CapabilityError.Failed(reason: error.localizedDescription)
+        }
+    }
+
+    func about(tool: String, arguments: String) throws -> String? { nil }
+
+    func offer(on mac: String) -> Offer { Offer(name: name, displayName: title, description: "\(summary) On \(mac).", capability: self) }
+}
+
+func failed(_ reason: String) -> CapabilityError { .Failed(reason: reason) }

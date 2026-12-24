@@ -1,0 +1,670 @@
+//! The device contract, against a real Tower: the link admits the device, routes by what it declares, and carries Tower's requests, notices reach Tower's log and
+//! leave the outbox only once committed, every call is logged with its caller, and an engine's app API is served at `/apps/<service>/`.
+
+mod support;
+
+use std::{
+    collections::HashMap,
+    net::SocketAddr,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use axum::http::StatusCode;
+use common::{
+    contract::{AGENT_HEADER, CALLER_HEADER},
+    testing::TestEngine,
+    upstream::{HeaderName, HeaderValue, Upstream},
+};
+use reqwest::Method;
+use serde_json::{Value, json};
+use sqlx::{PgPool, SqlitePool};
+use support::{Pilot, fresh_database};
+use tokio::task::JoinHandle;
+use tower_hub::{
+    MIGRATOR, Tower,
+    auth::{Auth, CallerIdentity, Principal},
+    key,
+    peer::PeerIdentity,
+    records, router,
+};
+
+/// A free port for a Tower started later.
+async fn free_port() -> SocketAddr {
+    tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap()
+}
+
+async fn start_tower(at: SocketAddr) -> Tower {
+    start_tower_with(at, None, None).await
+}
+
+async fn start_tower_with(at: SocketAddr, peers: Option<Arc<dyn PeerIdentity>>, auth: Option<Auth>) -> Tower {
+    let db = PgPool::connect(&fresh_database().await).await.unwrap();
+    MIGRATOR.run(&db).await.unwrap();
+    serve_tower(at, db, peers, auth).await
+}
+
+/// A Tower on a database that may have been another's before it, as when its pod is replaced.
+async fn serve_tower(at: SocketAddr, db: PgPool, peers: Option<Arc<dyn PeerIdentity>>, auth: Option<Auth>) -> Tower {
+    let key = key::load(&db).await.unwrap();
+    let mut tower = Tower::new(db, key);
+    tower.peers = peers;
+    tower.auth = auth;
+    let listener = tokio::net::TcpListener::bind(at).await.unwrap();
+    tokio::spawn(axum::serve(listener, router(tower.clone()).into_make_service_with_connect_info::<SocketAddr>()).into_future());
+    tower
+}
+
+fn link(pilot: &Pilot, id: &str, tower: SocketAddr) -> JoinHandle<()> {
+    link_as(pilot, id, None, tower)
+}
+
+/// Links a device that says what it is, as a native app's does.
+fn link_as(pilot: &Pilot, id: &str, kind: Option<&str>, tower: SocketAddr) -> JoinHandle<()> {
+    let device = pilot::link::Device { id: id.into(), kind: kind.map(Into::into) };
+    pilot::link::spawn(pilot.state.clone(), pilot.app.clone(), reqwest::Client::new(), device, format!("http://{tower}"))
+}
+
+async fn eventually(what: &str, check: impl AsyncFn() -> bool) {
+    for _ in 0..200 {
+        if check().await {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("never: {what}");
+}
+
+/// How many notices wait in Pilot's outbox.
+async fn outboxed(db: &SqlitePool) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM events_outbox").fetch_one(db).await.unwrap()
+}
+
+/// How many notices Tower's log has.
+async fn in_log(db: &PgPool) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM events").fetch_one(db).await.unwrap()
+}
+
+async fn connect(pilot: &Pilot, name: &str, url: &str) {
+    let (status, body) =
+        pilot.send(Method::POST, "/api/connections", Some(json!({ "name": name, "url": url, "auth": { "kind": "none" } }))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    pilot
+        .until("/api/connections", |b| b["items"].as_array().unwrap().iter().any(|i| i["name"] == name && i["status"] == "available"))
+        .await;
+}
+
+#[tokio::test]
+async fn notices_reach_towers_log_and_leave_the_outbox_only_once_committed() {
+    let pilot = Pilot::start().await;
+    let at = free_port().await;
+    let _link = link(&pilot, "pi", at);
+    let (engine, url) = TestEngine::serve(true).await;
+    engine.raise("e1", "order.filled", "AAPL");
+    connect(&pilot, "broker", &url).await;
+
+    // Drained from the engine into the outbox; Tower is not up yet, so they wait there.
+    eventually("the engine is acknowledged", async || engine.pending().is_empty()).await;
+    assert_eq!(outboxed(&pilot.state.db).await, 1);
+
+    let tower = start_tower(at).await;
+    eventually("Tower's log has the notice", async || in_log(&tower.db).await == 1).await;
+    eventually("the outbox is empty", async || outboxed(&pilot.state.db).await == 0).await;
+    let logged: (String, String, String) =
+        sqlx::query_as("SELECT device, source, event_id FROM events").fetch_one(&tower.db).await.unwrap();
+    assert_eq!(logged, ("pi".into(), "broker".into(), "e1".into()));
+
+    engine.raise("e2", "order.filled", "MSFT");
+    eventually("a later notice follows", async || in_log(&tower.db).await == 2).await;
+}
+
+#[tokio::test]
+async fn tower_routes_by_what_the_device_declares_while_it_is_linked() {
+    let pilot = Pilot::start().await;
+    let at = free_port().await;
+    let tower = start_tower(at).await;
+    let pi_link = link(&pilot, "pi", at);
+    let (_engine, url) = TestEngine::serve(true).await;
+    let app = url.trim_end_matches("/mcp").to_owned() + "/app";
+    let service = json!({ "display_name": "Broker", "url": url, "auth": { "kind": "none" }, "app_url": app });
+    assert_eq!(pilot.send(Method::PUT, "/api/services/broker", Some(service)).await.0, StatusCode::OK);
+    connect(&pilot, "broker", &url).await;
+
+    eventually("Tower routes broker to pi", async || tower.devices.serving_connection("broker").as_deref() == Some("pi")).await;
+    assert_eq!(tower.devices.serving_app("broker").as_deref(), Some("pi"));
+
+    // Tower's requests reach Pilot over the link it dialed: Pilot's own routes, the app API included.
+    let ask = |method: &str, path: &str, body: &str| {
+        axum::http::Request::builder()
+            .method(method)
+            .uri(path)
+            .header(CALLER_HEADER, "user_7")
+            .body(axum::body::Body::from(body.to_owned()))
+            .unwrap()
+    };
+    let health = tower.devices.request("pi", ask("GET", "/healthz", "")).await.unwrap();
+    assert_eq!(axum::body::to_bytes(health.into_body(), 1024).await.unwrap(), "ok");
+    let answer = tower.devices.request("pi", ask("POST", "/apps/broker/orders/7?full=1", "hello")).await.unwrap();
+    assert_eq!(answer.status(), StatusCode::OK);
+    let seen: Value = serde_json::from_slice(&axum::body::to_bytes(answer.into_body(), usize::MAX).await.unwrap()).unwrap();
+    assert_eq!(
+        (seen["path"].as_str(), seen["query"].as_str(), seen["body"].as_str()),
+        (Some("/app/orders/7"), Some("full=1"), Some("hello"))
+    );
+
+    let mut changed = tower.devices.subscribe();
+    let switch = json!({ "connection": "broker", "tools": { "change": false } });
+    assert_eq!(pilot.send(Method::POST, "/api/tool-switches", Some(switch)).await.0, StatusCode::NO_CONTENT);
+    tokio::time::timeout(Duration::from_secs(5), changed.recv()).await.expect("Tower hears that agents' tools changed").unwrap();
+
+    assert_eq!(pilot.send(Method::DELETE, "/api/connections/broker", None).await.0, StatusCode::NO_CONTENT);
+    eventually("a removed connection is no longer routed", async || tower.devices.serving_connection("broker").is_none()).await;
+
+    pi_link.abort();
+    eventually("a dropped link takes the device with it", async || tower.devices.linked().is_empty()).await;
+}
+
+/// A TCP relay to Tower that can go silent the way a Tower pod replaced behind a VPN does: its open connections stop carrying anything and
+/// are never closed (no reset reaches the device), and new connections reach the Tower it points at now.
+struct Relay {
+    at: SocketAddr,
+    target: tokio::sync::watch::Sender<SocketAddr>,
+}
+
+impl Relay {
+    async fn start(target: SocketAddr) -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = listener.local_addr().unwrap();
+        let (sender, receiver) = tokio::sync::watch::channel(target);
+        tokio::spawn(async move {
+            loop {
+                let (mut inbound, _) = listener.accept().await.unwrap();
+                let mut target = receiver.clone();
+                let to = *target.borrow_and_update();
+                tokio::spawn(async move {
+                    let Ok(mut outbound) = tokio::net::TcpStream::connect(to).await else { return };
+                    tokio::select! {
+                        _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound) => {}
+                        // Silent: both ends held open, carrying nothing, for good.
+                        _ = target.changed() => std::future::pending::<()>().await,
+                    }
+                });
+            }
+        });
+        Self { at, target: sender }
+    }
+}
+
+#[tokio::test]
+async fn a_device_relinks_when_its_tower_goes_silent_and_another_takes_its_address() {
+    let pilot = Pilot::start().await;
+    let first = free_port().await;
+    let old = start_tower(first).await;
+    let relay = Relay::start(first).await;
+    let _link = link(&pilot, "pi", relay.at);
+    eventually("the first Tower links the device", async || old.devices.linked() == ["pi"]).await;
+
+    let second = free_port().await;
+    let new = serve_tower(second, old.db.clone(), None, None).await;
+    relay.target.send(second).unwrap();
+    // yamux pings every 10 s and gives up on an unanswered one after 30 s; then Pilot redials.
+    for _ in 0..90 {
+        if new.devices.linked() == ["pi"] {
+            return;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    panic!("the device never relinked to the Tower that took the address");
+}
+
+#[tokio::test]
+async fn a_device_keeps_to_the_tower_it_first_linked_to() {
+    use pilot::link::Linked;
+    let pilot = Pilot::start().await;
+    let (first, second) = (free_port().await, free_port().await);
+    let ours = start_tower(first).await;
+    let relay = Relay::start(first).await;
+    let before = link(&pilot, "pi", relay.at);
+    eventually("it links", async || ours.devices.linked() == ["pi"]).await;
+
+    // Another Tower takes the address, and the device dials it: it says so, and tells it nothing, not even its name.
+    let another = start_tower(second).await;
+    relay.target.send(second).unwrap();
+    before.abort();
+    let _link = link(&pilot, "pi", relay.at);
+    let mut linked = pilot.state.signals.linked.subscribe();
+    tokio::time::timeout(Duration::from_secs(20), linked.wait_for(|l| *l == Linked::NotTheTower)).await.expect("it notices").unwrap();
+    assert!(another.devices.linked().is_empty());
+    let known: i64 = sqlx::query_scalar("SELECT count(*) FROM devices").fetch_one(&another.db).await.unwrap();
+    assert_eq!(known, 0);
+
+    // The person says it is theirs.
+    assert_eq!(pilot.send(Method::DELETE, "/api/tower", None).await.0, StatusCode::NO_CONTENT);
+    eventually("it links to the new one", async || another.devices.linked() == ["pi"]).await;
+}
+
+#[tokio::test]
+async fn a_second_device_with_a_linked_id_is_refused() {
+    let (first, second) = (Pilot::start().await, Pilot::start().await);
+    let at = free_port().await;
+    let tower = start_tower(at).await;
+    let _a = link(&first, "pi", at);
+    eventually("the first links", async || tower.devices.linked().len() == 1).await;
+    let _b = link(&second, "pi", at);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(tower.devices.linked(), ["pi"]);
+    // The first keeps it: requests still reach the first Pilot.
+    let request = axum::http::Request::builder().uri("/api/connections").body(axum::body::Body::empty()).unwrap();
+    assert_eq!(tower.devices.request("pi", request).await.unwrap().status(), StatusCode::OK);
+}
+
+/// Every link comes from the node it names.
+struct From(Mutex<&'static str>);
+
+#[async_trait::async_trait]
+impl PeerIdentity for From {
+    async fn identify(&self, _: SocketAddr) -> anyhow::Result<String> {
+        let node = *self.0.lock().unwrap();
+        anyhow::ensure!(!node.is_empty(), "not on the network");
+        Ok(node.to_owned())
+    }
+}
+
+#[tokio::test]
+async fn a_device_id_belongs_to_the_node_that_first_linked_with_it() {
+    let pilot = Pilot::start().await;
+    let at = free_port().await;
+    let from = Arc::new(From(Mutex::new("n1")));
+    let tower = start_tower_with(at, Some(from.clone()), None).await;
+    // Links as `id` from `node`, and says whether Tower admitted it.
+    let links = async |node, id: &str| {
+        *from.0.lock().unwrap() = node;
+        let task = link_as(&pilot, id, Some("mac"), at);
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let linked = tower.devices.linked() == [id];
+        task.abort();
+        eventually("the link closes", async || tower.devices.linked().is_empty()).await;
+        linked
+    };
+    assert!(links("n1", "pi").await);
+    let kind: String = sqlx::query_scalar("SELECT kind FROM devices WHERE id = 'pi'").fetch_one(&tower.db).await.unwrap();
+    assert_eq!(kind, "mac", "what the device says it is, over what its name suggests");
+    assert!(!links("n2", "pi").await, "another node took the id");
+    assert!(!links("n1", "home").await, "one node took a second id");
+    assert!(!links("", "office").await, "an unknown peer linked");
+    assert!(links("n1", "pi").await, "its own node links again");
+    // Forgotten in the Hub (a reflashed Pi is a new node), the id is free for whoever links next.
+    assert!(records::forget(&tower.db, "pi").await.unwrap());
+    assert!(links("n2", "pi").await);
+}
+
+/// Takes `Bearer me` as the person and `Bearer bot` as an agent of theirs.
+struct Tokens;
+
+#[async_trait::async_trait]
+impl CallerIdentity for Tokens {
+    async fn identify(&self, headers: &axum::http::HeaderMap) -> anyhow::Result<Principal> {
+        let agent = match headers.get("authorization").and_then(|v| v.to_str().ok()) {
+            Some("Bearer me") => None,
+            Some("Bearer bot") => Some("bot".to_owned()),
+            _ => anyhow::bail!("no token"),
+        };
+        Ok(Principal { person: "user_a".into(), agent, workload: false })
+    }
+}
+
+#[tokio::test]
+async fn callers_are_identified_before_anything_is_routed() {
+    let pilot = Pilot::start().await;
+    let (_engine, url) = TestEngine::serve(true).await;
+    connect(&pilot, "broker", &url).await;
+    for enforce in [false, true] {
+        let at = free_port().await;
+        let tower = start_tower_with(at, None, Some(Auth { identities: vec![Arc::new(Tokens)], enforce })).await;
+        let linked = link(&pilot, "pi", at);
+        eventually("the link needs no caller", async || tower.devices.serving_connection("broker").is_some()).await;
+        let send = async |method: Method, path: &str, token: Option<&str>, body: Option<Value>| {
+            let mut request = reqwest::Client::new().request(method, format!("http://{at}{path}"));
+            if let Some(token) = token {
+                request = request.header("authorization", format!("Bearer {token}"));
+            }
+            if let Some(body) = body {
+                request = request.header("content-type", "application/json").body(body.to_string());
+            }
+            request.send().await.unwrap().status().as_u16()
+        };
+        let refused = if enforce { 401 } else { 200 };
+        for path in ["/hub/api/tools", "/hub/api/devices", "/hub/events", "/hub/api/blocks"] {
+            assert_eq!(send(Method::GET, path, None, None).await, refused, "{path}, enforce {enforce}");
+            assert_eq!(send(Method::GET, path, Some("me"), None).await, 200, "{path}, enforce {enforce}");
+        }
+        if enforce {
+            assert_eq!(send(Method::POST, "/hub/mcp", None, Some(json!({}))).await, 401);
+            assert_eq!(send(Method::GET, "/hub/apps/broker/x", None, None).await, 401);
+            assert_eq!(send(Method::GET, "/hub/oauth/broker/start", None, None).await, 401);
+        }
+        // Without a token by design.
+        assert_eq!(send(Method::GET, "/healthz", None, None).await, 200);
+        assert_ne!(send(Method::GET, "/hub/oauth/broker/callback?state=x&code=y", None, None).await, 401);
+        assert_ne!(send(Method::GET, "/hub/oauth/client-metadata.json", None, None).await, 401);
+
+        // The verified person replaces whatever the caller claimed, and the token stays at Tower.
+        let headers = HashMap::from([
+            (HeaderName::from_static("authorization"), HeaderValue::from_static("Bearer bot")),
+            (HeaderName::from_static(CALLER_HEADER), HeaderValue::from_static("someone_else")),
+            (HeaderName::from_static(AGENT_HEADER), HeaderValue::from_static("another_agent")),
+        ]);
+        let agent = Upstream::connect(&format!("http://{at}/hub/mcp"), headers).await.unwrap();
+        agent.call("broker__headers", None).await.unwrap();
+        let (_, usage) = pilot.send(Method::GET, "/api/usage", None).await;
+        let last = &usage["items"][0]["recent"][0];
+        assert_eq!((&last["caller"], &last["agent"]), (&json!("user_a"), &json!("bot")), "{usage}");
+        assert_eq!(usage["items"][0]["agents"], json!(["bot"]));
+        // The person themselves: no agent, even if the request claims one.
+        let headers = HashMap::from([
+            (HeaderName::from_static("authorization"), HeaderValue::from_static("Bearer me")),
+            (HeaderName::from_static(AGENT_HEADER), HeaderValue::from_static("another_agent")),
+        ]);
+        let person = Upstream::connect(&format!("http://{at}/hub/mcp"), headers).await.unwrap();
+        person.call("broker__headers", None).await.unwrap();
+        let (_, usage) = pilot.send(Method::GET, "/api/usage", None).await;
+        assert_eq!(usage["items"][0]["recent"][0]["agent"], Value::Null, "{usage}");
+
+        // A blocked agent is refused at once, the person is not, and an agent cannot lift its own block.
+        let block = |blocked: bool| Some(json!({ "id": "bot", "blocked": blocked }));
+        assert_eq!(send(Method::POST, "/hub/api/blocks", Some("bot"), block(false)).await, 403);
+        // Nor write itself a rule, or a switch. The person can, and it holds for the agent through Tower.
+        let deny = |effect: Value| Some(json!({ "agent": "bot", "connection": "broker", "tool": "headers", "effect": effect }));
+        assert_eq!(send(Method::POST, "/hub/api/rules", Some("bot"), deny(json!("allow"))).await, 403);
+        assert_eq!(
+            send(Method::POST, "/hub/api/tool-switches", Some("bot"), Some(json!({ "connection": "broker", "tools": {} }))).await,
+            403
+        );
+        assert_eq!(send(Method::POST, "/hub/api/rules", Some("me"), deny(json!("deny"))).await, 204);
+        let hub = async |path: &str| -> Value {
+            let answer =
+                reqwest::Client::new().get(format!("http://{at}{path}")).header("authorization", "Bearer me").send().await.unwrap();
+            serde_json::from_slice(&answer.bytes().await.unwrap()).unwrap()
+        };
+        // An agent reads the tools it may use and which device each is on; nothing else of Tower's is for it.
+        let tools = async |token: &str| -> Value {
+            let request = reqwest::Client::new().get(format!("http://{at}/hub/api/tools?detail=name"));
+            let answer = request.header("authorization", format!("Bearer {token}")).send().await.unwrap();
+            serde_json::from_slice(&answer.bytes().await.unwrap()).unwrap()
+        };
+        let headers_tool = |listed: &Value| listed["items"].as_array().unwrap().iter().any(|t| t["tool"] == "headers");
+        let (person_sees, agent_sees) = (tools("me").await, tools("bot").await);
+        assert!(headers_tool(&person_sees) && person_sees["items"][0]["device"] == "pi", "{person_sees}");
+        assert!(!headers_tool(&agent_sees), "a denied tool is listed: {agent_sees}");
+        assert!(!agent_sees["items"].as_array().unwrap().is_empty(), "{agent_sees}");
+        assert!(agent_sees["items"][0]["device"] == "pi" && agent_sees["unreachable"].is_null(), "{agent_sees}");
+        for path in ["devices", "connections", "services", "rules", "blocks", "usage", "icons"] {
+            assert_eq!(send(Method::GET, &format!("/hub/api/{path}"), Some("bot"), None).await, 403, "{path}");
+        }
+        for path in ["/hub/events", "/hub/events/stream", "/hub/apps/broker/x", "/hub/oauth/broker/start"] {
+            assert_eq!(send(Method::GET, path, Some("bot"), None).await, 403, "{path}");
+        }
+        assert_eq!(hub("/hub/api/usage").await["items"][0]["agents"], json!(["bot"]));
+        let rule = json!({ "agent": "bot", "connection": "broker", "tool": "headers", "effect": "deny", "device": "pi" });
+        assert_eq!(hub("/hub/api/rules").await["items"], json!([rule]));
+        assert!(agent.call("broker__headers", None).await.is_err());
+        let described = agent.tools().await.unwrap();
+        assert!(described.iter().all(|t| t.description.as_deref().unwrap_or_default().starts_with("On pi.")), "{described:?}");
+        assert!(!described.iter().any(|t| t.name == "broker__headers"), "a denied tool is not listed");
+        assert!(person.tools().await.unwrap().iter().any(|t| t.name == "broker__headers"));
+        person.call("broker__headers", None).await.unwrap();
+        assert_eq!(send(Method::POST, "/hub/api/rules", Some("me"), deny(Value::Null)).await, 204);
+        agent.call("broker__headers", None).await.unwrap();
+        assert_eq!(send(Method::POST, "/hub/api/blocks", Some("me"), block(true)).await, 204);
+        assert_eq!(send(Method::GET, "/hub/api/tools", Some("bot"), None).await, refused);
+        assert_eq!(send(Method::GET, "/hub/api/tools", Some("me"), None).await, 200);
+        assert_eq!(send(Method::POST, "/hub/api/blocks", Some("me"), block(false)).await, 204);
+        assert_eq!(send(Method::GET, "/hub/api/tools", Some("bot"), None).await, 200);
+        linked.abort();
+    }
+}
+
+#[tokio::test]
+async fn every_call_is_logged_with_its_caller_and_notice_tools_stay_hidden() {
+    let pilot = Pilot::start().await;
+    let (_engine, url) = TestEngine::serve(true).await;
+    connect(&pilot, "eng", &url).await;
+    let (_, tools) = pilot.send(Method::GET, "/api/tools?detail=name", None).await;
+    assert_eq!(tools["items"].as_array().unwrap().len(), 2, "agents never see the notice tools: {tools}");
+
+    let headers = HashMap::from([(HeaderName::from_static(CALLER_HEADER), HeaderValue::from_static("user_7"))]);
+    let agent = Upstream::connect(&format!("{}/mcp", pilot.base), headers).await.unwrap();
+    agent.call("eng__headers", None).await.unwrap();
+    agent.call("eng__headers", None).await.unwrap();
+
+    let (_, usage) = pilot.send(Method::GET, "/api/usage", None).await;
+    let eng = &usage["items"][0];
+    assert_eq!((eng["connection"].as_str(), eng["calls"].as_i64(), eng["failures"].as_i64()), (Some("eng"), Some(2), Some(0)));
+    assert_eq!(eng["callers"], json!(["user_7"]));
+    assert_eq!(eng["recent"][0]["tool"], "headers");
+}
+
+#[tokio::test]
+async fn an_engines_app_api_is_served_through_pilot() {
+    let pilot = Pilot::start().await;
+    let (_engine, url) = TestEngine::serve(true).await;
+    let app = url.trim_end_matches("/mcp").to_owned() + "/app";
+    let service = json!({ "display_name": "Broker", "url": url, "auth": { "kind": "none" }, "app_url": app, "caller_header": "x-user" });
+    assert_eq!(pilot.send(Method::PUT, "/api/services/broker", Some(service)).await.0, StatusCode::OK);
+
+    let answer = reqwest::Client::new()
+        .post(format!("{}/apps/broker/orders/7?full=1", pilot.base))
+        .header(CALLER_HEADER, "user_7")
+        .body("hello")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(answer.status(), 200);
+    let seen: Value = serde_json::from_slice(&answer.bytes().await.unwrap()).unwrap();
+    assert_eq!(
+        (seen["method"].as_str(), seen["path"].as_str(), seen["query"].as_str()),
+        (Some("POST"), Some("/app/orders/7"), Some("full=1"))
+    );
+    assert_eq!(seen["body"], "hello");
+    assert_eq!(seen["headers"]["x-user"], "user_7", "the caller goes to a service that asked, in its own header");
+
+    let missing = reqwest::get(format!("{}/apps/nothing/x", pilot.base)).await.unwrap();
+    assert_eq!(missing.status(), 404);
+}
+
+/// A Pilot with `broker` connected to a fresh engine (an app too), linked as `pi` to a Tower serving at the returned address.
+async fn linked_broker() -> (Pilot, Tower, String, TestEngine, JoinHandle<()>) {
+    let pilot = Pilot::start().await;
+    let at = free_port().await;
+    let tower = start_tower(at).await;
+    let link = link(&pilot, "pi", at);
+    let (engine, url) = TestEngine::serve(true).await;
+    let app = url.trim_end_matches("/mcp").to_owned() + "/app";
+    let service = json!({ "display_name": "Broker", "url": url, "auth": { "kind": "none" }, "app_url": app, "caller_header": "x-user" });
+    assert_eq!(pilot.send(Method::PUT, "/api/services/broker", Some(service)).await.0, StatusCode::OK);
+    connect(&pilot, "broker", &url).await;
+    eventually("Tower routes broker", async || tower.devices.serving_connection("broker").is_some()).await;
+    (pilot, tower, format!("http://{at}"), engine, link)
+}
+
+#[tokio::test]
+async fn an_agent_uses_every_device_through_hub_mcp() {
+    let (pilot, _tower, base, _engine, _link) = linked_broker().await;
+    let headers = HashMap::from([(HeaderName::from_static(CALLER_HEADER), HeaderValue::from_static("user_7"))]);
+    let agent = Upstream::connect(&format!("{base}/hub/mcp"), headers).await.unwrap();
+    let names = |tools: Vec<rmcp::model::Tool>| tools.into_iter().map(|t| t.name.to_string()).collect::<Vec<_>>();
+    assert_eq!(names(agent.tools().await.unwrap()), ["broker__change", "broker__headers"]);
+
+    let result = agent.call("broker__headers", None).await.unwrap();
+    assert_ne!(result.is_error, Some(true));
+    let (_, usage) = pilot.send(Method::GET, "/api/usage", None).await;
+    assert_eq!(usage["items"][0]["callers"], json!(["user_7"]), "the caller reaches the device");
+    let missing = agent.call("nowhere__x", None).await.unwrap_err().to_string();
+    assert!(missing.contains("is not available"), "{missing}");
+
+    // Callers name Tower by service name or cluster IP, never loopback: any Host is served.
+    let initialize = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+        "protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}});
+    let by_name = reqwest::Client::new()
+        .post(format!("{base}/hub/mcp"))
+        .header("host", "tower.waypoint:8100")
+        .header("accept", "application/json, text/event-stream")
+        .json(&initialize)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(by_name.status(), StatusCode::OK, "a service-name Host is served");
+
+    // A switch made through the hub reaches the device, and the agent hears that its tools changed.
+    let switch = json!({ "connection": "broker", "tools": { "change": false } });
+    let switched = reqwest::Client::new().post(format!("{base}/hub/api/tool-switches")).json(&switch).send().await.unwrap();
+    assert_eq!(switched.status(), 204);
+    tokio::time::timeout(Duration::from_secs(5), agent.tools_changed()).await.expect("the agent hears the change");
+    assert_eq!(names(agent.tools().await.unwrap()), ["broker__headers"]);
+}
+
+#[tokio::test]
+async fn consumers_read_the_event_log_by_pull_and_by_stream() {
+    let (_pilot, _tower, base, engine, _link) = linked_broker().await;
+    let notice = json!({ "kind": "order", "title": "AAPL filled", "body": "10 at 200" });
+    engine.raise_notice("e1", "order.filled", "AAPL", Some(notice.clone()));
+    let http = reqwest::Client::new();
+    let mut pulled = Value::Null;
+    for _ in 0..200 {
+        pulled = http.get(format!("{base}/hub/events?after=0")).send().await.unwrap().json().await.unwrap();
+        if !pulled["items"].as_array().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let first = &pulled["items"][0];
+    assert_eq!((first["device"].as_str(), first["source"].as_str(), first["event_id"].as_str()), (Some("pi"), Some("broker"), Some("e1")));
+    assert_eq!(first["notice"], notice, "the engine's notice reaches the log as given");
+    let cursor = pulled["next"].as_i64().unwrap();
+
+    // A stream resumes after the cursor it is given, and delivers what is committed later.
+    let mut stream =
+        http.get(format!("{base}/hub/events/stream")).header("last-event-id", cursor.to_string()).send().await.unwrap().bytes_stream();
+    engine.raise("e2", "order.filled", "MSFT");
+    let mut seen = String::new();
+    let read = async {
+        use futures_util::StreamExt;
+        while !seen.contains("\"e2\"") {
+            seen.push_str(&String::from_utf8_lossy(&stream.next().await.unwrap().unwrap()));
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), read).await.expect("the stream delivers the later notice");
+    assert!(!seen.contains("\"e1\""), "the stream starts after the cursor: {seen}");
+    assert!(seen.contains(&format!("id: {}", cursor + 1)), "{seen}");
+}
+
+#[tokio::test]
+async fn apps_and_management_reach_the_device_through_the_hub() {
+    let (pilot, _tower, base, _engine, _link) = linked_broker().await;
+    let http = reqwest::Client::new();
+
+    let answer =
+        http.post(format!("{base}/hub/apps/broker/orders/7?full=1")).header(CALLER_HEADER, "user_7").body("hello").send().await.unwrap();
+    assert_eq!(answer.status(), 200);
+    let seen: Value = answer.json().await.unwrap();
+    assert_eq!(
+        (seen["path"].as_str(), seen["body"].as_str(), seen["headers"]["x-user"].as_str()),
+        (Some("/app/orders/7"), Some("hello"), Some("user_7"))
+    );
+    assert_eq!(http.get(format!("{base}/hub/apps/maps/")).send().await.unwrap().status(), 503);
+
+    let listed: Value = http.get(format!("{base}/hub/api/connections")).send().await.unwrap().json().await.unwrap();
+    assert_eq!((listed["items"][0]["name"].as_str(), listed["items"][0]["device"].as_str()), (Some("broker"), Some("pi")));
+    let devices: Value = http.get(format!("{base}/hub/api/devices")).send().await.unwrap().json().await.unwrap();
+    let pi = &devices["items"][0];
+    assert_eq!((pi["id"].as_str(), pi["status"].as_str(), pi["kind"].as_str()), (Some("pi"), Some("online"), Some("cloud")));
+    assert_eq!((&pi["connections"], &pi["services"], &pi["apps"]), (&json!(["broker"]), &json!(["broker"]), &json!(["broker"])));
+    assert!(pi["last_seen"].is_i64(), "a linked device is recorded");
+
+    // A device added from a client waits until it links; it is listed, and can be forgotten.
+    let waiting = json!({ "kind": "pi", "wait_secs": 3600 });
+    assert_eq!(http.put(format!("{base}/hub/api/devices/pi-new")).json(&waiting).send().await.unwrap().status(), 201);
+    assert_eq!(http.put(format!("{base}/hub/api/devices/pi-new")).json(&waiting).send().await.unwrap().status(), 409);
+    let devices: Value = http.get(format!("{base}/hub/api/devices")).send().await.unwrap().json().await.unwrap();
+    let new = devices["items"].as_array().unwrap().iter().find(|d| d["id"] == "pi-new").expect("listed");
+    assert_eq!((new["status"].as_str(), new["kind"].as_str(), &new["connections"]), (Some("waiting"), Some("pi"), &json!([])));
+    assert_eq!(http.delete(format!("{base}/hub/api/devices/pi-new")).send().await.unwrap().status(), 204);
+    assert_eq!(http.delete(format!("{base}/hub/api/devices/home")).send().await.unwrap().status(), 400);
+
+    // Switched off through the hub, a connection offers nothing until it is on again.
+    for on in [false, true] {
+        let switched = http.patch(format!("{base}/hub/api/connections/broker")).json(&json!({ "enabled": on })).send().await.unwrap();
+        assert_eq!(switched.status(), 204);
+        let listed: Value = http.get(format!("{base}/hub/api/connections")).send().await.unwrap().json().await.unwrap();
+        assert_eq!(listed["items"].as_array().unwrap().iter().find(|c| c["name"] == "broker").unwrap()["enabled"], on);
+        let (_, offered) = pilot.send(Method::GET, "/api/tools/offered", None).await;
+        assert_eq!(offered["tools"].as_array().unwrap().is_empty(), !on, "{offered}");
+    }
+
+    // A connection no device offers as a service needs a device named; then it is made there.
+    let (_other_engine, other) = TestEngine::serve(true).await;
+    let raw = json!({ "name": "raw", "url": other, "auth": { "kind": "none" } });
+    assert_eq!(http.post(format!("{base}/hub/api/connections")).json(&raw).send().await.unwrap().status(), 404);
+    assert_eq!(http.post(format!("{base}/hub/api/connections?device=pi")).json(&raw).send().await.unwrap().status(), 200);
+    pilot.until("/api/connections", |b| b["items"].as_array().unwrap().iter().any(|i| i["name"] == "raw")).await;
+    assert_eq!(http.delete(format!("{base}/hub/api/connections/broker")).send().await.unwrap().status(), 204);
+    pilot.until("/api/connections", |b| b["items"].as_array().unwrap().iter().all(|i| i["name"] != "broker")).await;
+}
+
+/// An agent on the older protocol: it initializes, and hears changes on its session.
+#[derive(Clone, Default)]
+struct OlderAgent {
+    heard: std::sync::Arc<tokio::sync::Notify>,
+}
+
+impl rmcp::ClientHandler for OlderAgent {
+    fn get_info(&self) -> rmcp::model::ClientConfig {
+        rmcp::model::ClientConfig::default()
+    }
+
+    async fn on_tool_list_changed(&self, _: rmcp::service::NotificationContext<rmcp::RoleClient>) {
+        self.heard.notify_one();
+    }
+}
+
+#[tokio::test]
+async fn an_agent_on_the_older_protocol_hears_changes_on_its_session() {
+    use rmcp::{
+        model::ProtocolVersion,
+        service::{ClientLifecycleMode, ClientServiceExt},
+        transport::StreamableHttpClientTransport,
+    };
+    let (_pilot, tower, base, _engine, _link) = linked_broker().await;
+    let agent = OlderAgent::default();
+    // An older client knows only the initialize handshake.
+    let transport = StreamableHttpClientTransport::from_uri(format!("{base}/hub/mcp"));
+    let session = agent.clone().serve_with_lifecycle(transport, ClientLifecycleMode::Initialize).await.unwrap();
+    assert_eq!(session.peer_info().unwrap().protocol_version, ProtocolVersion::V_2025_11_25);
+    let tools = session.list_all_tools().await.unwrap();
+    assert_eq!(tools.len(), 2);
+
+    tower.devices.notify();
+    tokio::time::timeout(Duration::from_secs(5), agent.heard.notified()).await.expect("the older agent hears the change");
+}
+
+#[tokio::test]
+async fn icons_go_through_the_hub_to_the_device_that_keeps_them() {
+    let (_pilot, _tower, base, _engine, _link) = linked_broker().await;
+    let http = reqwest::Client::new();
+    let svg = br#"<svg xmlns="http://www.w3.org/2000/svg"/>"#.to_vec();
+    // With one device linked, an upload needs no device named.
+    let uploaded = http
+        .put(format!("{base}/hub/api/icons/grafana?mono=true"))
+        .header("content-type", "image/svg+xml")
+        .body(svg.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(uploaded.status(), StatusCode::NO_CONTENT);
+    let listed: Value = http.get(format!("{base}/hub/api/icons")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(listed["items"], json!([{ "name": "grafana", "content_type": "image/svg+xml", "mono": true, "device": "pi" }]));
+    let served = http.get(format!("{base}/hub/api/icons/grafana")).send().await.unwrap();
+    assert_eq!(served.headers()["content-type"], "image/svg+xml");
+    assert_eq!(served.bytes().await.unwrap().to_vec(), svg);
+    assert_eq!(http.get(format!("{base}/hub/api/icons/nothing")).send().await.unwrap().status(), StatusCode::NOT_FOUND);
+}

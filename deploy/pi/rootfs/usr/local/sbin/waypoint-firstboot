@@ -1,0 +1,34 @@
+#!/bin/sh
+# Turns this Pi into the tenant's device, once (ADR 0002, decision 8): joins the tailnet with the one-time key from waypoint.txt,
+# makes Pilot's secret key, starts Pilot, and blanks the key. Fails loud and is retried until it is done.
+set -eu
+
+boot=$(findmnt -no TARGET -t vfat)
+key=$(sed -n 's/^WAYPOINT_AUTH_KEY=//p' "$boot/waypoint.txt")
+tenant=$(sed -n 's/^WAYPOINT_TENANT=//p' "$boot/waypoint.txt")
+# Where sign-ins come back to, `https://<public address>/hub/<tenant>`. Without it, services that sign in with OAuth cannot be connected.
+base=$(sed -n 's/^WAYPOINT_BASE_URL=//p' "$boot/waypoint.txt")
+[ -n "$key" ] && [ -n "$tenant" ] || { echo "waypoint.txt has no key or tenant: this image was not made for a person" >&2; exit 1; }
+echo "$tenant" | grep -Eq '^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$' || { echo "waypoint.txt: bad tenant" >&2; exit 1; }
+# The id the Hub gave it when its image was made (it is listed as waiting until it links); an older image names itself by its MAC.
+device=$(sed -n 's/^WAYPOINT_DEVICE=//p' "$boot/waypoint.txt")
+[ -n "$device" ] || device="pi-$(tr -d : </sys/class/net/eth0/address)"
+echo "$device" | grep -Eq '^pi-[a-z0-9-]{1,60}$' || { echo "waypoint.txt: bad device" >&2; exit 1; }
+
+# --ssh: the tailnet policy lets only its admins in (docs/adapters/tailscale.md), so the person can read a Pi's logs; the image runs no other SSH server.
+tailscale up --auth-key="$key" --hostname="$device" --advertise-tags="tag:pilot,tag:tenant-$tenant" --ssh
+
+umask 077
+mkdir -p /etc/waypoint
+cat >/etc/waypoint/pilot.env.new <<ENV
+PILOT_DEVICE_ID=$device
+PILOT_TOWER_URL=http://tower-$tenant:8100
+${base:+PILOT_BASE_URL=$base}
+PILOT_DATABASE_PATH=/var/lib/pilot/pilot.db
+PILOT_SECRET_KEY=$(head -c 32 /dev/urandom | base64)
+PILOT_ICONS_DIR=/var/lib/pilot/icons
+ENV
+mv /etc/waypoint/pilot.env.new /etc/waypoint/pilot.env
+
+: >"$boot/waypoint.txt"
+systemctl enable --now pilot.service

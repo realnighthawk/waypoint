@@ -1,0 +1,58 @@
+//! Tower: a tenant's front door to every device's capabilities (ADR 0001). Devices link to it and declare what they serve; Tower
+//! sends each request over the link of the device that declared the name, and keeps the event log.
+
+pub mod auth;
+pub mod clerk;
+pub mod config;
+pub mod devices;
+pub mod events;
+pub mod hub;
+pub mod jwt;
+pub mod key;
+pub mod kubernetes;
+pub mod link;
+pub mod mcp;
+pub mod peer;
+pub mod records;
+
+use std::sync::Arc;
+
+use axum::{Router, middleware, routing::get};
+use sqlx::PgPool;
+use tokio::sync::watch;
+
+#[derive(Clone)]
+pub struct Tower {
+    pub db: PgPool,
+    pub devices: Arc<devices::Devices>,
+    /// Ticks whenever notices are committed, to wake event streams.
+    pub committed: Arc<watch::Sender<()>>,
+    /// Names the node behind each link, to bind device ids to. Without one, any peer that reaches Tower may link as any device.
+    pub peers: Option<Arc<dyn peer::PeerIdentity>>,
+    /// Proves to devices that this is their Tower.
+    pub key: common::tls::TowerKey,
+    /// Names each caller. Without one, whoever reaches Tower is served.
+    pub auth: Option<auth::Auth>,
+}
+
+impl Tower {
+    pub fn new(db: PgPool, key: common::tls::TowerKey) -> Self {
+        Self { db, key, devices: Arc::default(), committed: Arc::new(watch::channel(()).0), peers: None, auth: None }
+    }
+}
+
+/// Tower's schema.
+pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!();
+
+pub fn router(tower: Tower) -> Router {
+    Router::new()
+        .merge(hub::routes())
+        .merge(auth::routes())
+        .route_service("/hub/mcp", mcp::service(tower.clone()))
+        .route_layer(middleware::from_fn_with_state(tower.clone(), auth::check))
+        // Below here nobody is asked who they are: devices are known by their node (`peer`), and the open routes carry no token by design.
+        .merge(hub::open_routes())
+        .route("/healthz", get(|| async { "ok" }))
+        .route(common::link::LINK_PATH, get(link::accept))
+        .with_state(tower)
+}

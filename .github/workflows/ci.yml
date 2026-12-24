@@ -1,0 +1,92 @@
+# Tests the workspace and checks the charts on every push and pull request. From main it publishes the images to
+# ghcr.io/<owner>/<repository>-{tower,pilot} and the charts to ghcr.io/<owner>/<repository>-charts; in a private copy, only when run by hand. Everything runs on GitHub's own runners: a pull request's code must never reach anyone's machines.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  CHARTS: deploy/charts
+  # The service charts; each depends on the library chart waypoint-lib.
+  CHART_ORDER: tower pilot
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    env:
+      # The runner's disk does not hold every test binary with debug info, and Postgres beside them.
+      CARGO_PROFILE_DEV_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # The integration tests start Postgres in Docker (testcontainers), which the runner provides.
+      - run: cargo test --workspace --locked
+
+  charts:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/setup-helm@v4
+      - name: Build chart dependencies
+        run: for chart in $CHART_ORDER; do helm dependency build "$CHARTS/$chart"; done
+      - name: Lint
+        run: |
+          helm lint "$CHARTS/tower" --set database.url=postgres://lint
+          helm lint "$CHARTS/pilot" --set deviceId=lint --set towerUrl=http://lint --set icons.endpoint=http://s3 --set icons.bucket=icons --set icons.existingSecret.name=icons
+      - name: Validate against the Kubernetes schemas
+        run: |
+          curl -sSfL https://github.com/yannh/kubeconform/releases/download/v0.7.0/kubeconform-linux-amd64.tar.gz | tar -xz kubeconform
+          pilot="--set deviceId=ci --set towerUrl=http://ci --set icons.endpoint=http://s3 --set icons.bucket=icons --set icons.existingSecret.name=icons"
+          tailnet="--set tailnet.enabled=true --set tailnet.authKey.existingSecret.name=ts"
+          { helm template ci "$CHARTS/tower" --set database.url=postgres://ci; echo ---
+            helm template ci "$CHARTS/pilot" $pilot; echo ---
+            helm template ci "$CHARTS/tower" --set database.url=postgres://ci $tailnet; echo ---
+            helm template ci "$CHARTS/pilot" $pilot $tailnet; } | ./kubeconform -strict -summary
+
+  publish:
+    if: github.ref == 'refs/heads/main' && (!github.event.repository.private || github.event_name == 'workflow_dispatch')
+    needs: [test, charts]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # the commit count is the version's patch
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: azure/setup-helm@v4
+      - name: Images, then the charts that run them, under one version
+        env:
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          registry=ghcr.io/${REPOSITORY,,}
+          for chart in $CHART_ORDER; do
+            base=$(awk -F': *' '/^version:/ {print $2; exit}' "$CHARTS/$chart/Chart.yaml")
+            version="${base%.*}.$(git rev-list --count HEAD)"
+            docker buildx build --platform linux/amd64,linux/arm64 --target "$chart" --push \
+              --tag "$registry-$chart:$version" --tag "$registry-$chart:main" .
+            helm dependency build "$CHARTS/$chart"
+            helm package "$CHARTS/$chart" --version "$version" --app-version "$version" --destination dist
+            helm push "dist/$chart-$version.tgz" "oci://$registry-charts"
+          done

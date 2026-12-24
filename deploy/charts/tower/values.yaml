@@ -1,0 +1,55 @@
+image:
+  repository: ghcr.io/realnighthawk/waypoint-tower
+  # Defaults to the chart's appVersion.
+  tag: ""
+
+# Tower's Postgres, for the event log: a URL, or an existing Secret holding one.
+database:
+  url: ""
+  existingSecret:
+    name: ""
+    key: database-url
+
+service:
+  enabled: true
+  port: 8100
+
+# Admit only who should reach Tower (the router, the tenant's agents, its devices). Off here: the tenant chart knows who those are.
+networkPolicy:
+  enabled: false
+  ingress: []
+
+resources:
+  requests: { cpu: 50m, memory: 64Mi }
+  limits: { memory: 256Mi }
+
+# Tuning, as TOWER_* variables (TOWER_EVENT_RETENTION_DAYS, ...), and anything else the pod needs: sidecars, volumes, scheduling. All
+# optional. (Devices reach Tower over a tailnet with `tailnet`, below.)
+extraEnv: {}
+extraEnvFrom: []
+extraContainers: []
+extraVolumes: []
+extraVolumeMounts: []
+podAnnotations: {}
+# Extra pod labels: what a parent chart's NetworkPolicies select on (its MinIO's client label, say).
+podLabels: {}
+imagePullSecrets: []
+nodeSelector: {}
+tolerations: []
+affinity: {}
+
+# Join a tailnet with a Tailscale sidecar (_tailnet.tpl): userspace, so it needs no privileges. authKey names a Secret holding an OAuth
+# client's secret (Keys: Auth Keys write, owning the tags). hostname defaults to the release's full name; it and the tags are templates, so
+# a parent chart can make them its own (tower-{{ .Release.Namespace }}).
+tailnet:
+  enabled: false
+  hostname: ""
+  tags: [tag:tower]
+  authKey:
+    existingSecret:
+      name: ""
+      key: client-secret
+  image:
+    repository: ghcr.io/tailscale/tailscale
+    tag: v1.106.4
+  socksPort: 1055

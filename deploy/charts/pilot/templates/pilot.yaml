@@ -1,0 +1,57 @@
+{{- $key := printf "%s-key" (include "waypoint.fullname" .) }}
+{{- $env := list
+  "- name: PILOT_DATABASE_PATH\n  value: /data/pilot.db"
+  (include "waypoint.secretEnv" (dict "env" "PILOT_SECRET_KEY" "ref" .Values.secretKey.existingSecret "fallback" (dict "name" $key "key" "secret-key")))
+  (printf "- name: PILOT_DEVICE_ID\n  value: %s" (required "deviceId is required" .Values.deviceId | quote))
+  (printf "- name: PILOT_TOWER_URL\n  value: %s" (tpl (required "towerUrl is required" .Values.towerUrl) . | quote))
+  "- name: PILOT_LISTEN\n  value: \"0.0.0.0:8000\""
+  (printf "- name: PILOT_ICONS_ENDPOINT\n  value: %s" (required "icons.endpoint is required" .Values.icons.endpoint | quote))
+  (printf "- name: PILOT_ICONS_BUCKET\n  value: %s" (required "icons.bucket is required" .Values.icons.bucket | quote))
+  (include "waypoint.secretEnv" (dict "env" "PILOT_ICONS_ACCESS_KEY" "fallback" (dict "name" (required "icons.existingSecret.name is required" .Values.icons.existingSecret.name) "key" .Values.icons.existingSecret.accessKeyKey)))
+  (include "waypoint.secretEnv" (dict "env" "PILOT_ICONS_SECRET_KEY" "fallback" (dict "name" .Values.icons.existingSecret.name "key" .Values.icons.existingSecret.secretKeyKey)))
+}}
+{{- with .Values.icons.prefix }}
+{{- $env = append $env (printf "- name: PILOT_ICONS_PREFIX\n  value: %s" (. | quote)) }}
+{{- end }}
+{{- with .Values.icons.region }}
+{{- $env = append $env (printf "- name: PILOT_ICONS_REGION\n  value: %s" (. | quote)) }}
+{{- end }}
+{{- if .Values.tailnet.enabled }}
+{{- /* The link to Tower goes over the tailnet; tailnet names are resolved there (socks5h). */}}
+{{- $env = append $env (printf "- name: PILOT_TOWER_PROXY\n  value: \"socks5h://127.0.0.1:%v\"" .Values.tailnet.socksPort) }}
+{{- end }}
+{{- with .Values.baseUrl }}
+{{- $env = append $env (printf "- name: PILOT_BASE_URL\n  value: %s" (tpl . $ | quote)) }}
+{{- end }}
+{{- /* Recreate: two Pilots must never have the one SQLite file open. */}}
+{{ include "waypoint.workload" (dict "root" . "port" 8000 "env" (join "\n" $env) "strategy" "Recreate" "data" true) }}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "waypoint.fullname" . }}
+  labels:
+    {{- include "waypoint.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 1Gi
+{{- if not .Values.secretKey.existingSecret.name }}
+---
+{{- /* Made once: an existing key is read back, so an upgrade never replaces it. */}}
+{{- $existing := lookup "v1" "Secret" .Release.Namespace $key }}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ $key }}
+  labels:
+    {{- include "waypoint.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/resource-policy: keep
+type: Opaque
+data:
+  secret-key: {{ if $existing }}{{ index $existing.data "secret-key" }}{{ else }}{{ randBytes 32 | b64enc }}{{ end }}
+{{- end }}

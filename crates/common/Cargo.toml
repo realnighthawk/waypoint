@@ -1,0 +1,37 @@
+[package]
+name = "common"
+description = "What Tower and Pilot share: the device contract and the client for an MCP server further down."
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+rmcp = { workspace = true, features = ["client", "transport-streamable-http-client-reqwest", "reqwest", "auth"] }
+reqwest.workspace = true
+http.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+axum.workspace = true
+tokio-yamux.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true
+rcgen.workspace = true
+sha2.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+futures-util.workspace = true
+tracing.workspace = true
+anyhow.workspace = true
+tokio-util.workspace = true
+
+[features]
+# An MCP engine to test against, for this crate's tests and Tower's and Pilot's.
+testing = ["rmcp/server", "rmcp/transport-streamable-http-server"]
+
+[dev-dependencies]
+common = { path = ".", features = ["testing"] }
+anyhow.workspace = true

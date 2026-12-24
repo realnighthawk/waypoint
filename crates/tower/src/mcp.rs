@@ -1,0 +1,163 @@
+//! `/hub/mcp`: one MCP server for every linked device. `tools/list` asks each device for what it offers now; a call goes to the device
+//! that declared the tool's connection, with the caller passed on. `tools/list_changed` is sent whenever a device links, unlinks,
+//! declares, or says its tools changed: to a subscription on the 2026 protocol, to the session itself on older ones.
+
+use common::contract::{AGENT_HEADER, CALL_TOOL_PATH, CALLER_HEADER, OFFERED_TOOLS_PATH, OfferedTools, ToolCall, ToolName};
+use futures_util::future::join_all;
+use http::{HeaderMap, HeaderName};
+use rmcp::{
+    ErrorData, ServerHandler,
+    model::{
+        CallToolRequestParams, CallToolResponse, CallToolResult, ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig,
+        SubscriptionFilter, Tool,
+    },
+    service::{NotificationContext, RequestContext, RoleServer, SubscriptionContext},
+    transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager},
+};
+use tokio::sync::broadcast::error::RecvError;
+
+use crate::Tower;
+
+#[derive(Clone)]
+pub struct Hub {
+    tower: Tower,
+}
+
+pub fn service(tower: Tower) -> StreamableHttpService<Hub, LocalSessionManager> {
+    StreamableHttpService::new(
+        move || Ok(Hub { tower: tower.clone() }),
+        Default::default(),
+        // Callers reach Tower by cluster IP, by service name and by a public host through a proxy in front of it, so no fixed host list
+        // fits; the DNS-rebinding guard protects a server a browser can reach on loopback, which Tower is not.
+        StreamableHttpServerConfig::default().with_legacy_session_mode(true).disable_allowed_hosts(),
+    )
+}
+
+fn internal(e: impl std::fmt::Display) -> ErrorData {
+    ErrorData::internal_error(e.to_string(), None)
+}
+
+async fn body(answer: http::Response<axum::body::Body>) -> Result<(http::StatusCode, Vec<u8>), ErrorData> {
+    let status = answer.status();
+    Ok((status, axum::body::to_bytes(answer.into_body(), usize::MAX).await.map_err(internal)?.to_vec()))
+}
+
+/// Who is asking, as the auth layer stamped it on the request: what a device is told.
+fn caller(context: &RequestContext<RoleServer>) -> HeaderMap {
+    let Some(parts) = context.extensions.get::<http::request::Parts>() else { return HeaderMap::new() };
+    [CALLER_HEADER, AGENT_HEADER]
+        .into_iter()
+        .filter_map(|name| Some((HeaderName::from_static(name), parts.headers.get(name)?.clone())))
+        .collect()
+}
+
+impl Hub {
+    /// What one device offers the caller now, keeping only the connections Tower routes to it.
+    async fn offered(&self, device: String, caller: &HeaderMap) -> Vec<Tool> {
+        let mut request = http::Request::get(OFFERED_TOOLS_PATH).body(axum::body::Body::empty()).expect("a valid request");
+        request.headers_mut().extend(caller.clone());
+        let read = async {
+            let (status, bytes) = body(self.tower.devices.request(&device, request).await.map_err(internal)?).await?;
+            if !status.is_success() {
+                return Err(internal(format!("answered {status}")));
+            }
+            serde_json::from_slice::<OfferedTools>(&bytes).map_err(internal)
+        };
+        match read.await {
+            Ok(offered) => offered
+                .tools
+                .into_iter()
+                .filter(|tool| {
+                    let connection = ToolName::parse(&tool.name).map(|n| n.connection).unwrap_or_default();
+                    self.tower.devices.serving_connection(&connection).as_deref() == Some(device.as_str())
+                })
+                .map(|mut tool| {
+                    // An agent knows which device it is using.
+                    tool.description = Some(format!("On {device}. {}", tool.description.unwrap_or_default()).trim_end().to_owned().into());
+                    tool
+                })
+                .collect(),
+            Err(e) => {
+                // Offline is visible: its tools leave the list, and the log says why.
+                tracing::warn!(device, error = %e.message, "a linked device did not list its tools");
+                Vec::new()
+            }
+        }
+    }
+}
+
+impl ServerHandler for Hub {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().enable_tool_list_changed().build())
+    }
+
+    fn accepted_subscription_filter(&self, requested: &SubscriptionFilter) -> Option<SubscriptionFilter> {
+        Some(requested.supported_by(&self.get_info().capabilities))
+    }
+
+    async fn listen(&self, context: SubscriptionContext) -> Result<(), ErrorData> {
+        let mut changed = self.tower.devices.subscribe();
+        loop {
+            tokio::select! {
+                () = context.cancelled() => return Ok(()),
+                heard = changed.recv() => match heard {
+                    Ok(()) | Err(RecvError::Lagged(_)) => context.sink().notify_tool_list_changed().await.map_err(internal)?,
+                    Err(RecvError::Closed) => return Ok(()),
+                },
+            }
+        }
+    }
+
+    async fn on_initialized(&self, context: NotificationContext<RoleServer>) {
+        // Only clients on the older protocol initialize; they hear changes on their session.
+        let mut changed = self.tower.devices.subscribe();
+        tokio::spawn(async move {
+            loop {
+                match changed.recv().await {
+                    Ok(()) | Err(RecvError::Lagged(_)) => {
+                        if context.peer.notify_tool_list_changed().await.is_err() {
+                            return; // the session is gone
+                        }
+                    }
+                    Err(RecvError::Closed) => return,
+                }
+            }
+        });
+    }
+
+    async fn list_tools(
+        &self,
+        _: Option<PaginatedRequestParams>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, ErrorData> {
+        let devices = self.tower.devices.linked();
+        let caller = caller(&context);
+        let mut tools: Vec<Tool> = join_all(devices.into_iter().map(|d| self.offered(d, &caller))).await.into_iter().flatten().collect();
+        tools.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(ListToolsResult::with_all_items(tools))
+    }
+
+    async fn call_tool(&self, request: CallToolRequestParams, context: RequestContext<RoleServer>) -> Result<CallToolResponse, ErrorData> {
+        let name = ToolName::parse(&request.name).map_err(|e| ErrorData::invalid_params(e.to_string(), None))?;
+        let device = self.tower.devices.serving_connection(&name.connection).ok_or_else(|| {
+            tracing::warn!(tool = %name, "called, and no linked device serves its connection");
+            ErrorData::invalid_params(format!("{name} is not available"), None)
+        })?;
+        let call = ToolCall { name: name.to_string(), arguments: request.arguments };
+        let forwarded = http::Request::post(CALL_TOOL_PATH).header(http::header::CONTENT_TYPE, "application/json");
+        let mut forwarded = forwarded.body(axum::body::Body::from(serde_json::to_vec(&call).map_err(internal)?)).map_err(internal)?;
+        forwarded.headers_mut().extend(caller(&context));
+        // Which device failed, and how, is for the log: the caller hears only that the tool did not answer.
+        let unanswered = |why: String| {
+            tracing::warn!(tool = %name, device, why, "a device did not answer a call");
+            internal(format!("{name} is not available right now"))
+        };
+        let (status, bytes) = body(self.tower.devices.request(&device, forwarded).await.map_err(|e| unanswered(e.to_string()))?).await?;
+        let message = || serde_json::from_slice::<serde_json::Value>(&bytes).ok().and_then(|v| v["error"].as_str().map(str::to_owned));
+        match status {
+            s if s.is_success() => Ok(serde_json::from_slice::<CallToolResult>(&bytes).map_err(internal)?.into()),
+            s if s.is_client_error() => Err(ErrorData::invalid_params(message().unwrap_or_else(|| s.to_string()), None)),
+            s => Err(internal(message().unwrap_or_else(|| unanswered(s.to_string()).message.into_owned()))),
+        }
+    }
+}

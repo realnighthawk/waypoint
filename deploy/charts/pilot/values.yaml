@@ -1,0 +1,75 @@
+image:
+  repository: ghcr.io/realnighthawk/waypoint-pilot
+  # Defaults to the chart's appVersion.
+  tag: ""
+
+# This device's name to Tower ([a-z0-9-], unique in the tenant). Required.
+deviceId: ""
+# Tower's base URL. Required. Rendered as a template, so it may name the namespace ("http://tower.{{ .Release.Namespace }}:8100").
+towerUrl: ""
+# Where a person's browser reaches this device's sign-in, through Tower: "<public address>/hub". Needed only for OAuth.
+baseUrl: ""
+
+# The key that seals every stored credential: 32 bytes, base64. Without an existing Secret the chart makes one once and keeps it
+# across upgrades and uninstall, since losing it loses every credential.
+secretKey:
+  existingSecret:
+    name: ""
+    key: secret-key
+
+# The S3 store (MinIO, or any other) that keeps icons. Required: endpoint, bucket and a Secret with the access and secret keys.
+icons:
+  endpoint: ""
+  bucket: ""
+  # A folder of its own in the bucket, for a device that shares its tenant's bucket. Empty: the bucket's top.
+  prefix: ""
+  region: ""
+  existingSecret:
+    name: ""
+    accessKeyKey: access-key
+    secretKeyKey: secret-key
+
+# Nothing needs to reach Pilot: Tower's requests come over the link Pilot dials. No Service, and no ingress allowed (the kubelet's
+# probes come from the node, which a NetworkPolicy always admits). Use `kubectl port-forward` to reach it by hand.
+service:
+  enabled: false
+networkPolicy:
+  enabled: true
+  ingress: []
+
+resources:
+  requests: { cpu: 50m, memory: 64Mi }
+  limits: { memory: 512Mi }
+
+# Tuning, as PILOT_* variables (PILOT_CALLER_SESSION_IDLE_SECS, PILOT_EVENTS_POLL_MILLIS, PILOT_CALL_LOG_DAYS), and anything else the
+# pod needs. All optional.
+extraEnv: {}
+extraEnvFrom: []
+extraContainers: []
+extraVolumes: []
+extraVolumeMounts: []
+podAnnotations: {}
+# Extra pod labels: what a parent chart's NetworkPolicies select on (its MinIO's client label, say).
+podLabels: {}
+imagePullSecrets: []
+nodeSelector: {}
+tolerations: []
+affinity: {}
+
+# Join a tailnet with a Tailscale sidecar (_tailnet.tpl): userspace, so it needs no privileges. authKey names a Secret holding either an
+# OAuth client's secret (kind: oauth; Keys: Auth Keys write, owning the tags), or the device's own one-time auth key (kind: key; the key
+# carries the tags). hostname defaults to the release's full name; it and the tags are templates, so
+# a parent chart can make them its own (tower-{{ .Release.Namespace }}).
+tailnet:
+  enabled: false
+  hostname: ""
+  tags: [tag:pilot]
+  authKey:
+    kind: oauth
+    existingSecret:
+      name: ""
+      key: client-secret
+  image:
+    repository: ghcr.io/tailscale/tailscale
+    tag: v1.106.4
+  socksPort: 1055

@@ -1,0 +1,204 @@
+//! What an app gets: its capability is a connection with tools, a missing permission takes the tools away and says why, and what the
+//! person disconnected stays so.
+
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+
+use axum::{Router, body::Body, http::Request};
+use pilot_native::{Capability, CapabilityError, InUse, LinkState, Observer, Offer, Pilot, Settings};
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+#[derive(Default)]
+struct Clock {
+    denied: AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl Capability for Clock {
+    fn tools(&self) -> Result<String, CapabilityError> {
+        if self.denied.load(Ordering::SeqCst) {
+            return Err(CapabilityError::Unavailable { reason: "the clock is not allowed".into() });
+        }
+        Ok(json!([{ "name": "now", "description": "The time.", "inputSchema": { "type": "object" }, "annotations": { "readOnlyHint": true } }]).to_string())
+    }
+
+    fn about(&self, _: String, arguments: String) -> Result<Option<String>, CapabilityError> {
+        Ok(arguments.contains("Goa").then(|| "the time in Goa".into()))
+    }
+
+    async fn call(&self, tool: String, arguments: String) -> Result<String, CapabilityError> {
+        if arguments.contains("mars") {
+            return Err(CapabilityError::Failed { reason: "no clock there".into() });
+        }
+        if arguments.contains("forever") {
+            std::future::pending::<()>().await;
+        }
+        Ok(format!("{tool} {arguments}"))
+    }
+}
+
+#[derive(Default)]
+struct Seen(Mutex<Vec<LinkState>>, Mutex<Vec<InUse>>);
+
+impl Observer for Seen {
+    fn link_changed(&self, state: LinkState) -> Result<(), CapabilityError> {
+        self.0.lock().unwrap().push(state);
+        Ok(())
+    }
+    fn in_use(&self, calls: Vec<InUse>) -> Result<(), CapabilityError> {
+        *self.1.lock().unwrap() = calls;
+        Ok(())
+    }
+}
+
+fn start(dir: &std::path::Path, clock: Arc<Clock>, seen: Arc<Seen>) -> Arc<Pilot> {
+    let settings = Settings {
+        data_dir: dir.to_str().unwrap().into(),
+        secret_key: "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=".into(),
+        device_id: "mac".into(),
+        kind: "mac".into(),
+        tower_url: "http://127.0.0.1:9".into(),
+        stopped: false,
+    };
+    let offer = Offer { name: "clock".into(), display_name: "Clock".into(), description: "Tells the time.".into(), capability: clock };
+    Pilot::start(settings, vec![offer], seen).unwrap()
+}
+
+async fn send(app: &Router, method: &str, path: &str, body: Value) -> (u16, Value) {
+    let request = Request::builder().method(method).uri(path).header("content-type", "application/json").body(Body::from(body.to_string()));
+    let answer = app.clone().oneshot(request.unwrap()).await.unwrap();
+    let status = answer.status().as_u16();
+    let bytes = axum::body::to_bytes(answer.into_body(), usize::MAX).await.unwrap();
+    (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+}
+
+async fn until(app: &Router, path: &str, check: impl Fn(&Value) -> bool) -> Value {
+    for _ in 0..100 {
+        let (_, body) = send(app, "GET", path, Value::Null).await;
+        if check(&body) {
+            return body;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    panic!("{path} never became as expected: {}", send(app, "GET", path, Value::Null).await.1);
+}
+
+#[test]
+fn an_apps_capability_is_a_connection_like_any_other() {
+    let dir = tempfile::tempdir().unwrap();
+    let (clock, seen) = (Arc::new(Clock::default()), Arc::new(Seen::default()));
+    let pilot = start(dir.path(), clock.clone(), seen.clone());
+    let test = tokio::runtime::Runtime::new().unwrap();
+    test.block_on(async {
+        let status = |want: &'static str| move |b: &Value| b["items"][0]["status"] == want;
+        until(&pilot.app, "/api/connections", status("available")).await;
+        until(&pilot.app, "/api/tools/offered", |b| b["tools"][0]["name"] == "clock__now").await;
+
+        let (code, answer) =
+            send(&pilot.app, "POST", "/api/tools/call", json!({ "name": "clock__now", "arguments": { "in": "Goa" } })).await;
+        assert_eq!((code, &answer["content"][0]["text"]), (200, &json!(r#"now {"in":"Goa"}"#)), "{answer}");
+        let (code, answer) =
+            send(&pilot.app, "POST", "/api/tools/call", json!({ "name": "clock__now", "arguments": { "in": "mars" } })).await;
+        assert_eq!((code, &answer["isError"], &answer["content"][0]["text"]), (200, &json!(true), &json!("no clock there")), "{answer}");
+
+        // The app reads the same log, a page at a time, and is told in words what it asked wrongly.
+        let page = |path: &str| pilot.request("GET".into(), path.to_owned(), None);
+        let calls: Value = serde_json::from_str(&page("/api/calls").await.unwrap()).unwrap();
+        let oks: Vec<_> = calls["items"].as_array().unwrap().iter().map(|c| c["ok"].as_bool().unwrap()).collect();
+        assert_eq!(oks, [false, true], "newest first: {calls}");
+        assert_eq!((&calls["items"][0]["detail"], &calls["items"][1]["detail"]), (&Value::Null, &json!("the time in Goa")));
+        assert_eq!((&calls["items"][0]["error"], &calls["items"][1]["error"]), (&json!("no clock there"), &Value::Null));
+        let older = page(&format!("/api/calls?before={}", calls["items"][0]["id"])).await.unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&older).unwrap()["items"].as_array().unwrap().len(), 1);
+        let off = json!({ "connection": "clock", "tools": { "now": false } }).to_string();
+        assert_eq!(pilot.request("POST".into(), "/api/tool-switches".into(), Some(off.clone())).await.unwrap(), "");
+        until(&pilot.app, "/api/tools/offered", |b| b["tools"] == json!([])).await;
+        pilot.request("POST".into(), "/api/tool-switches".into(), Some(off.replace("false", "true"))).await.unwrap();
+        let wrong = json!({ "connection": "clock", "tools": { "later": false } }).to_string();
+        let said = pilot.request("POST".into(), "/api/tool-switches".into(), Some(wrong)).await.unwrap_err().to_string();
+        assert_eq!(said, r#""clock" has no tool "later""#);
+
+        // Switched off whole, it offers and runs nothing; on again, it is as it was.
+        let switch = |on: bool| pilot.request("PATCH".into(), "/api/connections/clock".into(), Some(json!({ "enabled": on }).to_string()));
+        switch(false).await.unwrap();
+        assert_eq!(send(&pilot.app, "GET", "/api/tools/offered", Value::Null).await.1["tools"], json!([]));
+        assert_eq!(send(&pilot.app, "POST", "/api/tools/call", json!({ "name": "clock__now" })).await.0, 400);
+        assert_eq!(send(&pilot.app, "GET", "/api/connections", Value::Null).await.1["items"][0]["enabled"], false);
+        switch(true).await.unwrap();
+        assert_eq!(send(&pilot.app, "POST", "/api/tools/call", json!({ "name": "clock__now" })).await.0, 200);
+
+        // A call shows while it runs. Stopped, it ends there and nothing runs, until the person resumes.
+        let in_use = async |want: &[InUse]| {
+            for _ in 0..100 {
+                if *seen.1.lock().unwrap() == want {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+            panic!("never in use: {want:?}");
+        };
+        let app = pilot.app.clone();
+        let endless = tokio::spawn(async move {
+            send(&app, "POST", "/api/tools/call", json!({ "name": "clock__now", "arguments": { "in": "Goa forever" } })).await
+        });
+        // By what it is about, which no call before it has: one that is just ending may still be listed.
+        in_use(&[InUse { connection: "clock".into(), tool: "now".into(), agent: None, detail: Some("the time in Goa".into()) }]).await;
+        pilot.set_stopped(true);
+        let (code, answer) = tokio::time::timeout(Duration::from_secs(5), endless).await.unwrap().unwrap();
+        assert_eq!((code, &answer["error"]), (502, &json!("clock__now was stopped before it finished")));
+        in_use(&[]).await;
+        let (code, answer) = send(&pilot.app, "POST", "/api/tools/call", json!({ "name": "clock__now" })).await;
+        assert_eq!((code, &answer["error"]), (400, &json!("clock__now is not available")));
+        let (_, log) = send(&pilot.app, "GET", "/api/calls?limit=2", Value::Null).await;
+        let said: Vec<_> = log["items"].as_array().unwrap().iter().map(|c| (&c["denied"], &c["error"])).collect();
+        assert_eq!(said, [(&json!(true), &json!("this device was stopped")), (&json!(false), &json!("stopped while it ran"))]);
+        pilot.set_stopped(false);
+        assert_eq!(send(&pilot.app, "POST", "/api/tools/call", json!({ "name": "clock__now" })).await.0, 200);
+
+        clock.denied.store(true, Ordering::SeqCst);
+        pilot.reopen("clock".into());
+        let gone = until(&pilot.app, "/api/connections", status("unavailable")).await;
+        assert_eq!(gone["items"][0]["last_error"], "the clock is not allowed");
+        let (_, offered) = send(&pilot.app, "GET", "/api/tools/offered", Value::Null).await;
+        assert_eq!(offered["tools"], json!([]));
+        clock.denied.store(false, Ordering::SeqCst);
+        pilot.reopen("clock".into());
+        until(&pilot.app, "/api/connections", status("available")).await;
+
+        for _ in 0..100 {
+            if matches!(seen.0.lock().unwrap().last(), Some(LinkState::Down { .. })) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        let states = seen.0.lock().unwrap().clone();
+        assert!(matches!(states.last(), Some(LinkState::Down { reason }) if reason.contains("127.0.0.1:9")), "{states:?}");
+
+        // Asked to, it dials at once and not when the next retry is due.
+        let tries = || seen.0.lock().unwrap().iter().filter(|s| matches!(s, LinkState::Down { .. })).count();
+        tokio::time::sleep(Duration::from_millis(3500)).await; // three tries in, the next is four seconds away
+        let before = tries();
+        pilot.dial();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(tries() > before, "dialed on demand");
+
+        assert_eq!(send(&pilot.app, "DELETE", "/api/connections/clock", Value::Null).await.0, 204);
+    });
+    drop(pilot);
+    let pilot = start(dir.path(), clock, seen);
+    test.block_on(async {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(send(&pilot.app, "GET", "/api/connections", Value::Null).await.1["items"], json!([]), "disconnected stays disconnected");
+        assert_eq!(
+            send(&pilot.app, "GET", "/api/services", Value::Null).await.1["items"][0]["name"],
+            "clock",
+            "and can be connected again"
+        );
+    });
+}

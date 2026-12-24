@@ -1,0 +1,10 @@
+{{- $env := include "waypoint.databaseEnv" (dict "root" . "env" "TOWER_DATABASE_URL") }}
+{{- $env = printf "%s\n- name: TOWER_LISTEN\n  value: \"0.0.0.0:8100\"" $env }}
+{{- if .Values.tailnet.enabled }}
+{{- $env = printf "%s\n- name: TOWER_TAILSCALE_SOCKET\n  value: /run/tailnet/tailscaled.sock" $env }}
+{{- end }}
+{{/* One replica, replaced rather than rolled: each device's link lives in the one Tower process (ADR 0001, known limits). */}}
+{{- $secret := include "waypoint.databaseSecret" . }}
+{{ include "waypoint.workload" (dict "root" . "port" 8100 "env" $env "replicas" 1 "strategy" "Recreate" "peers" true "rollOn" $secret) }}
+---
+{{ $secret }}

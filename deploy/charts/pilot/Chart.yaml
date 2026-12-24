@@ -1,0 +1,10 @@
+apiVersion: v2
+name: pilot
+description: A device's Waypoint tool interface. Dials its Tower and serves the device's engines and outside services as tools.
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+dependencies:
+  - name: waypoint-lib
+    version: 0.1.0
+    repository: file://../waypoint-lib
