@@ -1,0 +1,40 @@
+# Waypoint on one machine: Tower, its database, and this machine as its first device.
+#
+#   echo "PILOT_SECRET_KEY=$(openssl rand -base64 32)" >> .env
+#   docker compose up -d
+#
+# Agents connect to http://localhost:8100/hub/mcp. Tower asks nobody who they are until an identity adapter is on (docs/adapters), so it is open to
+# this machine alone: turn one on before you change 127.0.0.1 below.
+name: waypoint
+
+services:
+  tower:
+    image: ghcr.io/realnighthawk/waypoint-tower
+    restart: unless-stopped
+    ports: ["127.0.0.1:8100:8100"]
+    environment:
+      TOWER_DATABASE_URL: postgres://postgres:waypoint@database/postgres # reached only from here
+    depends_on:
+      database: { condition: service_healthy }
+
+  home:
+    image: ghcr.io/realnighthawk/waypoint-pilot
+    restart: unless-stopped
+    environment:
+      PILOT_DEVICE_ID: home
+      PILOT_TOWER_URL: http://tower:8100
+      PILOT_DATABASE_PATH: /data/pilot.db
+      PILOT_ICONS_DIR: /data/icons
+      PILOT_SECRET_KEY: ${PILOT_SECRET_KEY:?make one first, as the top of this file says}
+    volumes: ["home:/data"]
+
+  database:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment: { POSTGRES_PASSWORD: waypoint }
+    volumes: ["database:/var/lib/postgresql/data"]
+    healthcheck: { test: ["CMD", "pg_isready", "-U", "postgres"], interval: 2s, retries: 30 }
+
+volumes:
+  home:
+  database:
