@@ -40,7 +40,7 @@ Before Tower can be reached by anyone else, turn on a caller-identity adapter: w
   helm install home oci://ghcr.io/realnighthawk/waypoint-charts/pilot --set deviceId=home --set towerUrl=http://tower:8100 \
     --set icons.endpoint=… --set icons.bucket=… --set icons.existingSecret.name=…
   ```
-- CI (`.github/workflows/ci.yml`) tests, checks the charts against the Kubernetes schemas, and publishes the images and charts from `main`.
+- CI (`.github/workflows/ci.yml`) tests, and checks the charts against the Kubernetes schemas.
 
 ## Contributing
 

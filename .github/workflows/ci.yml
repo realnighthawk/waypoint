@@ -1,12 +1,11 @@
-# Tests the workspace and checks the charts on every push and pull request. From main it publishes the images to
-# ghcr.io/<owner>/<repository>-{tower,pilot} and the charts to ghcr.io/<owner>/<repository>-charts; in a private copy, only when run by hand. Everything runs on GitHub's own runners: a pull request's code must never reach anyone's machines.
+# Tests the workspace and checks the charts on every push and pull request, on GitHub's own runners: a pull request's code must never reach
+# anyone's machines. The images and charts people install are built and published elsewhere, from commits that passed this.
 name: CI
 
 on:
   push:
     branches: [main]
   pull_request:
-  workflow_dispatch:
 
 permissions:
   contents: read
@@ -57,36 +56,3 @@ jobs:
             helm template ci "$CHARTS/pilot" $pilot; echo ---
             helm template ci "$CHARTS/tower" --set database.url=postgres://ci $tailnet; echo ---
             helm template ci "$CHARTS/pilot" $pilot $tailnet; } | ./kubeconform -strict -summary
-
-  publish:
-    if: github.ref == 'refs/heads/main' && (!github.event.repository.private || github.event_name == 'workflow_dispatch')
-    needs: [test, charts]
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: read
-      packages: write
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0 # the commit count is the version's patch
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - uses: azure/setup-helm@v4
-      - name: Images, then the charts that run them, under one version
-        env:
-          REPOSITORY: ${{ github.repository }}
-        run: |
-          registry=ghcr.io/${REPOSITORY,,}
-          for chart in $CHART_ORDER; do
-            base=$(awk -F': *' '/^version:/ {print $2; exit}' "$CHARTS/$chart/Chart.yaml")
-            version="${base%.*}.$(git rev-list --count HEAD)"
-            docker buildx build --platform linux/amd64,linux/arm64 --target "$chart" --push \
-              --tag "$registry-$chart:$version" --tag "$registry-$chart:main" .
-            helm dependency build "$CHARTS/$chart"
-            helm package "$CHARTS/$chart" --version "$version" --app-version "$version" --destination dist
-            helm push "dist/$chart-$version.tgz" "oci://$registry-charts"
-          done
