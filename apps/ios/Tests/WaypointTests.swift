@@ -23,6 +23,18 @@ final class PhoneTests: XCTestCase {
         for wrong in ["Priya", "#31#5551234", "a@b"] { XCTAssertFalse(ActionsCapability.reachable(wrong), wrong) }
     }
 
+    func testAChangeIsSaidAsOne() throws {
+        func said(_ connection: String, _ tool: String, _ about: String?, ok: Bool = true) throws -> String {
+            let call = #"{"id":7,"at":"2026-12-23T20:41:18.645Z","connection":"\#(connection)","tool":"\#(tool)","caller":"user_a","agent":null,"ok":\#(ok),"denied":false,"error":null,"detail":"\#(about ?? "")"}"#
+            return try Wire.decoder.decode(Call.self, from: Data(call.utf8)).sentence
+        }
+        let (calendar, reminders) = (CalendarCapability(), RemindersCapability())
+        XCTAssertEqual([calendar.name, reminders.name], ["phone-calendar", "phone-reminders"], "the Mac has the plain ones")
+        XCTAssertTrue(try said(calendar.name, "create_event", calendar.about(tool: "create_event", arguments: #"{"title":"Dentist"}"#)).hasSuffix(" added “Dentist” to your calendar."))
+        XCTAssertTrue(try said(calendar.name, "list_events", calendar.about(tool: "list_events", arguments: "{}")).hasSuffix(" checked your calendar."))
+        XCTAssertTrue(try said(reminders.name, "delete_reminder", reminders.about(tool: "delete_reminder", arguments: "{}"), ok: false).contains(" tried to delete a reminder, and it failed."))
+    }
+
     func testDaysAreWholeAndAtMostAMonth() throws {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = TimeZone(identifier: "America/Los_Angeles")!

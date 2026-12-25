@@ -7,7 +7,7 @@ final class EventAccess: @unchecked Sendable {
     let store = EKEventStore()
     private let kind: EKEntityType
     /// Granted while the app runs. EventKit goes on giving the status it read first, so the person's yes is remembered here. Taking the
-    /// permission away in System Settings quits the app, so this is never out of date.
+    /// permission away in the system's settings quits the app, so this is never out of date.
     private let granted = OSAllocatedUnfairLock(initialState: false)
 
     init(_ kind: EKEntityType) { self.kind = kind }

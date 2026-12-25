@@ -27,6 +27,9 @@ targetTemplates:
       - Generated/pilot_native.swift
       - ../macos/Sources/Wire.swift
       - ../macos/Sources/OnDevice.swift
+      - ../macos/Sources/EventAccess.swift
+      - ../macos/Sources/CalendarCapability.swift
+      - ../macos/Sources/RemindersCapability.swift
       - ../macos/Sources/Records.swift
       - ../macos/Sources/SecretKey.swift
       - ../macos/Sources/DeviceName.swift
@@ -58,6 +61,8 @@ targets:
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
         NSHealthShareUsageDescription: &health So the agents you allow can read your steps, sleep, heart and workouts while this phone is unlocked. Nothing is written.
         NSLocalNetworkUsageDescription: To reach a Tower of your own on this network.
+        NSCalendarsFullAccessUsageDescription: &calendar So the agents you allow can read your calendars, and add and change events.
+        NSRemindersFullAccessUsageDescription: &reminders So the agents you allow can read your reminders, and add, change and complete them.
         NSContactsUsageDescription: &people So the agents you allow can look up someone’s number or address by name.
         NSLocationWhenInUseUsageDescription: &use So the agents you allow can ask where this phone is.
         NSLocationAlwaysAndWhenInUseUsageDescription: &always So the agents you allow can ask where this phone is, also while it is locked. You see each time they do.
@@ -83,6 +88,8 @@ targets:
         AppGroup: *group
         KeychainGroup: *keychain
         NSHealthShareUsageDescription: *health
+        NSCalendarsFullAccessUsageDescription: *calendar
+        NSRemindersFullAccessUsageDescription: *reminders
         NSContactsUsageDescription: *people
         NSLocationWhenInUseUsageDescription: *use
         NSLocationAlwaysAndWhenInUseUsageDescription: *always
