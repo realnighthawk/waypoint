@@ -1,12 +1,17 @@
 import EventKit
 import Foundation
 
-/// The person's calendars, through EventKit. macOS asks them once, for this app; with no permission there are no tools.
+/// The person's calendars, through EventKit. The system asks them once, for this app; with no permission there are no tools.
 final class CalendarCapability: OnDevice, @unchecked Sendable {
     private let access = EventAccess(.event)
     private var store: EKEventStore { access.store }
 
-    let name = "calendar", title = "Calendar", symbol = "calendar"
+    #if os(iOS)
+    let name = "phone-calendar" // a name belongs to one device, and the person's Mac has the plain one
+    #else
+    let name = "calendar"
+    #endif
+    let title = "Calendar", symbol = "calendar"
     let summary = "Read, add and change events."
     let privacyPane: String? = "Privacy_Calendars"
     var allowed: Bool { access.allowed }
@@ -67,7 +72,7 @@ final class CalendarCapability: OnDevice, @unchecked Sendable {
         }
         let event = EKEvent(eventStore: store)
         guard let into = try change.calendar.map(calendar(named:)) ?? store.defaultCalendarForNewEvents else {
-            throw failed("this Mac has no calendar for new events; name one")
+            throw failed("this device has no calendar for new events; name one")
         }
         event.calendar = into
         (event.title, event.startDate, event.endDate) = (title, start, end)
@@ -148,7 +153,7 @@ struct EventQuery: Decodable {
 extension CalendarCapability {
     static let definitions = """
     [
-      {"name":"list_calendars","title":"List calendars","description":"The calendars on this Mac, with their account and whether events can be added.",
+      {"name":"list_calendars","title":"List calendars","description":"The calendars on this device, with their account and whether events can be added.",
        "inputSchema":{"type":"object","properties":{}},"annotations":{"readOnlyHint":true}},
       {"name":"list_events","title":"List events","description":"Events between two times, at most a year apart, soonest first. Times are ISO 8601 with an offset.",
        "inputSchema":{"type":"object","required":["start","end"],"properties":{

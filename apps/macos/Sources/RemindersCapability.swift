@@ -6,7 +6,12 @@ final class RemindersCapability: OnDevice, @unchecked Sendable {
     private let access = EventAccess(.reminder)
     private var store: EKEventStore { access.store }
 
-    let name = "reminders", title = "Reminders", symbol = "checklist"
+    #if os(iOS)
+    let name = "phone-reminders" // a name belongs to one device, and the person's Mac has the plain one
+    #else
+    let name = "reminders"
+    #endif
+    let title = "Reminders", symbol = "checklist"
     let summary = "Read, add, change and complete reminders."
     let privacyPane: String? = "Privacy_Reminders"
     var allowed: Bool { access.allowed }
@@ -20,7 +25,7 @@ final class RemindersCapability: OnDevice, @unchecked Sendable {
             let change = try Wire.decoder.decode(ReminderChange.self, from: input)
             guard change.title != nil else { throw failed("title is required") }
             let reminder = EKReminder(eventStore: store)
-            guard let into = try change.list.map(list(named:)) ?? store.defaultCalendarForNewReminders() else { throw failed("this Mac has no list for new reminders; name one") }
+            guard let into = try change.list.map(list(named:)) ?? store.defaultCalendarForNewReminders() else { throw failed("this device has no list for new reminders; name one") }
             reminder.calendar = into
             return try save(reminder, change)
         case "update_reminder":
@@ -96,14 +101,14 @@ struct ReminderInfo: Encodable, Sendable {
 extension RemindersCapability {
     static let definitions = """
     [
-      {"name":"list_lists","title":"List reminder lists","description":"The reminder lists on this Mac, with their account and whether reminders can be added.",
+      {"name":"list_lists","title":"List reminder lists","description":"The reminder lists on this device, with their account and whether reminders can be added.",
        "inputSchema":{"type":"object","properties":{}},"annotations":{"readOnlyHint":true}},
       {"name":"list_reminders","title":"List reminders","description":"Reminders still to do, soonest due first and those with no due time last; or with completed, the ones done.",
        "inputSchema":{"type":"object","properties":{
          "list":{"type":"string","description":"Only this list, by name."},"search":{"type":"string","description":"Only titles with this in them."},
          "due_before":{"type":"string","format":"date-time","description":"Only those due before this time."},"completed":{"type":"boolean"}}},
        "annotations":{"readOnlyHint":true}},
-      {"name":"create_reminder","title":"Add a reminder","description":"Adds a reminder, to the default list unless one is named. With a due time, the Mac alerts then. Times are ISO 8601 with an offset.",
+      {"name":"create_reminder","title":"Add a reminder","description":"Adds a reminder, to the default list unless one is named. With a due time, the device alerts then. Times are ISO 8601 with an offset.",
        "inputSchema":{"type":"object","required":["title"],"properties":{
          "title":{"type":"string"},"due":{"type":"string","format":"date-time"},"notes":{"type":"string"},"list":{"type":"string"}}},
        "annotations":{"readOnlyHint":false,"destructiveHint":false}},

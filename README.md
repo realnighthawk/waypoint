@@ -36,7 +36,7 @@ An iPhone joins with an app too, which for now you [build and sideload yourself]
 
 ## Sideload the iPhone app
 
-It offers the phone's location, Apple Maps, contacts and Apple Health, each only once you turn it on. An agent can also prepare directions, a message or
+It offers the phone's location, Apple Maps, calendar, reminders, contacts and Apple Health, each only once you turn it on. An agent can also prepare directions, a message or
 a call, which you start with a tap. It isn't in the App Store, so you build it and put it on your own phone. You need:
 
 - an iPhone with iOS 26 or later, and a Mac with Xcode 26, signed in to your Apple account (Xcode, Settings, Accounts)
