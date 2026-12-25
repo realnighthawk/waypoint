@@ -9,6 +9,7 @@ use axum::{
     http::{HeaderMap, StatusCode},
 };
 use common::contract::{AGENT_HEADER, CALLER_HEADER, OfferedTools, ToolCall, ToolName};
+use common::link::Offers;
 use rmcp::model::{CallToolResult, JsonObject, Tool};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -83,9 +84,25 @@ async fn allowed(state: &AppState, agent: Option<&str>) -> anyhow::Result<Vec<(S
     Ok(allowed)
 }
 
+/// What this device offers whom, for Tower to list while it sleeps.
+pub async fn offers(state: &AppState) -> anyhow::Result<Offers> {
+    let named: Vec<String> = sqlx::query_scalar("SELECT DISTINCT agent FROM rules WHERE agent <> '*'").fetch_all(&state.db).await?;
+    let mut agents = BTreeMap::new();
+    for agent in named {
+        let tools = offered_to(state, Some(&agent)).await?;
+        agents.insert(agent, tools);
+    }
+    // No agent has an empty id, so only the rules for any agent apply to it.
+    Ok(Offers { person: offered_to(state, None).await?, anyone: offered_to(state, Some("")).await?, agents })
+}
+
 /// The tools the agent in `headers` may use, named `<connection>__<tool>`.
 pub async fn offered_named(state: &AppState, headers: &HeaderMap) -> anyhow::Result<Vec<Tool>> {
-    Ok(allowed(state, named(headers, AGENT_HEADER))
+    offered_to(state, named(headers, AGENT_HEADER)).await
+}
+
+async fn offered_to(state: &AppState, agent: Option<&str>) -> anyhow::Result<Vec<Tool>> {
+    Ok(allowed(state, agent)
         .await?
         .into_iter()
         .filter_map(|(connection, mut tool)| {

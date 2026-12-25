@@ -13,7 +13,7 @@ use hyper_util::{rt::TokioIo, service::TowerToHyperService};
 use tokio::task::JoinHandle;
 use tokio_yamux::StreamHandle;
 
-use crate::{api::AppState, events, login::Login, oauth::NotSignedIn, store::Db};
+use crate::{api::AppState, events, login::Login, oauth::NotSignedIn, store::Db, tools};
 
 const RETRY_MIN: Duration = Duration::from_secs(1);
 const RETRY_MAX: Duration = Duration::from_secs(60);
@@ -50,6 +50,8 @@ pub struct Device {
     pub kind: Option<String>,
     /// How its person signs in to Tower, for a device that can show them a browser. One without is known by its network.
     pub login: Option<Arc<Login>>,
+    /// What wakes it when posted to, for a device that sleeps between links.
+    pub wake: Option<String>,
 }
 
 /// Tower knows its devices by their person's sign-in, and this one has none.
@@ -133,7 +135,7 @@ async fn session(
     };
     let talk = async {
         let mut frames = Frames::new(control.open_stream().await?);
-        frames.send(&Up::Hello { device: device.id.clone(), kind: device.kind.clone(), key }).await?;
+        frames.send(&Up::Hello { device: device.id.clone(), kind: device.kind.clone(), key, wake: device.wake.clone() }).await?;
         match tokio::time::timeout(HELLO_TIMEOUT, frames.next()).await.context("Tower did not answer hello")?? {
             Down::Welcome => {}
             Down::Refused { removed: true, .. } => {
@@ -154,7 +156,7 @@ async fn session(
             .await?;
         tracing::info!(device = device.id, "linked to Tower");
         state.signals.linked.send_replace(Linked::Yes);
-        talk(state, &mut frames).await
+        talk(state, &mut frames, device.wake.is_some()).await
     };
     tokio::pin!(talk);
     tokio::select! {
@@ -183,9 +185,12 @@ async fn declaration(db: &Db) -> sqlx::Result<Declaration> {
 }
 
 /// The control stream after the welcome: declarations, changes, and the outbox.
-async fn talk(state: &AppState, frames: &mut Frames) -> anyhow::Result<()> {
+async fn talk(state: &AppState, frames: &mut Frames, sleeps: bool) -> anyhow::Result<()> {
     let mut declared = declaration(&state.db).await?;
     frames.send(&Up::Declare(declared.clone())).await?;
+    if sleeps {
+        frames.send(&Up::Offered(tools::offers(state).await?)).await?;
+    }
     // One batch at a time; a batch unconfirmed when the link drops goes again on the next, and Tower ignores repeats.
     let mut in_flight: Option<(u64, Vec<String>)> = None;
     let mut batches = 0;
@@ -204,6 +209,9 @@ async fn talk(state: &AppState, frames: &mut Frames) -> anyhow::Result<()> {
                 if now != declared {
                     frames.send(&Up::Declare(now.clone())).await?;
                     declared = now;
+                }
+                if sleeps {
+                    frames.send(&Up::Offered(tools::offers(state).await?)).await?;
                 }
                 frames.send(&Up::Changed).await?;
             }

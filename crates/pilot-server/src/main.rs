@@ -37,7 +37,7 @@ async fn main() -> anyhow::Result<()> {
         state.clone(),
         router(state.clone()),
         tower,
-        link::Device { id: config.device_id, kind: None, login: None },
+        link::Device { id: config.device_id, kind: None, login: None, wake: None },
         config.tower_url,
     );
     calls::prune_daily(state.db.clone(), config.call_log_days);

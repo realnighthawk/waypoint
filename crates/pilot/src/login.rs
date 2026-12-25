@@ -7,7 +7,7 @@ use std::sync::Arc;
 use anyhow::Context;
 use async_trait::async_trait;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use common::link::{CLIENT_PATH, LINK_PATH};
+use common::link::{CLIENT_PATH, LINK_PATH, WAKE_PATH};
 use rmcp::transport::{
     AuthError, AuthorizationRequest, AuthorizationSession, CredentialStore, StoredCredentials,
     auth::{OAuthClientConfig, OAuthTokenResponse},
@@ -86,6 +86,19 @@ impl Login {
             Err(AuthError::AuthorizationRequired) => Err(NotSignedIn::NeedsSignIn),
             Err(e) => Err(anyhow::Error::from(e).into()),
         }
+    }
+
+    /// The address that wakes this phone, for Tower to post to, from whoever fronts Tower and sends the app's notifications. `phone` is how to
+    /// notify it, in their terms (JSON).
+    pub async fn wake_address(&self, http: &reqwest::Client, phone: String) -> anyhow::Result<String> {
+        #[derive(serde::Deserialize)]
+        struct Given {
+            url: String,
+        }
+        let token = self.token().await?.context("sign in first")?;
+        let request = http.post(format!("{}{WAKE_PATH}", self.tower)).bearer_auth(token).header("content-type", "application/json");
+        let answer = request.body(phone).send().await?.error_for_status()?;
+        Ok(serde_json::from_slice::<Given>(&answer.bytes().await?)?.url)
     }
 
     /// What tells this install from the person's others.

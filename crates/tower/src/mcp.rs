@@ -18,6 +18,13 @@ use tokio::sync::broadcast::error::RecvError;
 
 use crate::Tower;
 
+/// What an agent needs to know to use other people's machines well, whichever they are. Clients read the start of it, if not all.
+const INSTRUCTIONS: &str = "Tools on the person's own devices, each named <connection>__<tool>; its description starts with the device it is on. \
+Call a tool when you need it: a device that is asleep, such as a phone, is woken for the call and takes a few seconds. Ask once and use the answer; \
+do not call the same tool over and over to watch something, since every call wakes the device and shows the person that you did. \
+'Not available' means the person has not allowed it: say so, and do not look for a way around it. 'Not available right now' means the device did not \
+answer: try once more, then tell the person which device it was.";
+
 #[derive(Clone)]
 pub struct Hub {
     tower: Tower,
@@ -52,6 +59,19 @@ fn caller(context: &RequestContext<RoleServer>) -> HeaderMap {
 }
 
 impl Hub {
+    /// A device's tools as an agent sees them: those of the connections Tower routes to it, each saying which device it is on.
+    fn on(&self, device: &str, tools: Vec<Tool>) -> Vec<Tool> {
+        let here = |tool: &Tool| {
+            let connection = ToolName::parse(&tool.name).map(|n| n.connection).unwrap_or_default();
+            self.tower.devices.serving_connection(&connection).as_deref() == Some(device)
+        };
+        let named = |mut tool: Tool| {
+            tool.description = Some(format!("On {device}. {}", tool.description.unwrap_or_default()).trim_end().to_owned().into());
+            tool
+        };
+        tools.into_iter().filter(here).map(named).collect()
+    }
+
     /// What one device offers the caller now, keeping only the connections Tower routes to it.
     async fn offered(&self, device: String, caller: &HeaderMap) -> Vec<Tool> {
         let mut request = http::Request::get(OFFERED_TOOLS_PATH).body(axum::body::Body::empty()).expect("a valid request");
@@ -64,19 +84,7 @@ impl Hub {
             serde_json::from_slice::<OfferedTools>(&bytes).map_err(internal)
         };
         match read.await {
-            Ok(offered) => offered
-                .tools
-                .into_iter()
-                .filter(|tool| {
-                    let connection = ToolName::parse(&tool.name).map(|n| n.connection).unwrap_or_default();
-                    self.tower.devices.serving_connection(&connection).as_deref() == Some(device.as_str())
-                })
-                .map(|mut tool| {
-                    // An agent knows which device it is using.
-                    tool.description = Some(format!("On {device}. {}", tool.description.unwrap_or_default()).trim_end().to_owned().into());
-                    tool
-                })
-                .collect(),
+            Ok(offered) => self.on(&device, offered.tools),
             Err(e) => {
                 // Offline is visible: its tools leave the list, and the log says why.
                 tracing::warn!(device, error = %e.message, "a linked device did not list its tools");
@@ -88,7 +96,7 @@ impl Hub {
 
 impl ServerHandler for Hub {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().enable_tool_list_changed().build())
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().enable_tool_list_changed().build()).with_instructions(INSTRUCTIONS)
     }
 
     fn accepted_subscription_filter(&self, requested: &SubscriptionFilter) -> Option<SubscriptionFilter> {
@@ -133,6 +141,9 @@ impl ServerHandler for Hub {
         let devices = self.tower.devices.linked();
         let caller = caller(&context);
         let mut tools: Vec<Tool> = join_all(devices.into_iter().map(|d| self.offered(d, &caller))).await.into_iter().flatten().collect();
+        // A sleeping device is listed as it last was, and woken only to be used.
+        let agent = caller.get(AGENT_HEADER).and_then(|v| v.to_str().ok());
+        tools.extend(self.tower.devices.offered_asleep(agent).into_iter().flat_map(|(device, tools)| self.on(&device, tools)));
         tools.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(ListToolsResult::with_all_items(tools))
     }

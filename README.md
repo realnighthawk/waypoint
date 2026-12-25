@@ -39,6 +39,7 @@ build it from [`apps/macos`](apps/macos). In its Settings, choose *My own Tower*
 - [ADR 0002: A Raspberry Pi Pilot from one flashed image](docs/adr/0002-a-raspberry-pi-pilot-from-one-flashed-image.md)
 - [ADR 0003: Identity and capabilities come in through adapters](docs/adr/0003-identity-and-capabilities-come-in-through-adapters.md)
 - [ADR 0004: A Mac is a device, through a menu bar app](docs/adr/0004-a-mac-is-a-device-through-a-menu-bar-app.md)
+- [ADR 0005: A phone sleeps, and is woken for a call](docs/adr/0005-a-phone-sleeps-and-is-woken-for-a-call.md)
 
 ## Build
 

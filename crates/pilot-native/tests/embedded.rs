@@ -65,6 +65,7 @@ fn start(dir: &std::path::Path, clock: Arc<Clock>, seen: Arc<Seen>) -> Arc<Pilot
         kind: "mac".into(),
         tower_url: "http://127.0.0.1:9".into(),
         sign_in_redirect: "waypoint:/signed-in".into(),
+        wake_url: None,
         stopped: false,
     };
     let offer = Offer { name: "clock".into(), display_name: "Clock".into(), description: "Tells the time.".into(), capability: clock };

@@ -25,6 +25,7 @@ pilot.workspace = true
 reqwest.workspace = true
 rmcp.workspace = true
 serde_json.workspace = true
+sqlx = { workspace = true, features = ["sqlite"] }
 thiserror.workspace = true
 tokio.workspace = true
 tower.workspace = true

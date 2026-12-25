@@ -1,8 +1,9 @@
 //! The devices the tenant has, kept past their links (`devices`): a device added from a client waits until it first links; one that has
 //! linked and is not linked now is offline. Only the record is kept; what a device serves comes with its link (`devices.rs`).
 
+use common::link::{Declaration, Offers};
 use serde::Serialize;
-use sqlx::PgPool;
+use sqlx::{PgPool, types::Json};
 
 #[derive(Debug, Clone, Serialize, sqlx::FromRow)]
 pub struct Record {
@@ -42,6 +43,36 @@ pub async fn seen(db: &PgPool, id: &str, kind: Option<&str>) -> sqlx::Result<()>
     Ok(())
 }
 
+/// How to wake a device, or that it can't be.
+pub async fn wakes(db: &PgPool, id: &str, wake: Option<&str>) -> sqlx::Result<()> {
+    sqlx::query("UPDATE devices SET wake = $2, declared = CASE WHEN $2 IS NULL THEN NULL ELSE declared END, offers = CASE WHEN $2 IS NULL THEN NULL ELSE offers END WHERE id = $1")
+        .bind(id)
+        .bind(wake)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+/// What a device that can be woken serves and offers, for while it sleeps.
+pub async fn keep(db: &PgPool, id: &str, declared: Option<&Declaration>, offers: Option<&Offers>) -> sqlx::Result<()> {
+    sqlx::query("UPDATE devices SET declared = coalesce($2, declared), offers = coalesce($3, offers) WHERE id = $1 AND wake IS NOT NULL")
+        .bind(id)
+        .bind(declared.map(Json))
+        .bind(offers.map(Json))
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+/// The devices that can be woken, as they were when Tower last ran.
+pub async fn sleeping(db: &PgPool) -> sqlx::Result<Vec<(String, String, Declaration, Offers)>> {
+    let rows: Vec<(String, String, Json<Declaration>, Json<Offers>)> =
+        sqlx::query_as("SELECT id, wake, declared, offers FROM devices WHERE wake IS NOT NULL AND declared IS NOT NULL AND offers IS NOT NULL ORDER BY added_at")
+            .fetch_all(db)
+            .await?;
+    Ok(rows.into_iter().map(|(id, wake, declared, offers)| (id, wake, declared.0, offers.0)).collect())
+}
+
 /// A device's link ended. Not for one the person removed meanwhile.
 pub async fn left(db: &PgPool, id: &str) -> sqlx::Result<()> {
     sqlx::query("UPDATE devices SET last_seen = now() WHERE id = $1").bind(id).execute(db).await?;
@@ -52,7 +83,10 @@ pub async fn left(db: &PgPool, id: &str) -> sqlx::Result<()> {
 const INSTALL: &str = "key:";
 
 pub enum Install {
-    Bound,
+    /// And the name it had until now, if it was renamed.
+    Bound {
+        was: Option<String>,
+    },
     Taken,
     Removed,
 }
@@ -64,12 +98,13 @@ pub async fn bind_install(db: &PgPool, id: &str, key: &str) -> sqlx::Result<Inst
     if removed {
         return Ok(Install::Removed);
     }
+    let was = sqlx::query_scalar("SELECT id FROM devices WHERE peer = $2 AND id <> $1").bind(id).bind(&peer).fetch_optional(db).await?;
     sqlx::query("UPDATE devices SET id = $1 WHERE peer = $2 AND id <> $1 AND NOT EXISTS (SELECT FROM devices WHERE id = $1)")
         .bind(id)
         .bind(&peer)
         .execute(db)
         .await?;
-    Ok(if bind(db, id, &peer).await? { Install::Bound } else { Install::Taken })
+    Ok(if bind(db, id, &peer).await? { Install::Bound { was } } else { Install::Taken })
 }
 
 /// Binds a device id to the node linking as it, on its first identified link. False if the id is another node's, or the node another device's.

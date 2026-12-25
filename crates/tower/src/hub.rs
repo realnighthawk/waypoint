@@ -14,7 +14,10 @@ use axum::{
     },
     routing::{any, delete, get, post},
 };
-use common::{contract::AGENT_HEADER, proxy::strip_hop_by_hop};
+use common::{
+    contract::{AGENT_HEADER, ToolName},
+    proxy::strip_hop_by_hop,
+};
 use futures_util::{Stream, future::join_all, stream};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -130,8 +133,8 @@ fn served_here(tower: &Tower) -> impl Fn(&str, &Value) -> bool + '_ {
     }
 }
 
-/// Every device the tenant has (`records`), each with its status: `online` while linked, with the connections, services and apps it
-/// declared; otherwise `offline`, `waiting` or `expired`, with nothing declared, since that lives on the device.
+/// Every device the tenant has (`records`), each with its status: `online` while linked and `asleep` if it can be woken, with the connections,
+/// services and apps it declared; otherwise `offline`, `waiting` or `expired`, with nothing declared, since that lives on the device.
 async fn devices(State(tower): State<Tower>) -> Response {
     let mut known = match records::all(&tower.db).await {
         Ok(known) => known,
@@ -139,7 +142,7 @@ async fn devices(State(tower): State<Tower>) -> Response {
     };
     let live = tower.devices.declarations();
     // A device linked a moment before its record is written is still listed.
-    for (id, _) in &live {
+    for (id, ..) in &live {
         if !known.iter().any(|r| &r.id == id) {
             let kind = records::kind_of(id).to_owned();
             known.push(records::Record { id: id.clone(), kind, status: String::new(), last_seen: None, waits_until: None });
@@ -149,9 +152,13 @@ async fn devices(State(tower): State<Tower>) -> Response {
     let items: Vec<Value> = known
         .into_iter()
         .map(|r| {
-            let declared = live.iter().find(|(id, _)| *id == r.id).map(|(_, d)| d.clone());
-            let status = if declared.is_some() { "online" } else { r.status.as_str() };
-            let d = declared.unwrap_or_default();
+            let held = live.iter().find(|(id, ..)| *id == r.id);
+            let status = match held {
+                Some((_, true, _)) => "online",
+                Some((_, false, _)) => "asleep",
+                None => r.status.as_str(),
+            };
+            let d = held.map(|(.., d)| d.clone()).unwrap_or_default();
             json!({
                 "id": r.id, "kind": r.kind, "status": status, "last_seen": r.last_seen, "waits_until": r.waits_until,
                 "connections": d.connections, "services": d.services, "apps": d.apps,
@@ -191,7 +198,7 @@ async fn forget_device(State(tower): State<Tower>, Path(id): Path<String>) -> Re
     }
     match records::forget(&tower.db, &id).await {
         Ok(true) => {
-            tower.devices.close(&id).await;
+            tower.devices.remove(&id).await;
             StatusCode::NO_CONTENT.into_response()
         }
         Ok(false) => refuse(StatusCode::NOT_FOUND, format!("no device {id:?}")),
@@ -204,6 +211,27 @@ async fn tools(State(tower): State<Tower>, headers: HeaderMap, uri: axum::http::
     let path = uri.query().map_or_else(|| "/api/tools".to_owned(), |q| format!("/api/tools?{q}"));
     let agent = headers.get(AGENT_HEADER);
     let mut listed = merged(&tower, &path, agent, served_here(&tower)).await;
+    // Sleeping devices are listed as they last were, not woken to be asked.
+    let wants = |key: &str, value: &str| uri.query().is_some_and(|q| q.split('&').any(|p| p == format!("{key}={value}")));
+    let only = uri.query().and_then(|q| q.split('&').find_map(|p| p.strip_prefix("connection=")));
+    for (device, tools) in tower.devices.offered_asleep(agent.and_then(|a| a.to_str().ok())) {
+        for (name, tool) in tools.into_iter().filter_map(|t| Some((ToolName::parse(&t.name).ok()?, t))) {
+            let mut item = json!({ "connection": name.connection, "tool": name.tool, "enabled": true });
+            if !wants("detail", "name") {
+                item["title"] = json!(tool.title);
+                item["description"] = json!(tool.description);
+                item["annotations"] = json!(tool.annotations);
+            }
+            if wants("detail", "full") {
+                item["input_schema"] = json!(tool.input_schema);
+                item["output_schema"] = json!(tool.output_schema);
+            }
+            if only.is_none_or(|c| c == name.connection) && served_here(&tower)(&device, &item) {
+                item["device"] = json!(device);
+                listed.0["items"].as_array_mut().expect("a list").push(item);
+            }
+        }
+    }
     if agent.is_some() {
         // Devices with nothing for it are not its to know of.
         listed.0.as_object_mut().expect("a list").remove("unreachable");
