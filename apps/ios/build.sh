@@ -9,6 +9,8 @@ cd "$(dirname "$0")"
 root=../..
 export IPHONEOS_DEPLOYMENT_TARGET=26.0
 export WAYPOINT_TEAM=${WAYPOINT_TEAM:-$(cat ../macos/team)} WAYPOINT_HUB=${WAYPOINT_HUB:-$(cat ../macos/hub)}
+# The app's bundle id. Apple gives each to one team, so yours needs its own.
+export WAYPOINT_ID=${WAYPOINT_ID:-org.nighthawklabs.waypoint}
 sdk=${SDK:-iphoneos}
 case $sdk in iphoneos) target=aarch64-apple-ios to='generic/platform=iOS' ;; *) target=aarch64-apple-ios-sim to=${TO:-'generic/platform=iOS Simulator'} ;; esac
 cargo build --manifest-path $root/Cargo.toml --release --locked -p pilot-native --lib --target $target

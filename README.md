@@ -32,7 +32,48 @@ Then point your agent at `http://localhost:8100/hub/mcp`. In Claude Code: `claud
 A Mac joins with its own app, which offers its Calendar, Reminders, Notes, Chrome and more: [download it](https://github.com/realnighthawk/waypoint/releases/latest/download/Waypoint.dmg) (macOS 26, Apple silicon) or
 build it from [`apps/macos`](apps/macos). In its Settings, choose *My own Tower* and give this one's address, `http://localhost:8100` on the same Mac.
 
-An iPhone app is in the making ([`apps/ios`](apps/ios)): a phone sleeps, and is woken when an agent asks something of it.
+An iPhone joins with an app too, which for now you [build and sideload yourself](#sideload-the-iphone-app).
+
+## Sideload the iPhone app
+
+It offers the phone's location, Apple Maps and Apple Health, each only once you turn it on. It isn't in the App Store, so you build it and put it on
+your own phone. You need:
+
+- an iPhone with iOS 26 or later, and a Mac with Xcode 26, signed in to your Apple account (Xcode, Settings, Accounts)
+- a paid [Apple Developer Program](https://developer.apple.com/programs/) membership: the app uses notifications, which Apple doesn't give free accounts
+- [Homebrew](https://brew.sh), and [Rust](https://rustup.rs) by `rustup`
+
+1. Get the code and the tools:
+
+   ```sh
+   git clone https://github.com/realnighthawk/waypoint && cd waypoint
+   brew install xcodegen
+   rustup target add aarch64-apple-ios
+   ```
+
+2. Build it. The team is the ten characters under Membership details in [your Apple account](https://developer.apple.com/account), and the id is any
+   of your own. The hub is your Tower's address as the phone sees it, or `https://api.nighthawklabs.org` if you have an account with us.
+
+   The Tower from [Try it](#try-it) answers only its own machine. For a phone to reach it, turn on [an adapter](docs/adapters/README.md) that says who
+   is calling, then change `127.0.0.1` in `compose.yaml` to that machine's address on your network.
+
+   ```sh
+   WAYPOINT_TEAM=ABCDE12345 WAYPOINT_ID=com.example.waypoint WAYPOINT_HUB=http://192.168.1.20:8100 apps/ios/build.sh
+   ```
+
+3. Connect the iPhone by cable and trust the Mac. On the phone, turn on Developer Mode (Settings, Privacy & Security), which restarts it. Then find the
+   phone's name and install the app:
+
+   ```sh
+   xcrun devicectl list devices
+   xcrun devicectl device install app --device "My iPhone" apps/ios/build/Build/Products/Release-iphoneos/Waypoint.app
+   ```
+
+4. Open Waypoint, turn it on, and choose what your agents may use.
+
+**Agents reach a phone you built yourself only while the app is open.** To answer while it sleeps, it is woken by a notification, which only the holder
+of your team's push key can send. That takes a service of your own in front of Tower ([ADR 0005](docs/adr/0005-a-phone-sleeps-and-is-woken-for-a-call.md)).
+To update, pull, build and install again; the app keeps its settings.
 
 ## Docs
 

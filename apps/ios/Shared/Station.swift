@@ -3,7 +3,7 @@ import WidgetKit
 
 /// What the app and the extension that a notification wakes both use: the person's choices, and Pilot started the same way in either.
 enum Station {
-    static let group = "group.org.nighthawklabs.waypoint"
+    static let group = Bundle.main.object(forInfoDictionaryKey: "AppGroup") as? String ?? ""
     /// Where this build's accounts are (build.sh).
     static let hub = Bundle.main.object(forInfoDictionaryKey: "WaypointHub") as? String ?? ""
     /// The app's own, in which the browser returns the person after signing in.
