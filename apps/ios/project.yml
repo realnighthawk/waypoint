@@ -58,6 +58,7 @@ targets:
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
         NSHealthShareUsageDescription: &health So the agents you allow can read your steps, sleep, heart and workouts while this phone is unlocked. Nothing is written.
         NSLocalNetworkUsageDescription: To reach a Tower of your own on this network.
+        NSContactsUsageDescription: &people So the agents you allow can look up someone’s number or address by name.
         NSLocationWhenInUseUsageDescription: &use So the agents you allow can ask where this phone is.
         NSLocationAlwaysAndWhenInUseUsageDescription: &always So the agents you allow can ask where this phone is, also while it is locked. You see each time they do.
   WaypointNotify:
@@ -82,6 +83,7 @@ targets:
         AppGroup: *group
         KeychainGroup: *keychain
         NSHealthShareUsageDescription: *health
+        NSContactsUsageDescription: *people
         NSLocationWhenInUseUsageDescription: *use
         NSLocationAlwaysAndWhenInUseUsageDescription: *always
         NSExtension:

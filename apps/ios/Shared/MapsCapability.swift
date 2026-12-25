@@ -70,6 +70,18 @@ final class MapsCapability: OnDevice {
         }
     }
 
+    /// The nearest place that fits, and how many minutes away it is, if Apple Maps can tell.
+    func reach(_ named: String, by way: String) async throws -> (Place, minutes: Double?) {
+        let here = LocationCapability().allowed ? try? await Fix.now() : nil
+        guard let to = try await search(named, around: here).first else { throw failed("Apple Maps knows no place called \(named)") }
+        let request = MKDirections.Request()
+        (request.source, request.destination) = (.forCurrentLocation(), to)
+        if let here { request.source = MKMapItem(location: here, address: nil) }
+        request.transportType = switch way { case "walking": .walking; case "transit": .transit; case "cycling": .cycling; default: .automobile }
+        let eta = here == nil ? nil : try? await MKDirections(request: request).calculateETA()
+        return (place(to, from: here ?? to.location), eta.map { ($0.expectedTravelTime / 60).rounded() })
+    }
+
     private func start(_ named: String?) async throws -> MKMapItem {
         guard let named else {
             guard LocationCapability().allowed else { throw failed("this phone's location is not allowed; say where from") }

@@ -2,11 +2,25 @@ import XCTest
 
 final class PhoneTests: XCTestCase {
     func testTheToolsAreValidDefinitions() throws {
-        for (definitions, names) in [(LocationCapability.definitions, ["current_location"]), (MapsCapability.definitions, ["find_places", "travel_time"]), (HealthCapability.definitions, ["daily", "workouts"])] {
+        for (definitions, names) in [(LocationCapability.definitions, ["current_location"]), (MapsCapability.definitions, ["find_places", "travel_time"]), (HealthCapability.definitions, ["daily", "workouts"]), (ContactsCapability.definitions, ["find_contact"])] {
             let tools = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(definitions.utf8)) as? [[String: Any]])
             XCTAssertEqual(tools.compactMap { $0["name"] as? String }, names)
             for tool in tools { XCTAssertEqual((tool["annotations"] as? [String: Any])?["readOnlyHint"] as? Bool, true) }
         }
+    }
+
+    func testWhatNeedsATapSaysSo() throws {
+        let tools = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(ActionsCapability.definitions.utf8)) as? [[String: Any]])
+        XCTAssertEqual(tools.compactMap { $0["name"] as? String }, ["start_navigation", "write_message", "call"])
+        for tool in tools { XCTAssertTrue((tool["description"] as? String)?.contains("you are not told") == true) }
+        XCTAssertEqual(ActionsCapability.directions(latitude: 37.6, longitude: -122.4, by: "car").absoluteString, "https://maps.apple.com/directions?destination=37.6,-122.4&mode=driving&start=1")
+    }
+
+    func testOnlyANumberIsDialed() {
+        XCTAssertEqual(ActionsCapability.url(toCall: "+1 (408) 996-1010")?.absoluteString, "tel://+14089961010")
+        for wrong in ["Priya", "*21*5551234#", "tel:911", "555;ext=1", "", "javascript:1", "me@example.com"] { XCTAssertNil(ActionsCapability.url(toCall: wrong), wrong) }
+        for right in ["408 996 1010", "me@example.com"] { XCTAssertTrue(ActionsCapability.reachable(right), right) }
+        for wrong in ["Priya", "#31#5551234", "a@b"] { XCTAssertFalse(ActionsCapability.reachable(wrong), wrong) }
     }
 
     func testDaysAreWholeAndAtMostAMonth() throws {
