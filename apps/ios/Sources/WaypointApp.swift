@@ -25,7 +25,7 @@ struct WaypointApp: App {
     }
 }
 
-final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDelegate {
+final class AppDelegate: NSObject, UIApplicationDelegate, @preconcurrency UNUserNotificationCenterDelegate {
     func application(_ application: UIApplication, didFinishLaunchingWithOptions _: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
         AppState.isCovered = { application.applicationState != .active }
         let center = UNUserNotificationCenter.current()
@@ -35,15 +35,22 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         return true
     }
 
+    // With completion handlers, not `async`: UIKit must be told on the main thread, or it ends the app, and an `async` one here is finished on another.
+
     /// Only what this phone kept itself is started, by its id: what a notification carries is not taken at its word.
-    nonisolated func userNotificationCenter(_: UNUserNotificationCenter, didReceive response: UNNotificationResponse) async {
-        guard let id = (response.notification.request.content.userInfo["handoff"] as? String).flatMap(UUID.init) else { return }
-        await Phone.shared.start(id)
+    func userNotificationCenter(_: UNUserNotificationCenter, didReceive response: UNNotificationResponse, withCompletionHandler done: @escaping () -> Void) {
+        let id = (response.notification.request.content.userInfo["handoff"] as? String).flatMap(UUID.init)
+        Task {
+            if let id { await Phone.shared.start(id) }
+            done()
+        }
     }
     /// Over this app too.
-    nonisolated func userNotificationCenter(_: UNUserNotificationCenter, willPresent notification: UNNotification) async -> UNNotificationPresentationOptions {
-        await Phone.shared.readWaiting()
-        return notification.request.content.categoryIdentifier == Handoff.category ? [.banner, .list, .sound] : [.list]
+    func userNotificationCenter(
+        _: UNUserNotificationCenter, willPresent notification: UNNotification, withCompletionHandler show: @escaping (UNNotificationPresentationOptions) -> Void
+    ) {
+        Phone.shared.readWaiting()
+        show(notification.request.content.categoryIdentifier == Handoff.category ? [.banner, .list, .sound] : [.list])
     }
     func application(_: UIApplication, didRegisterForRemoteNotificationsWithDeviceToken token: Data) {
         Phone.shared.pushToken = token.map { String(format: "%02x", $0) }.joined()
