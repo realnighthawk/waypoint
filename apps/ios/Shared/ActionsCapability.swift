@@ -7,7 +7,7 @@ final class ActionsCapability: OnDevice {
     let name = "actions"
     let title = "Actions"
     let symbol = "hand.tap"
-    let summary = "Directions, messages, calls and shortcuts you start with a tap."
+    let summary = "Directions, messages, calls, alarms and shortcuts you start with a tap."
     let privacyPane: String? = nil
 
     static let definitions = """
@@ -34,7 +34,13 @@ final class ActionsCapability: OnDevice {
       "inputSchema":{"type":"object","properties":{
         "name":{"type":"string","minLength":1,"description":"Its exact name"},
         "input":{"type":"string","description":"Text to give it"}},"required":["name"],"additionalProperties":false},
-      "annotations":{"readOnlyHint":false,"destructiveHint":true,"openWorldHint":true}}]
+      "annotations":{"readOnlyHint":false,"destructiveHint":true,"openWorldHint":true}},
+     {"name":"set_alarm","title":"Set an alarm",
+      "description":"Offers to set an alarm in the Clock app, for the next time it is that time of day. It is set when they tap, by a shortcut of theirs named Waypoint Alarm, and you are not told whether they did. If they say the shortcut is missing, it is one action, Clock's Create Alarm, with Shortcut Input as its time.",
+      "inputSchema":{"type":"object","properties":{
+        "time":{"type":"string","pattern":"^([01][0-9]|2[0-3]):[0-5][0-9]$","description":"24-hour, where the phone is, such as 07:00"},
+        "why":{"type":"string","description":"What it is for, shown to the person when they are asked"}},"required":["time"],"additionalProperties":false},
+      "annotations":{"readOnlyHint":false,"destructiveHint":false,"openWorldHint":false}}]
     """
 
     private struct Trip: Decodable {
@@ -49,6 +55,7 @@ final class ActionsCapability: OnDevice {
         let with: With?
     }
     private struct Shortcut: Decodable { let name: String; let input: String? }
+    private struct Wake: Decodable { let time: String; let why: String? }
     struct Shown: Encodable { let waitingForTap = true; let shown: String; let place: MapsCapability.Place? }
 
     var allowed: Bool { Station.choices.bool(forKey: "actions-allowed") }
@@ -61,6 +68,7 @@ final class ActionsCapability: OnDevice {
         case "write_message": (try? Wire.decoder.decode(Message.self, from: input)).map { "a message to \($0.to.map(Self.person).formatted())" }
         case "call": (try? Wire.decoder.decode(Dial.self, from: input)).map { "a call to \(Self.person($0.to))" }
         case "run_shortcut": (try? Wire.decoder.decode(Shortcut.self, from: input)).map { "the shortcut “\($0.name)”" }
+        case "set_alarm": (try? Wire.decoder.decode(Wake.self, from: input)).map { "an alarm for \($0.time)" }
         default: nil
         }
     }
@@ -87,6 +95,10 @@ final class ActionsCapability: OnDevice {
             let asked = try Wire.decoder.decode(Shortcut.self, from: input)
             let detail = asked.input.map { "With “\($0)”" } ?? "From your Shortcuts"
             return try await offer("Run the shortcut “\(asked.name)”?", detail, by, .open(Self.shortcut(asked.name, input: asked.input)), "square.2.layers.3d", nil)
+        case "set_alarm":
+            let asked = try Wire.decoder.decode(Wake.self, from: input)
+            guard let time = Self.clock(asked.time) else { throw failed("time takes hours and minutes, such as 07:00") }
+            return try await offer("Set an alarm for \(time)?", asked.why ?? "In the Clock app", by, .open(Self.shortcut("Waypoint Alarm", input: asked.time)), "alarm", nil)
         default: throw failed("no tool named \(tool)")
         }
     }
@@ -106,6 +118,12 @@ final class ActionsCapability: OnDevice {
     static func shortcut(_ name: String, input: String?) -> URL {
         func escaped(_ text: String) -> String { text.addingPercentEncoding(withAllowedCharacters: CharacterSet(charactersIn: "a"..."z").union(CharacterSet(charactersIn: "A"..."Z")).union(CharacterSet(charactersIn: "0"..."9"))) ?? "" }
         return URL(string: "shortcuts://run-shortcut?name=\(escaped(name))" + (input.map { "&input=text&text=\(escaped($0))" } ?? ""))!
+    }
+
+    /// A time of day as this phone writes it.
+    static func clock(_ time: String) -> String? {
+        guard let parts = time.wholeMatch(of: /([01][0-9]|2[0-3]):([0-5][0-9])/), let hour = Int(parts.1), let minute = Int(parts.2) else { return nil }
+        return Calendar.current.date(from: DateComponents(year: 2026, month: 1, day: 1, hour: hour, minute: minute))?.formatted(date: .omitted, time: .shortened)
     }
 
     static func reachable(_ to: String) -> Bool { number(to) != nil || isEmail(to) }

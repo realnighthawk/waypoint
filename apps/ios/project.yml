@@ -63,7 +63,6 @@ targets:
         NSLocalNetworkUsageDescription: To reach a Tower of your own on this network.
         NSCalendarsFullAccessUsageDescription: &calendar So the agents you allow can read your calendars, and add and change events.
         NSRemindersFullAccessUsageDescription: &reminders So the agents you allow can read your reminders, and add, change and complete them.
-        NSAlarmKitUsageDescription: &alarms So the agents you allow can set alarms and timers for you.
         NSContactsUsageDescription: &people So the agents you allow can look up someone’s number or address by name.
         NSLocationWhenInUseUsageDescription: &use So the agents you allow can ask where this phone is.
         NSLocationAlwaysAndWhenInUseUsageDescription: &always So the agents you allow can ask where this phone is, also while it is locked. You see each time they do.
@@ -91,7 +90,6 @@ targets:
         NSHealthShareUsageDescription: *health
         NSCalendarsFullAccessUsageDescription: *calendar
         NSRemindersFullAccessUsageDescription: *reminders
-        NSAlarmKitUsageDescription: *alarms
         NSContactsUsageDescription: *people
         NSLocationWhenInUseUsageDescription: *use
         NSLocationAlwaysAndWhenInUseUsageDescription: *always
