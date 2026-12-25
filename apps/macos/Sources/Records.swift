@@ -1,7 +1,7 @@
 import Foundation
 import Observation
 
-/// What this Mac's Pilot knows, as the window shows it: the call log, the connections with their tools, and the agents that called.
+/// What this device's Pilot knows, as its app shows it: the call log, the connections with their tools, and the agents that called.
 @MainActor @Observable
 final class Records {
     private(set) var calls: [Call] = []
@@ -11,10 +11,12 @@ final class Records {
     private(set) var moreCalls = false
     private(set) var problem: String?
 
-    @ObservationIgnored private let device: Device
+    /// Asks Pilot's own API.
+    typealias Ask = @MainActor (_ method: String, _ path: String, _ body: String?) async throws -> String
+    @ObservationIgnored private let ask: Ask
     private static let page = 100
 
-    init(device: Device) { self.device = device }
+    init(ask: @escaping Ask) { self.ask = ask }
 
     /// Reads everything again. Calls already read stay: only the newer ones are added at the top.
     func refresh() async {
@@ -55,7 +57,7 @@ final class Records {
 
     private func change(_ method: String, _ path: String, _ body: some Encodable) async {
         do {
-            _ = try await device.ask(method, path, String(decoding: try JSONEncoder().encode(body), as: UTF8.self))
+            _ = try await ask(method, path, String(decoding: try JSONEncoder().encode(body), as: UTF8.self))
         } catch { problem = error.localizedDescription }
         await refresh()
     }
@@ -68,7 +70,7 @@ final class Records {
     }
 
     private func items<Item: Decodable>(_ path: String) async throws -> [Item] {
-        try Wire.decoder.decode(Listed<Item>.self, from: Data(try await device.ask("GET", path).utf8)).items
+        try Wire.decoder.decode(Listed<Item>.self, from: Data(try await ask("GET", path, nil).utf8)).items
     }
 }
 
@@ -114,7 +116,7 @@ extension InUse {
     var sentence: String { "\(agent.map(Agent.name(of:)) ?? "You"): \(detail ?? "\(connection), \(tool)")" }
 }
 
-/// An agent that has called this Mac, by the id Tower verified.
+/// An agent that has called this device, by the id Tower verified.
 struct Agent: Identifiable {
     let id: String
     let connections: [String]

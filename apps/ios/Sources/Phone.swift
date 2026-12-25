@@ -1,0 +1,154 @@
+import AuthenticationServices
+import Observation
+import SwiftUI
+import UserNotifications
+
+/// This phone as a Waypoint device. While the app is on the screen it holds the link itself; otherwise the phone sleeps, and a notification wakes it
+/// (NotificationService).
+@MainActor @Observable
+final class Phone {
+    static let shared = Phone()
+
+    private(set) var isOn = Station.isOn
+    private(set) var link = LinkState.connecting
+    private(set) var account: String?
+    private(set) var inUse: [InUse] = []
+    private(set) var allowed: Set<String> = []
+    /// Whether iOS lets a notification wake this phone. Unknown until asked.
+    private(set) var canNotify: Bool?
+    private(set) var name = Station.name
+    let capabilities = Station.capabilities
+    @ObservationIgnored private(set) var records: Records!
+
+    var pushToken: String? { didSet { if pushToken != oldValue { Task { await arrangeWaking() } } } }
+    var needsSignIn: Bool { link == .signedOut }
+
+    @ObservationIgnored private var pilot: Pilot?
+
+    private init() {
+        records = Records { [weak self] method, path, body in
+            guard let pilot = self?.pilot else { throw failed("Waypoint is not running") }
+            return try await pilot.request(method: method, path: path, body: body)
+        }
+    }
+
+    /// On the screen again.
+    func wake() {
+        if pilot == nil { start() }
+        refreshPermissions()
+        Task {
+            await readNotificationPermission()
+            await records.refresh()
+        }
+    }
+
+    /// Off the screen: iOS will stop this app where it stands, so it lets go of the link and its database first.
+    func sleep() {
+        let task = UIApplication.shared.beginBackgroundTask()
+        (pilot, inUse) = (nil, [])
+        Task {
+            try? await Task.sleep(for: .milliseconds(500)) // Pilot ends on threads of its own
+            UIApplication.shared.endBackgroundTask(task)
+        }
+    }
+
+    private func start() {
+        (pilot, inUse) = (nil, []) // the old one lets go first
+        do {
+            pilot = try Station.start(Listener { [weak self] link in
+                Task { @MainActor in await self?.linkChanged(to: link) }
+            } used: { [weak self] calls in
+                Task { @MainActor in self?.inUse = calls; await self?.records.refresh() }
+            })
+        } catch { link = .down(reason: error.localizedDescription) }
+    }
+
+    private func linkChanged(to now: LinkState) async {
+        // Dialing again after a moment away is nothing to show.
+        if now != .connecting || needsSignIn { link = now }
+        account = try? await pilot?.account()
+        if now == .linked { await arrangeWaking() }
+    }
+
+    func turn(on: Bool) async {
+        if on { _ = try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert]) }
+        await readNotificationPermission()
+        (Station.isOn, isOn) = (on, on)
+        start()
+    }
+
+    func rename(to new: String) {
+        guard new != name else { return }
+        (Station.name, name) = (new, new)
+        start()
+    }
+
+    /// Gets the address that wakes this phone, and tells Tower. It changes when iOS gives the app a new push token, or the hub a new key.
+    private func arrangeWaking() async {
+        guard let pushToken, let pilot, link == .linked else { return }
+        #if DEBUG
+        let development = true
+        #else
+        let development = false
+        #endif
+        let known = "\(development) \(pushToken) \(account ?? "")"
+        guard Station.wakeURL == nil || Station.choices.string(forKey: "wake-for") != known else { return }
+        guard let url = try? await pilot.wakeAddress(phone: #"{"token":"\#(pushToken)","development":\#(development)}"#) else { return }
+        Station.wakeURL = url
+        Station.choices.set(known, forKey: "wake-for")
+        start()
+    }
+
+    /// Signs in through the browser. Closing it is an answer, not a problem.
+    func signIn(in browser: WebAuthenticationSession) async throws {
+        guard let pilot, let url = URL(string: try await pilot.signIn()) else { throw failed("Waypoint is not running") }
+        do {
+            let returned = try await browser.authenticate(using: url, callback: .customScheme(Station.scheme), additionalHeaderFields: [:])
+            // The app may have slept while the browser was open.
+            if self.pilot == nil { start() }
+            try await (self.pilot ?? pilot).finishSignIn(returned: returned.absoluteString)
+            link = .connecting
+        } catch ASWebAuthenticationSessionError.canceledLogin {} catch is CancellationError {}
+    }
+
+    func signOut() async throws {
+        try await pilot?.signOut()
+        (Station.wakeURL, account) = (nil, nil)
+        start()
+    }
+
+    func allow(_ capability: any OnDevice) async {
+        if !(await capability.ask()) { openSettings() } // refused, now or before: only there can it be changed
+        refreshPermissions()
+    }
+
+    func openSettings() { UIApplication.shared.open(URL(string: UIApplication.openSettingsURLString)!) }
+
+    private func refreshPermissions() {
+        let now = Set(capabilities.filter(\.allowed).map(\.name))
+        for changed in now.symmetricDifference(allowed) { pilot?.reopen(name: changed) }
+        allowed = now
+    }
+
+    private func readNotificationPermission() async {
+        let status = await UNUserNotificationCenter.current().notificationSettings().authorizationStatus
+        canNotify = status == .notDetermined ? nil : status == .authorized || status == .provisional
+    }
+}
+
+extension Phone {
+    /// How it stands, in words. “Connected” only when agents can reach it.
+    var standing: (title: String, detail: String) {
+        guard isOn else { return ("Off", "Agents can’t reach this phone.") }
+        if let use = inUse.first { return ("In use", use.sentence) }
+        switch link {
+        case .linked where canNotify == false: return ("Connected while open", "Allow notifications, so agents can also reach this phone when it’s locked.")
+        case .linked: return ("Connected", "Agents can reach this phone, also when it’s locked. You’ll see each time they do.")
+        case .connecting: return ("Connecting", "")
+        case .down(let reason): return ("Can’t connect", reason)
+        case .notTheTower: return ("Can’t connect", "Another Tower answered than the one this phone knows.")
+        case .signedOut: return ("Signed out", "")
+        }
+    }
+    var isReady: Bool { isOn && link == .linked }
+}

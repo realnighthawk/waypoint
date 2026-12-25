@@ -1,0 +1,92 @@
+# The Xcode project is made from this: `xcodegen` (see build.sh). Nothing generated is committed. What both apps use is the Mac's, in ../macos.
+name: Waypoint
+options:
+  bundleIdPrefix: org.nighthawklabs
+  deploymentTarget: { iOS: "26.0" }
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    SWIFT_STRICT_CONCURRENCY: complete
+    CODE_SIGN_STYLE: Automatic
+    DEVELOPMENT_TEAM: ${WAYPOINT_TEAM} # build.sh sets it
+    DEAD_CODE_STRIPPING: true
+    DEPLOYMENT_POSTPROCESSING: true
+    STRIP_STYLE: non-global
+    ARCHS: arm64
+    TARGETED_DEVICE_FAMILY: "1"
+    MARKETING_VERSION: "1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    SWIFT_INCLUDE_PATHS: $(SRCROOT)/Generated/Modules
+    LIBRARY_SEARCH_PATHS: $(SRCROOT)/Generated/$(PLATFORM_NAME)
+    OTHER_LDFLAGS: [-lpilot_native, -framework, SystemConfiguration, -framework, Security]
+targetTemplates:
+  Pilot:
+    platform: iOS
+    sources:
+      - Shared
+      - Generated/pilot_native.swift
+      - ../macos/Sources/Wire.swift
+      - ../macos/Sources/OnDevice.swift
+      - ../macos/Sources/Records.swift
+      - ../macos/Sources/SecretKey.swift
+      - ../macos/Sources/DeviceName.swift
+targets:
+  Waypoint:
+    type: application
+    templates: [Pilot]
+    platform: iOS
+    sources: [Sources, Assets.xcassets]
+    dependencies: [{ target: WaypointNotify }]
+    settings: { base: { PRODUCT_BUNDLE_IDENTIFIER: org.nighthawklabs.waypoint, ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon } }
+    entitlements:
+      path: Generated/Waypoint.entitlements
+      properties:
+        aps-environment: development # an export for the App Store makes it production
+        com.apple.security.application-groups: [group.org.nighthawklabs.waypoint]
+        keychain-access-groups: [$(AppIdentifierPrefix)org.nighthawklabs.waypoint.shared]
+    info:
+      path: Generated/Waypoint-Info.plist
+      properties:
+        CFBundleDisplayName: Waypoint
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        WaypointHub: &hub "${WAYPOINT_HUB}" # build.sh sets it
+        KeychainGroup: &keychain $(AppIdentifierPrefix)org.nighthawklabs.waypoint.shared
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+        NSLocationWhenInUseUsageDescription: &use So the agents you allow can ask where this phone is.
+        NSLocationAlwaysAndWhenInUseUsageDescription: &always So the agents you allow can ask where this phone is, also while it is locked. You see each time they do.
+  WaypointNotify:
+    type: app-extension
+    templates: [Pilot]
+    platform: iOS
+    sources: [Notify]
+    settings: { base: { PRODUCT_BUNDLE_IDENTIFIER: org.nighthawklabs.waypoint.notify } }
+    entitlements:
+      path: Generated/Notify.entitlements
+      properties:
+        com.apple.security.application-groups: [group.org.nighthawklabs.waypoint]
+        keychain-access-groups: [$(AppIdentifierPrefix)org.nighthawklabs.waypoint.shared]
+    info:
+      path: Generated/Notify-Info.plist
+      properties:
+        CFBundleDisplayName: Waypoint
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        WaypointHub: *hub
+        KeychainGroup: *keychain
+        NSLocationWhenInUseUsageDescription: *use
+        NSLocationAlwaysAndWhenInUseUsageDescription: *always
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.usernotifications.service
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).NotificationService
+  WaypointTests:
+    type: bundle.unit-test
+    templates: [Pilot]
+    platform: iOS
+    sources: [Tests]
+    settings: { base: { GENERATE_INFOPLIST_FILE: true } }
+schemes:
+  Waypoint:
+    build: { targets: { Waypoint: all } }
+    test: { targets: [WaypointTests] }

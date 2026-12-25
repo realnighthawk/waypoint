@@ -21,7 +21,7 @@ struct MainWindow: View {
 
     init(device: Device) {
         self.device = device
-        _records = State(initialValue: Records(device: device))
+        _records = State(initialValue: Records { try await device.ask($0, $1, $2) })
     }
 
     var body: some View {

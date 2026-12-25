@@ -53,9 +53,9 @@ private struct SignInStep: View {
                     .controlSize(.large)
                     .labelsHidden()
                     .disabled(signingIn != nil)
-                Text(Device.usable(name: name) ? "Your agents see it by this name." : Device.nameRule)
+                Text(DeviceName.usable(name) ? "Your agents see it by this name." : DeviceName.rule)
                     .font(.callout)
-                    .foregroundStyle(Device.usable(name: name) ? Color.secondary : .orange)
+                    .foregroundStyle(DeviceName.usable(name) ? Color.secondary : .orange)
             }
             VStack(spacing: 12) {
                 Button(action: signIn) {
@@ -64,7 +64,7 @@ private struct SignInStep: View {
                 .buttonStyle(.glassProminent)
                 .controlSize(.extraLarge)
                 .keyboardShortcut(.defaultAction)
-                .disabled(signingIn != nil || !Device.usable(name: name))
+                .disabled(signingIn != nil || !DeviceName.usable(name))
                 if signingIn != nil {
                     HStack(spacing: 8) {
                         ProgressView().controlSize(.small)
