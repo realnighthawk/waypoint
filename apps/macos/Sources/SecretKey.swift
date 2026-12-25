@@ -1,10 +1,15 @@
 import Foundation
 import Security
 
-/// The key that seals credentials Pilot stores, kept in this Mac's keychain and made the first time.
+/// The key that seals credentials Pilot stores, kept in this device's keychain and made the first time.
 enum SecretKey {
     private static var item: [CFString: Any] {
-        [kSecClass: kSecClassGenericPassword, kSecAttrService: Bundle.main.bundleIdentifier ?? "org.nighthawklabs.waypoint", kSecAttrAccount: "secret-key"]
+        let item: [CFString: Any] = [kSecClass: kSecClassGenericPassword, kSecAttrAccount: "secret-key"]
+        // On a phone the app and its extension share it, by a group they are both signed for.
+        guard let shared = Bundle.main.object(forInfoDictionaryKey: "KeychainGroup") as? String else {
+            return item.merging([kSecAttrService: Bundle.main.bundleIdentifier ?? "org.nighthawklabs.waypoint"]) { $1 }
+        }
+        return item.merging([kSecAttrService: "org.nighthawklabs.waypoint", kSecAttrAccessGroup: shared]) { $1 }
     }
 
     static func load() throws -> String {

@@ -32,6 +32,8 @@ Then point your agent at `http://localhost:8100/hub/mcp`. In Claude Code: `claud
 A Mac joins with its own app, which offers its Calendar, Reminders, Notes, Chrome and more: [download it](https://github.com/realnighthawk/waypoint/releases/latest/download/Waypoint.dmg) (macOS 26, Apple silicon) or
 build it from [`apps/macos`](apps/macos). In its Settings, choose *My own Tower* and give this one's address, `http://localhost:8100` on the same Mac.
 
+An iPhone app is in the making ([`apps/ios`](apps/ios)): a phone sleeps, and is woken when an agent asks something of it.
+
 ## Docs
 
 - [Adapters](docs/adapters/README.md): who is calling, and which device is linking

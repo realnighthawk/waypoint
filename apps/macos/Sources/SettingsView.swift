@@ -13,7 +13,7 @@ struct SettingsView: View {
     /// What would be applied: no address is the account's.
     private var address: String { ownTower ? tower.trimmingCharacters(in: .whitespaces) : "" }
     private var changed: Bool { address != device.ownTower || name != device.name }
-    private var usable: Bool { Device.usable(name: name) && (!ownTower || Device.usable(tower: address)) }
+    private var usable: Bool { DeviceName.usable(name) && (!ownTower || Device.usable(tower: address)) }
 
     var body: some View {
         Form {
@@ -33,7 +33,7 @@ struct SettingsView: View {
             }
             Section("This Mac") {
                 TextField("Name", text: $name, prompt: Text(Device.suggestedName))
-                if !Device.usable(name: name) { Text(Device.nameRule).font(.callout).foregroundStyle(.orange) }
+                if !DeviceName.usable(name) { Text(DeviceName.rule).font(.callout).foregroundStyle(.orange) }
                 Toggle("Open at login", isOn: $login.isOn)
                 if let problem = login.problem { Text(problem).font(.callout).foregroundStyle(.red) }
             }

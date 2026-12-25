@@ -92,8 +92,8 @@ final class CalendarTests: XCTestCase {
 final class DeviceTests: XCTestCase {
     func testAMacsNameBecomesOneTowerTakes() {
         for (name, expected) in ["Ana’s MacBook Air": "anas-macbook-air", "José's  Mac (2)": "joses-mac-2", "工作": "mac", "": "mac", String(repeating: "a-", count: 40): String(repeating: "a-", count: 19) + "a"] {
-            XCTAssertEqual(Device.deviceName(from: name), expected)
-            XCTAssertTrue(Device.usable(name: expected))
+            XCTAssertEqual(DeviceName.made(from: name) ?? "mac", expected)
+            XCTAssertTrue(DeviceName.usable(expected))
         }
     }
 
@@ -101,8 +101,8 @@ final class DeviceTests: XCTestCase {
         XCTAssertTrue(Device.usable(tower: " https://hub.example.com "))
         XCTAssertTrue(Device.usable(tower: "http://tower:8100"))
         for wrong in ["", "tower:8100", "ftp://tower", "file:///x", "http://"] { XCTAssertFalse(Device.usable(tower: wrong), wrong) }
-        XCTAssertTrue(Device.usable(name: "my-mac-2"))
-        for wrong in ["", "My Mac", "a--b", "-a"] { XCTAssertFalse(Device.usable(name: wrong), wrong) }
+        XCTAssertTrue(DeviceName.usable("my-mac-2"))
+        for wrong in ["", "My Mac", "a--b", "-a"] { XCTAssertFalse(DeviceName.usable(wrong), wrong) }
     }
 }
 

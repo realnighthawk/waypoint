@@ -42,7 +42,7 @@ final class Device {
 
     init() {
         allowed = Set(capabilities.filter(\.allowed).map(\.name))
-        if Self.usable(tower: tower), Self.usable(name: name) { start() }
+        if Self.usable(tower: tower), DeviceName.usable(name) { start() }
         // Back on a network, or awake: Tower may be reachable now, and the next retry could be a minute away.
         network.pathUpdateHandler = { [weak self] path in
             guard path.status == .satisfied else { return }
@@ -71,7 +71,7 @@ final class Device {
         (pilot, status, inUse, account) = (nil, .connecting, [], nil)
         do {
             let folder = URL.applicationSupportDirectory.appending(path: "Waypoint", directoryHint: .isDirectory)
-            let settings = Settings(dataDir: folder.path(percentEncoded: false), secretKey: try SecretKey.load(), deviceId: name, kind: "mac", towerUrl: tower, signInRedirect: "\(Self.scheme):/signed-in", stopped: stopped)
+            let settings = Settings(dataDir: folder.path(percentEncoded: false), secretKey: try SecretKey.load(), deviceId: name, kind: "mac", towerUrl: tower, signInRedirect: "\(Self.scheme):/signed-in", wakeUrl: nil, stopped: stopped)
             pilot = try Pilot.start(settings: settings, offers: capabilities.map { $0.offer(on: name) }, observer: PilotObserver { [weak self] state in
                 Task { @MainActor in await self?.linkChanged(to: state) }
             } used: { [weak self] calls in
@@ -209,21 +209,8 @@ extension Device {
         return url.host() != nil
     }
 
-    nonisolated static let nameRule = "Use lowercase letters, digits and hyphens."
-
-    /// This Mac's own name, as Tower takes one: “Ana’s MacBook Air” is `anas-macbook-air`.
-    nonisolated static var suggestedName: String { deviceName(from: Host.current().localizedName ?? "") }
-
-    nonisolated static func deviceName(from name: String) -> String {
-        let plain = name.folding(options: [.diacriticInsensitive, .caseInsensitive, .widthInsensitive], locale: Locale(identifier: "en_US"))
-        let words = plain.replacing(/['’]/, with: "").split { !($0.isASCII && ($0.isLetter || $0.isNumber)) }
-        let joined = String(words.joined(separator: "-").lowercased().prefix(40)).trimmingCharacters(in: ["-"])
-        return usable(name: joined) ? joined : "mac"
-    }
-
-    nonisolated static func usable(name: String) -> Bool {
-        name.wholeMatch(of: /[a-z0-9]+(-[a-z0-9]+)*/) != nil
-    }
+    /// This Mac's own name, as Tower takes one.
+    nonisolated static var suggestedName: String { DeviceName.made(from: Host.current().localizedName ?? "") ?? "mac" }
 }
 
 private final class PilotObserver: Observer {

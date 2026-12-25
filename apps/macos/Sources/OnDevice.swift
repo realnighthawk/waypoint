@@ -23,7 +23,7 @@ protocol Forbiddable: OnDevice {
 }
 
 extension OnDevice {
-    private var refusal: String { "Waypoint is not allowed to use \(title) on this Mac; allow it in the Waypoint menu" }
+    private var refusal: String { "Waypoint is not allowed to use \(title) on this device; allow it in the Waypoint app" }
 
     func tools() throws -> String {
         guard allowed else { throw CapabilityError.Unavailable(reason: refusal) }
