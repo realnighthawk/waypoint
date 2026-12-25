@@ -81,6 +81,12 @@ final class ChromeCapability: Forbiddable, @unchecked Sendable {
           }
         }
       }
+      // A label around a list has the list's options in its text.
+      const without = label => {
+        const copy = label?.cloneNode(true);
+        copy?.querySelectorAll("select").forEach(list => list.remove());
+        return copy?.textContent;
+      };
       const controls = [], find = what === "read" ? said(text).toLowerCase() : "";
       let more = false;
       for (const node of usables(document)) {
@@ -95,7 +101,7 @@ final class ChromeCapability: Forbiddable, @unchecked Sendable {
         if (link && !/^https?:$/.test(node.protocol) && !pressed.includes(role)) continue;
         const action = field ? "fill" : menu ? "choose" : "click";
         const named = (node.getAttribute("aria-labelledby") || "").split(/\s+/).map(id => id && node.getRootNode().getElementById?.(id)?.innerText || "").join(" ");
-        const label = said(node.getAttribute("aria-label")) || said(named) || said(node.labels?.[0]?.innerText) || (!menu && !rich && said(node.innerText)) ||
+        const label = said(node.getAttribute("aria-label")) || said(named) || said(menu ? without(node.labels?.[0]) : node.labels?.[0]?.innerText) || (!menu && !rich && said(node.innerText)) ||
           said(node.placeholder || node.getAttribute("aria-placeholder") || node.title || (input && ["button","submit"].includes(node.type) && node.value) || node.name);
         const checked = ["checkbox","radio"].includes(node.type) ? node.checked :
           ["aria-checked","aria-selected","aria-pressed"].map(name => node.getAttribute(name)).filter(v => v === "true" || v === "false").map(v => v === "true")[0];

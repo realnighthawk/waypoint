@@ -161,7 +161,7 @@ final class ChromeTests: XCTestCase {
           const wrong = [];
           const check = (what, right) => { if (!right) wrong.push(what); };
           const type = read().find(c => c.options?.includes("Driving Task"));
-          check("options", type?.action === "choose" && type.required && type.value === "Select Option" && !type.options.includes("Audio"));
+          check("options", type?.action === "choose" && type.label === "App type" && type.required && type.value === "Select Option" && !type.options.includes("Audio"));
           let changes = 0;
           by("s").onchange = () => changes++;
           check("no such option", interact("choose", "1", type.id, "Audio").error);
