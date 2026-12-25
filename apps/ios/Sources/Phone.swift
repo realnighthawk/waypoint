@@ -18,6 +18,10 @@ final class Phone {
     private(set) var canNotify: Bool?
     private(set) var name = Station.name
     let capabilities = Station.capabilities
+    /// What agents prepared, for the person to start.
+    private(set) var waiting = Handoff.waiting
+    /// A message to look over and send.
+    var composing: Handoff?
     @ObservationIgnored private(set) var records: Records!
 
     var pushToken: String? { didSet { if pushToken != oldValue { Task { await arrangeWaking() } } } }
@@ -40,6 +44,7 @@ final class Phone {
             start()
         }
         refreshPermissions()
+        readWaiting()
         Task {
             await readNotificationPermission()
             await records.refresh()
@@ -89,6 +94,22 @@ final class Phone {
         (Station.isOn, isOn) = (on, on)
         Station.redraw()
         start()
+    }
+
+    func readWaiting() { waiting = Handoff.waiting }
+
+    func start(_ id: UUID) async {
+        guard let handoff = Handoff.waiting.first(where: { $0.id == id }) else { return readWaiting() }
+        switch handoff.action {
+        case .open(let url): guard await UIApplication.shared.open(url) else { return }
+        case .message: composing = handoff
+        }
+        dismiss(id)
+    }
+
+    func dismiss(_ id: UUID) {
+        Handoff.done(id)
+        readWaiting()
     }
 
     func rename(to new: String) {

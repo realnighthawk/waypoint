@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 import WidgetKit
 
 /// What the app and the extension that a notification wakes both use: the person's choices, and Pilot started the same way in either.
@@ -62,7 +63,7 @@ enum Station {
         return String(decoding: read, as: UTF8.self).contains(/<key>aps-environment<\/key>\s*<string>development/)
     }()
 
-    static var capabilities: [any OnDevice] { [LocationCapability(), MapsCapability(), HealthCapability()] }
+    static var capabilities: [any OnDevice] { [ActionsCapability(), LocationCapability(), MapsCapability(), ContactsCapability(), HealthCapability()] }
     static let isWidget = Bundle.main.bundleIdentifier?.hasSuffix(".widget") == true
 
     /// Off, it links as a device that can't be woken and refuses every call, which is how Tower lets go of its tools.
@@ -85,5 +86,18 @@ final class Listener: Observer {
     private let used: @Sendable ([InUse]) -> Void
     init(link: @escaping @Sendable (LinkState) -> Void, used: @escaping @Sendable ([InUse]) -> Void) { (self.link, self.used) = (link, used) }
     func linkChanged(state: LinkState) throws { link(state) }
-    func inUse(calls: [InUse]) throws { used(calls) }
+    func inUse(calls: [InUse]) throws {
+        Self.now.withLock { $0 = calls }
+        used(calls)
+    }
+
+    private static let now = Mutex<[InUse]>([])
+    /// Who is using a capability, for it to say. Pilot tells of a call as it begins, on another thread, so it may be a moment behind.
+    static func asking(_ connection: String) async -> String {
+        for _ in 0..<20 {
+            if let call = now.withLock({ $0.last { $0.connection == connection } }) { return call.agent.map(Agent.name(of:)) ?? "You" }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        return "An agent"
+    }
 }

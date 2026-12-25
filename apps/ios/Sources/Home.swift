@@ -14,6 +14,21 @@ struct Home: View {
                         .listRowBackground(Color.clear)
                         .listRowInsets(EdgeInsets())
                 }
+                if !phone.waiting.isEmpty {
+                    Section("Waiting for you") {
+                        ForEach(phone.waiting) { handoff in
+                            Button { Task { await phone.start(handoff.id) } } label: {
+                                Label {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(handoff.title).foregroundStyle(.primary)
+                                        Text("\(handoff.detail)\n\(handoff.by), \(handoff.at.formatted(.relative(presentation: .named)))").font(.footnote).foregroundStyle(.secondary)
+                                    }
+                                } icon: { Image(systemName: handoff.symbol) }
+                            }
+                            .swipeActions { Button("Dismiss", role: .destructive) { phone.dismiss(handoff.id) } }
+                        }
+                    }
+                }
                 Section("Agents can use") {
                     ForEach(phone.capabilities, id: \.name) { CapabilityRow(phone: phone, capability: $0) }
                 }

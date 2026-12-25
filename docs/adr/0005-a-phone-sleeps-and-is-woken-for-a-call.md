@@ -36,4 +36,5 @@ until it ends. To be decided with the first use, on the Mac, whose link is open 
 ## Known limits
 
 - The Hub lists a sleeping device's tools but not its connections' settings, rules or log: those are read from the device, which isn't woken for it.
-- Not tried yet: mobile data, Low Power Mode, a night's quiet.
+- Tried with one iPhone: locked, it answered in 2 to 5 seconds on Wi-Fi, mobile data and in Low Power Mode, and through one night, asked four times two to three
+  hours apart, in 2 to 9.
