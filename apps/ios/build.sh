@@ -22,4 +22,6 @@ bindgen Generated --swift-sources
 bindgen Generated/Modules --headers
 bindgen Generated/Modules --modulemap --module-name pilot_nativeFFI --modulemap-filename module.modulemap
 xcodegen --quiet
+# With WAYPOINT_CARPLAY=1, also on a car's screen. A phone takes that only from a team Apple has granted it to; the simulator from anyone.
+[ -z "${WAYPOINT_CARPLAY:-}" ] || /usr/libexec/PlistBuddy -c "Add :com.apple.developer.carplay-driving-task bool true" Generated/Waypoint.entitlements
 xcodebuild -project Waypoint.xcodeproj -scheme Waypoint -configuration "${CONFIGURATION:-Release}" -destination "$to" -derivedDataPath build -allowProvisioningUpdates -quiet "${@:-build}"
