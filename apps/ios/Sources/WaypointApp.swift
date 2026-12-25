@@ -1,3 +1,4 @@
+import CarPlay
 import SwiftUI
 import UserNotifications
 
@@ -14,6 +15,7 @@ struct WaypointApp: App {
             }
             .animation(.smooth, value: phone.needsSignIn)
             .sheet(item: $phone.composing) { Composer(message: $0).ignoresSafeArea() }
+            .alert(phone.problem ?? "", isPresented: Binding { phone.problem != nil } set: { if !$0 { phone.problem = nil } }) {}
         }
         .onChange(of: phase, initial: true) { _, now in
             switch now {
@@ -30,7 +32,12 @@ final class AppDelegate: NSObject, UIApplicationDelegate, @preconcurrency UNUser
         AppState.isCovered = { application.applicationState != .active }
         let center = UNUserNotificationCenter.current()
         center.delegate = self
-        center.setNotificationCategories([UNNotificationCategory(identifier: Handoff.category, actions: [], intentIdentifiers: [])])
+        center.setNotificationCategories([
+            UNNotificationCategory(identifier: Handoff.category, actions: [], intentIdentifiers: []),
+            UNNotificationCategory(identifier: Handoff.drivingCategory, actions: [], intentIdentifiers: [], options: .allowInCarPlay),
+        ])
+        CFNotificationCenterAddObserver(
+            CFNotificationCenterGetDarwinNotifyCenter(), nil, { _, _, _, _, _ in Task { @MainActor in Phone.shared.readWaiting() } }, Handoff.changed as CFString, nil, .deliverImmediately)
         application.registerForRemoteNotifications()
         return true
     }
@@ -40,8 +47,9 @@ final class AppDelegate: NSObject, UIApplicationDelegate, @preconcurrency UNUser
     /// Only what this phone kept itself is started, by its id: what a notification carries is not taken at its word.
     func userNotificationCenter(_: UNUserNotificationCenter, didReceive response: UNNotificationResponse, withCompletionHandler done: @escaping () -> Void) {
         let id = (response.notification.request.content.userInfo["handoff"] as? String).flatMap(UUID.init)
+        let car = response.targetScene as? CPTemplateApplicationScene
         Task {
-            if let id { await Phone.shared.start(id) }
+            if let id { await Phone.shared.start(id, in: car) }
             done()
         }
     }
@@ -50,7 +58,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate, @preconcurrency UNUser
         _: UNUserNotificationCenter, willPresent notification: UNNotification, withCompletionHandler show: @escaping (UNNotificationPresentationOptions) -> Void
     ) {
         Phone.shared.readWaiting()
-        show(notification.request.content.categoryIdentifier == Handoff.category ? [.banner, .list, .sound] : [.list])
+        show(notification.request.content.categoryIdentifier.hasPrefix(Handoff.category) ? [.banner, .list, .sound] : [.list])
     }
     func application(_: UIApplication, didRegisterForRemoteNotificationsWithDeviceToken token: Data) {
         Phone.shared.pushToken = token.map { String(format: "%02x", $0) }.joined()

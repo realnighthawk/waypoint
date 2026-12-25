@@ -58,6 +58,14 @@ targets:
         AppGroup: &group group.${WAYPOINT_ID}
         KeychainGroup: &keychain $(AppIdentifierPrefix)${WAYPOINT_ID}.shared
         UILaunchScreen: {}
+        NSAppleMusicUsageDescription: So a tap can play what your agents found, or one of your playlists.
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: true
+          UISceneConfigurations:
+            CPTemplateApplicationSceneSessionRoleApplication:
+              - UISceneClassName: CPTemplateApplicationScene
+                UISceneConfigurationName: Car
+                UISceneDelegateClassName: $(PRODUCT_MODULE_NAME).CarScene
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
         NSHealthShareUsageDescription: &health So the agents you allow can read your steps, sleep, heart and workouts while this phone is unlocked. Nothing is written.
         NSLocalNetworkUsageDescription: To reach a Tower of your own on this network.

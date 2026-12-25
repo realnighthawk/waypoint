@@ -24,6 +24,9 @@ final class Phone {
     private(set) var alarms: [AlarmsCapability.Kept] = []
     /// A message to look over and send.
     var composing: Handoff?
+    /// Why the last one could not be started.
+    var problem: String?
+    private static func said(_ error: any Error) -> String { if case CapabilityError.Failed(let reason) = error { reason } else { error.localizedDescription } }
     @ObservationIgnored private(set) var records: Records!
 
     var pushToken: String? { didSet { if pushToken != oldValue { Task { await arrangeWaking() } } } }
@@ -92,24 +95,37 @@ final class Phone {
     }
 
     func turn(on: Bool) async {
-        if on { _ = try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert]) }
+        if on { _ = try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .carPlay]) }
         await readNotificationPermission()
         (Station.isOn, isOn) = (on, on)
         Station.redraw()
         start()
     }
 
-    func readWaiting() { (waiting, alarms) = (Handoff.waiting, (try? AlarmsCapability.waiting()) ?? []) }
+    func readWaiting() {
+        (waiting, alarms) = (Handoff.waiting, (try? AlarmsCapability.waiting()) ?? [])
+        CarScene.current?.show(waiting)
+    }
 
     func cancel(_ alarm: AlarmsCapability.Kept) {
         try? AlarmsCapability.cancel(alarm.id)
         readWaiting()
     }
 
-    func start(_ id: UUID) async {
+    /// From a car, in the car: what opens must open on its screen.
+    func start(_ id: UUID, in car: UIScene? = nil) async {
         guard let handoff = Handoff.waiting.first(where: { $0.id == id }) else { return readWaiting() }
         switch handoff.action {
-        case .open(let url): guard await UIApplication.shared.open(url) else { return }
+        case .open(let url):
+            let opened = if let car { await car.open(url, options: nil) } else { await UIApplication.shared.open(url) }
+            guard opened else { return }
+        case .play(let songs, let page):
+            do { try await Music.play(songs: songs) } catch {
+                // No subscription, say. The page has what can be had without one.
+                if let page, await UIApplication.shared.open(page) { break }
+                return problem = Self.said(error)
+            }
+        case .playlist(let name): do { try await Music.play(playlist: name) } catch { return problem = Self.said(error) }
         case .message: composing = handoff
         }
         dismiss(id)
