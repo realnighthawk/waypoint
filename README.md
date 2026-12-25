@@ -86,6 +86,7 @@ To update, pull, build and install again; the app keeps its settings.
 - [ADR 0003: Identity and capabilities come in through adapters](docs/adr/0003-identity-and-capabilities-come-in-through-adapters.md)
 - [ADR 0004: A Mac is a device, through a menu bar app](docs/adr/0004-a-mac-is-a-device-through-a-menu-bar-app.md)
 - [ADR 0005: A phone sleeps, and is woken for a call](docs/adr/0005-a-phone-sleeps-and-is-woken-for-a-call.md)
+- [ADR 0006: A live session is one stream with modes](docs/adr/0006-a-live-session-is-one-stream-with-modes.md)
 
 ## Build
 

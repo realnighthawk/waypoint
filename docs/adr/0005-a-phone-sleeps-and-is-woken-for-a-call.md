@@ -31,7 +31,7 @@ location push extension is for sharing one's place with other people.
 ## Following something as it changes
 
 Not this. A device that is followed stays linked for a time the person agreed to (on a phone, with a Live Activity), and one call gives updates
-until it ends. To be decided with the first use, on the Mac, whose link is open already.
+until it ends. Decided in [ADR 0006](0006-a-live-session-is-one-stream-with-modes.md).
 
 ## Known limits
 
