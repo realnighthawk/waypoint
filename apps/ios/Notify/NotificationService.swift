@@ -43,7 +43,7 @@ private enum Answer {
         while clock.now - began < atMost {
             try? await Task.sleep(for: .milliseconds(100))
             let seen = box.now.withLock { $0 }
-            if seen.link == .signedOut { return "You’re signed out. Open Waypoint to sign in again." }
+            if seen.link == .signedOut { Station.isSignedIn = false; Station.redraw(); return "You’re signed out. Open Waypoint to sign in again." }
             guard let linkedAt = seen.linkedAt, !seen.busy else { continue }
             if !Station.isOn, clock.now - linkedAt > .seconds(1) { return "Waypoint is off. Nothing was used." }
             if clock.now - max(linkedAt, seen.lastUse ?? linkedAt) > (seen.lastUse == nil ? forTheFirst : forAnother) { break }
@@ -54,6 +54,10 @@ private enum Answer {
             return "An agent asked for something, but nothing was used."
         }
         var said: [String] = []
+        if let last = new.first {
+            Station.lastUse = LastUse(said: last.sentence, at: last.at)
+            Station.redraw()
+        }
         for call in new.reversed() where !said.contains(call.sentence) { said.append(call.sentence) }
         return said.joined(separator: "\n")
     }

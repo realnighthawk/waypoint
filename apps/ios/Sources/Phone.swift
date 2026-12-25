@@ -34,7 +34,11 @@ final class Phone {
 
     /// On the screen again.
     func wake() {
-        if pilot == nil { start() }
+        // Turned in Control Center meanwhile, perhaps while this app stayed on the screen.
+        if pilot == nil || isOn != Station.isOn {
+            isOn = Station.isOn
+            start()
+        }
         refreshPermissions()
         Task {
             await readNotificationPermission()
@@ -58,15 +62,24 @@ final class Phone {
             pilot = try Station.start(Listener { [weak self] link in
                 Task { @MainActor in await self?.linkChanged(to: link) }
             } used: { [weak self] calls in
-                Task { @MainActor in self?.inUse = calls; await self?.records.refresh() }
+                Task { @MainActor in await self?.used(calls) }
             })
         } catch { link = .down(reason: error.localizedDescription) }
+    }
+
+    private func used(_ calls: [InUse]) async {
+        inUse = calls
+        await records.refresh()
+        guard calls.isEmpty, let last = records.calls.first else { return }
+        let use = LastUse(said: last.sentence, at: last.at)
+        if use != Station.lastUse { Station.lastUse = use; Station.redraw() }
     }
 
     private func linkChanged(to now: LinkState) async {
         // Dialing again after a moment away is nothing to show.
         if now != .connecting || needsSignIn { link = now }
         account = try? await pilot?.account()
+        if now == .linked || now == .signedOut { Station.isSignedIn = now == .linked; Station.redraw() }
         if now == .linked { await arrangeWaking() }
     }
 
@@ -74,6 +87,7 @@ final class Phone {
         if on { _ = try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert]) }
         await readNotificationPermission()
         (Station.isOn, isOn) = (on, on)
+        Station.redraw()
         start()
     }
 

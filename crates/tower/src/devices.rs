@@ -19,6 +19,8 @@ use tokio_yamux::Control;
 
 /// A device just called is not called again: it is on its way.
 const CALLED: Duration = Duration::from_secs(5);
+/// How long to give a call before making it again: a notification can be lost.
+const AGAIN: Duration = Duration::from_secs(7);
 const HTTP: Duration = Duration::from_secs(10);
 
 pub struct Devices {
@@ -214,13 +216,20 @@ impl Devices {
             return Ok(control);
         }
         let asleep = |why: String| RequestError::Asleep { device: id.to_owned(), why };
-        self.wake(id).await.map_err(|e| asleep(format!("{e:#}")))?;
         let links = async {
             loop {
-                if let Some(control) = linked()? {
-                    return Ok(control);
+                self.wake(id).await.map_err(|e| asleep(format!("{e:#}")))?;
+                let again = tokio::time::sleep(AGAIN);
+                tokio::pin!(again);
+                loop {
+                    if let Some(control) = linked()? {
+                        return Ok(control);
+                    }
+                    tokio::select! {
+                        _ = changed.recv() => {} // lagging is as good a reason to look again
+                        () = &mut again => break,
+                    }
                 }
-                let _ = changed.recv().await; // lagging is as good a reason to look again
             }
         };
         tokio::time::timeout(WAKE_TIMEOUT, links).await.map_err(|_| asleep("it was called and did not link".into()))?

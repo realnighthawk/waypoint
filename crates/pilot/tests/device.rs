@@ -903,6 +903,17 @@ async fn a_sleeping_device_keeps_its_tools_and_is_woken_to_use_them() {
     awake.unwrap().abort();
     eventually("it sleeps again", async || tower.devices.linked().is_empty()).await;
 
+    // A notification can be lost: it is called again.
+    let lost = async {
+        calls.recv().await.unwrap();
+        calls.recv().await.unwrap();
+        Some(phone.link("iphone"))
+    };
+    let (answer, awake) = tokio::join!(person.call("broker__headers", None), lost);
+    assert!(answer.is_ok(), "{answer:?}");
+    awake.unwrap().abort();
+    eventually("it sleeps once more", async || tower.devices.linked().is_empty()).await;
+
     // A Tower started anew knows it still.
     let (tower, _) = signed_in_tower(&db).await;
     assert_eq!(tower.devices.serving_connection("broker").as_deref(), Some("iphone"));

@@ -24,7 +24,13 @@ final class LocationCapability: OnDevice {
     }
 
     /// Only “Always” counts: agents mostly ask while the phone is locked.
-    var allowed: Bool { CLLocationManager().authorizationStatus == .authorizedAlways }
+    var allowed: Bool {
+        // iOS answers a widget about widgets, so it goes by what the app last saw.
+        if Station.isWidget { return Station.choices.bool(forKey: "location-allowed") }
+        let allowed = CLLocationManager().authorizationStatus == .authorizedAlways
+        Station.choices.set(allowed, forKey: "location-allowed")
+        return allowed
+    }
 
     func ask() async -> Bool { await LocationPermission.ask() == .authorizedAlways }
 
@@ -51,7 +57,7 @@ final class LocationCapability: OnDevice {
 
 /// One reading.
 @MainActor
-private final class Fix: NSObject, @preconcurrency CLLocationManagerDelegate {
+final class Fix: NSObject, @preconcurrency CLLocationManagerDelegate {
     private let manager = CLLocationManager()
     private var waiting: CheckedContinuation<CLLocation, any Error>?
 
