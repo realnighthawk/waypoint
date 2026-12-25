@@ -2,12 +2,12 @@ import Contacts
 import Foundation
 import MapKit
 
-/// What needs the person's tap: directions, a message, a call. Each is prepared here and started by them (Handoff).
+/// What needs the person's tap: directions, a message, a call, a shortcut. Each is prepared here and started by them (Handoff).
 final class ActionsCapability: OnDevice {
     let name = "actions"
     let title = "Actions"
     let symbol = "hand.tap"
-    let summary = "Directions, messages and calls you start with a tap."
+    let summary = "Directions, messages, calls and shortcuts you start with a tap."
     let privacyPane: String? = nil
 
     static let definitions = """
@@ -28,7 +28,13 @@ final class ActionsCapability: OnDevice {
       "inputSchema":{"type":"object","properties":{
         "to":{"type":"string","description":"A phone number, or for FaceTime an email address too. Not a name: look it up in contacts first"},
         "with":{"type":"string","enum":["phone","facetime","facetime_audio"],"description":"phone unless said"}},"required":["to"],"additionalProperties":false},
-      "annotations":{"readOnlyHint":false,"destructiveHint":false,"openWorldHint":true}}]
+      "annotations":{"readOnlyHint":false,"destructiveHint":false,"openWorldHint":true}},
+     {"name":"run_shortcut","title":"Run a shortcut",
+      "description":"Offers to run one of the shortcuts the person made in the Shortcuts app, which can work other apps and settings. It runs when they tap, and you are not told whether they did or what came of it. iOS lists shortcuts to no app, so the name must be known: ask the person for it.",
+      "inputSchema":{"type":"object","properties":{
+        "name":{"type":"string","minLength":1,"description":"Its exact name"},
+        "input":{"type":"string","description":"Text to give it"}},"required":["name"],"additionalProperties":false},
+      "annotations":{"readOnlyHint":false,"destructiveHint":true,"openWorldHint":true}}]
     """
 
     private struct Trip: Decodable {
@@ -42,6 +48,7 @@ final class ActionsCapability: OnDevice {
         let to: String
         let with: With?
     }
+    private struct Shortcut: Decodable { let name: String; let input: String? }
     struct Shown: Encodable { let waitingForTap = true; let shown: String; let place: MapsCapability.Place? }
 
     var allowed: Bool { Station.choices.bool(forKey: "actions-allowed") }
@@ -53,6 +60,7 @@ final class ActionsCapability: OnDevice {
         case "start_navigation": (try? Wire.decoder.decode(Trip.self, from: input)).map { "directions to \($0.to)" }
         case "write_message": (try? Wire.decoder.decode(Message.self, from: input)).map { "a message to \($0.to.map(Self.person).formatted())" }
         case "call": (try? Wire.decoder.decode(Dial.self, from: input)).map { "a call to \(Self.person($0.to))" }
+        case "run_shortcut": (try? Wire.decoder.decode(Shortcut.self, from: input)).map { "the shortcut “\($0.name)”" }
         default: nil
         }
     }
@@ -75,6 +83,10 @@ final class ActionsCapability: OnDevice {
             guard let url = Self.dial(asked.to, with: asked.with ?? .phone) else { throw failed("to takes a phone number, not a name; look the name up in contacts") }
             let how = switch asked.with ?? .phone { case .phone: "Call"; case .facetime: "FaceTime"; case .facetimeAudio: "FaceTime Audio with" }
             return try await offer("\(how) \(Self.person(asked.to))?", asked.to, by, .open(url), asked.with == .facetime ? "video" : "phone", nil)
+        case "run_shortcut":
+            let asked = try Wire.decoder.decode(Shortcut.self, from: input)
+            let detail = asked.input.map { "With “\($0)”" } ?? "From your Shortcuts"
+            return try await offer("Run the shortcut “\(asked.name)”?", detail, by, .open(Self.shortcut(asked.name, input: asked.input)), "square.2.layers.3d", nil)
         default: throw failed("no tool named \(tool)")
         }
     }
@@ -88,6 +100,12 @@ final class ActionsCapability: OnDevice {
     static func directions(latitude: Double, longitude: Double, by way: String) -> URL {
         let mode = ["car": "driving", "walking": "walking", "transit": "transit", "cycling": "cycling"][way] ?? "driving"
         return URL(string: "https://maps.apple.com/directions?destination=\(latitude),\(longitude)&mode=\(mode)&start=1")!
+    }
+
+    /// Everything but letters and digits escaped, so neither the name nor the text can say more than it should.
+    static func shortcut(_ name: String, input: String?) -> URL {
+        func escaped(_ text: String) -> String { text.addingPercentEncoding(withAllowedCharacters: CharacterSet(charactersIn: "a"..."z").union(CharacterSet(charactersIn: "A"..."Z")).union(CharacterSet(charactersIn: "0"..."9"))) ?? "" }
+        return URL(string: "shortcuts://run-shortcut?name=\(escaped(name))" + (input.map { "&input=text&text=\(escaped($0))" } ?? ""))!
     }
 
     static func reachable(_ to: String) -> Bool { number(to) != nil || isEmail(to) }

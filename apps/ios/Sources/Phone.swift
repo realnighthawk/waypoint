@@ -158,7 +158,7 @@ final class Phone {
     private func refreshPermissions() {
         let now = Set(capabilities.filter(\.allowed).map(\.name))
         for changed in now.symmetricDifference(allowed) { pilot?.reopen(name: changed) }
-        allowed = now
+        (allowed, Station.allowed) = (now, now)
     }
 
     private func readNotificationPermission() async {
