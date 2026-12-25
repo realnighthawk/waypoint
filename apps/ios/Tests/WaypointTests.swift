@@ -11,7 +11,7 @@ final class PhoneTests: XCTestCase {
 
     func testWhatNeedsATapSaysSo() throws {
         let tools = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(ActionsCapability.definitions.utf8)) as? [[String: Any]])
-        XCTAssertEqual(tools.compactMap { $0["name"] as? String }, ["start_navigation", "write_message", "call"])
+        XCTAssertEqual(tools.compactMap { $0["name"] as? String }, ["start_navigation", "write_message", "call", "run_shortcut", "add_clock_alarm"])
         for tool in tools { XCTAssertTrue((tool["description"] as? String)?.contains("you are not told") == true) }
         XCTAssertEqual(ActionsCapability.directions(latitude: 37.6, longitude: -122.4, by: "car").absoluteString, "https://maps.apple.com/directions?destination=37.6,-122.4&mode=driving&start=1")
     }
@@ -21,6 +21,46 @@ final class PhoneTests: XCTestCase {
         for wrong in ["Priya", "*21*5551234#", "tel:911", "555;ext=1", "", "javascript:1", "me@example.com"] { XCTAssertNil(ActionsCapability.url(toCall: wrong), wrong) }
         for right in ["408 996 1010", "me@example.com"] { XCTAssertTrue(ActionsCapability.reachable(right), right) }
         for wrong in ["Priya", "#31#5551234", "a@b"] { XCTAssertFalse(ActionsCapability.reachable(wrong), wrong) }
+    }
+
+    func testAShortcutsNameSaysNoMore() {
+        XCTAssertEqual(ActionsCapability.shortcut("Movie night", input: nil).absoluteString, "shortcuts://run-shortcut?name=Movie%20night")
+        XCTAssertEqual(ActionsCapability.shortcut("A&input=clipboard#é", input: "x&y=1").absoluteString, "shortcuts://run-shortcut?name=A%26input%3Dclipboard%23%C3%A9&input=text&text=x%26y%3D1")
+    }
+
+    func testAnAlarmTakesATimeOfDay() {
+        XCTAssertNotNil(ActionsCapability.clock("07:00"))
+        for wrong in ["24:00", "7:00", "07:60", "07:00\nx", ""] { XCTAssertNil(ActionsCapability.clock(wrong), wrong) }
+    }
+
+    func testAnAlarmIsForOneTime() throws {
+        let now = Date(timeIntervalSince1970: 1_798_142_400)
+        let plan = { (json: String) in try AlarmsCapability.plan(Wire.decoder.decode(AlarmsCapability.Wanted.self, from: Data(json.utf8)), now: now) }
+        XCTAssertEqual(try plan(#"{"label":"Tea","minutes":4}"#).1.at, now.addingTimeInterval(240))
+        XCTAssertEqual(try plan(#"{"label":"Up","time":"07:05","days":["mon","fri"]}"#).0, .relative(.init(time: .init(hour: 7, minute: 5), repeats: .weekly([.monday, .friday]))))
+        let next = try XCTUnwrap(plan(#"{"label":"Up","time":"07:05"}"#).1.at)
+        XCTAssertTrue(next > now && next <= now.addingTimeInterval(86_400))
+        XCTAssertEqual(Calendar.current.dateComponents([.hour, .minute], from: next), DateComponents(hour: 7, minute: 5))
+        for wrong in [#"{"label":"a"}"#, #"{"label":"a","minutes":4,"time":"07:00"}"#, #"{"label":"a","minutes":0}"#, #"{"label":"a","minutes":4,"days":["mon"]}"#, #"{"label":"a","at":"2020-01-01T00:00:00Z"}"#, #"{"label":"a","time":"24:00"}"#, #"{"label":"a","time":"07:00","days":["someday"]}"#] {
+            XCTAssertThrowsError(try plan(wrong), wrong)
+        }
+    }
+
+    func testTheTwoKindsOfAlarmPointToEachOther() throws {
+        func about(_ definitions: String, _ name: String) throws -> String {
+            let tools = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(definitions.utf8)) as? [[String: Any]])
+            return try XCTUnwrap(tools.first { $0["name"] as? String == name }?["description"] as? String)
+        }
+        XCTAssertTrue(try about(AlarmsCapability.definitions, "set_alarm").contains("add_clock_alarm"))
+        XCTAssertTrue(try about(ActionsCapability.definitions, "add_clock_alarm").contains("set_alarm"))
+    }
+
+    func testTheNextAlarmIsTheOneThatRingsFirst() throws {
+        let now = Calendar.current.date(from: DateComponents(year: 2026, month: 12, day: 25, hour: 12))! // a Friday
+        func next(_ alarm: AlarmsCapability.Kept) -> DateComponents? { alarm.next(after: now).map { Calendar.current.dateComponents([.day, .hour], from: $0) } }
+        XCTAssertEqual(next(.init(id: UUID(), label: "a", time: "07:00", days: ["mon", "fri"])), DateComponents(day: 28, hour: 7))
+        XCTAssertEqual(next(.init(id: UUID(), label: "a", time: "13:00", days: ["fri"])), DateComponents(day: 25, hour: 13))
+        XCTAssertNil(next(.init(id: UUID(), label: "a", at: now.addingTimeInterval(-1))))
     }
 
     func testAChangeIsSaidAsOne() throws {

@@ -29,6 +29,18 @@ struct Home: View {
                         }
                     }
                 }
+                if !phone.alarms.isEmpty {
+                    Section {
+                        ForEach(phone.alarms) { alarm in
+                            LabeledContent {
+                                Button("Cancel", role: .destructive) { phone.cancel(alarm) }.buttonStyle(.borderless).accessibilityLabel("Cancel \(alarm.label)")
+                            } label: {
+                                Text(alarm.when)
+                                Text(alarm.label)
+                            }
+                        }
+                    } header: { Text("Waypoint alarms") } footer: { Text("Set by your agents. They ring like any alarm, but aren’t in Clock.") }
+                }
                 Section("Agents can use") {
                     ForEach(phone.capabilities, id: \.name) { CapabilityRow(phone: phone, capability: $0) }
                 }

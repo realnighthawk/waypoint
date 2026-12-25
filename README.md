@@ -36,8 +36,8 @@ An iPhone joins with an app too, which for now you [build and sideload yourself]
 
 ## Sideload the iPhone app
 
-It offers the phone's location, Apple Maps, calendar, reminders, contacts and Apple Health, each only once you turn it on. An agent can also prepare directions, a message or
-a call, which you start with a tap. It isn't in the App Store, so you build it and put it on your own phone. You need:
+It offers the phone's location, Apple Maps, calendar, reminders, alarms of its own, contacts and Apple Health, each only once you turn it on. An agent can also prepare directions, a message, a call,
+an alarm or one of your shortcuts, which you start with a tap. It isn't in the App Store, so you build it and put it on your own phone. You need:
 
 - an iPhone with iOS 26 or later, and a Mac with Xcode 26, signed in to your Apple account (Xcode, Settings, Accounts)
 - a paid [Apple Developer Program](https://developer.apple.com/programs/) membership: the app uses notifications, which Apple doesn't give free accounts
@@ -70,6 +70,8 @@ a call, which you start with a tap. It isn't in the App Store, so you build it a
    ```
 
 4. Open Waypoint, turn it on, and choose what your agents may use.
+5. For alarms in the Clock app, make a shortcut named `Waypoint Alarm` in the Shortcuts app, with one action: Clock's Create Alarm, with Shortcut Input as its time. Apple
+   lets no other app put an alarm there. Waypoint's own alarms need no shortcut and no tap, and are listed in Waypoint.
 
 **Agents reach a phone you built yourself only while the app is open.** To answer while it sleeps, it is woken by a notification, which only the holder
 of your team's push key can send. That takes a service of your own in front of Tower ([ADR 0005](docs/adr/0005-a-phone-sleeps-and-is-woken-for-a-call.md)).

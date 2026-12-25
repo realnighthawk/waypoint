@@ -64,18 +64,24 @@ struct StatusWidget: Widget {
     var body: some WidgetConfiguration {
         StaticConfiguration(kind: "org.nighthawklabs.waypoint.status", provider: Provider()) { Status(entry: $0).containerBackground(.fill.tertiary, for: .widget) }
             .configurationDisplayName("Waypoint")
-            .description("Whether your agents can reach this phone, and the last time one did.")
+            .description("Whether your agents can reach this phone, and the next alarm they set or the last time one used it.")
             .supportedFamilies([.accessoryCircular, .accessoryRectangular, .accessoryInline])
     }
 
-    struct Entry: TimelineEntry { let date: Date; let isOn: Bool; let last: LastUse? }
+    struct Entry: TimelineEntry { let date: Date; let isOn: Bool; let last: LastUse?; var alarm: (said: String, at: Date)? }
 
     struct Provider: TimelineProvider {
         func placeholder(in _: Context) -> Entry { Entry(date: .now, isOn: true, last: nil) }
         func getSnapshot(in _: Context, completion: @escaping (Entry) -> Void) { completion(now) }
-        /// Drawn again when something changes (Station.redraw).
-        func getTimeline(in _: Context, completion: @escaping (Timeline<Entry>) -> Void) { completion(Timeline(entries: [now], policy: .never)) }
-        private var now: Entry { Entry(date: .now, isOn: Station.isOn && Station.isSignedIn, last: Station.lastUse) }
+        /// Drawn again when something changes (Station.redraw), and once the alarm it shows has rung.
+        func getTimeline(in _: Context, completion: @escaping (Timeline<Entry>) -> Void) {
+            completion(Timeline(entries: [now], policy: now.alarm.map { .after($0.at.addingTimeInterval(1)) } ?? .never))
+        }
+        private var now: Entry {
+            // A day ahead at most, so that a time alone says when.
+            let alarm = AlarmsCapability.next(after: .now).flatMap { $0.at < .now.addingTimeInterval(86_400) ? (said: $0.alarm.label, at: $0.at) : nil }
+            return Entry(date: .now, isOn: Station.isOn && Station.isSignedIn, last: Station.lastUse, alarm: alarm)
+        }
     }
 
     struct Status: View {
@@ -99,7 +105,10 @@ struct StatusWidget: Widget {
             default:
                 VStack(alignment: .leading, spacing: 2) {
                     Label(word, systemImage: symbol).font(.headline).widgetAccentable()
-                    if let last = entry.last {
+                    if let alarm = entry.alarm {
+                        Label(alarm.at.formatted(date: .omitted, time: .shortened), systemImage: "alarm").font(.caption)
+                        Text(alarm.said).font(.caption).foregroundStyle(.secondary).lineLimit(1).privacySensitive()
+                    } else if let last = entry.last {
                         Text(last.said).font(.caption).lineLimit(1).privacySensitive()
                         Text(last.at, style: .relative).font(.caption).foregroundStyle(.secondary)
                     } else {
