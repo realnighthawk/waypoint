@@ -527,6 +527,51 @@ async fn an_agent_uses_every_device_through_hub_mcp() {
     assert_eq!(names(agent.tools().await.unwrap()), ["broker__headers"]);
 }
 
+/// By connecting alone, on either protocol: what every agent is told, and the skill for those that take one.
+#[tokio::test]
+async fn an_agent_is_told_how_to_use_the_devices() {
+    let (_pilot, _tower, base, _engine, _link) = linked_broker().await;
+    let newer = |method: &str, mut params: Value| {
+        params["_meta"] = json!({
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientInfo": { "name": "t", "version": "0" },
+            "io.modelcontextprotocol/clientCapabilities": {}
+        });
+        let request = reqwest::Client::new()
+            .post(format!("{base}/hub/mcp"))
+            .header("accept", "application/json, text/event-stream")
+            .header("mcp-protocol-version", "2026-07-28")
+            .header("mcp-method", method)
+            .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params }));
+        let request = match params["uri"].as_str() {
+            Some(uri) => request.header("mcp-name", uri),
+            None => request,
+        };
+        async move {
+            let text = request.send().await.unwrap().text().await.unwrap();
+            let json = text.lines().find_map(|l| l.strip_prefix("data: ").filter(|d| d.starts_with('{'))).unwrap_or(&text);
+            serde_json::from_str::<Value>(json).unwrap_or_else(|_| panic!("{text}"))
+        }
+    };
+    let hello = newer("server/discover", json!({})).await;
+    assert!(hello["result"]["capabilities"]["extensions"]["io.modelcontextprotocol/skills"].is_object(), "{hello}");
+    let start: String = hello["result"]["instructions"].as_str().unwrap().chars().take(512).collect();
+    assert!(start.contains("waits for their tap") && start.contains("Ask once"), "some clients read no further: {start}");
+
+    let skills = newer("skills/list", json!({})).await;
+    let skill = &skills["result"]["skills"][0];
+    assert_eq!(skill["frontmatter"]["name"], "waypoint", "{skills}");
+    assert_eq!(newer("skills/get", json!({ "uri": skill["uri"] })).await["result"]["skill"], *skill);
+    let read = newer("resources/read", json!({ "uri": skill["uri"] })).await;
+    let text = read["result"]["contents"][0]["text"].as_str().unwrap();
+    assert_eq!(skill["resources"][0]["size"], text.len(), "the file is the one that was listed");
+
+    let older = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+        "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}});
+    let request = reqwest::Client::new().post(format!("{base}/hub/mcp")).header("accept", "application/json, text/event-stream");
+    assert!(request.json(&older).send().await.unwrap().text().await.unwrap().contains("waits for their tap"));
+}
+
 #[tokio::test]
 async fn consumers_read_the_event_log_by_pull_and_by_stream() {
     let (_pilot, _tower, base, engine, _link) = linked_broker().await;

@@ -14,6 +14,7 @@ pub mod link;
 pub mod mcp;
 pub mod peer;
 pub mod records;
+mod skill;
 
 use std::sync::Arc;
 
