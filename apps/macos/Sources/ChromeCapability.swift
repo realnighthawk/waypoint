@@ -6,7 +6,7 @@ final class ChromeCapability: Forbiddable, @unchecked Sendable {
     private static let setting = "chrome-allowed"
 
     let name = "chrome", title = "Chrome", symbol = "globe"
-    let summary = "Open and close tabs, read pages, click controls and fill text fields."
+    let summary = "Open and close tabs, read pages, click, choose and fill in forms."
     let privacyPane: String? = "Privacy_Automation"
     /// macOS tells whether it allows this only while Chrome is open, so the person's yes is kept here; macOS still checks each call.
     var allowed: Bool { UserDefaults.standard.bool(forKey: Self.setting) }
@@ -29,15 +29,19 @@ final class ChromeCapability: Forbiddable, @unchecked Sendable {
         case "list_tabs": return try await Self.answer([ChromeTab].self, ["list"])
         case "open_page": return try await Self.answer(ChromeTab.self, ["open", try Self.address(wanted.url)])
         case "read_page":
-            let page = try await Self.answer(ChromePage.self, ["read", try id(), wanted.controls == true ? String(UUID().uuidString.prefix(8)) : ""])
+            let page = try await Self.answer(ChromePage.self, ["read", try id(), wanted.controls == true || wanted.find != nil ? String(UUID().uuidString.prefix(8)) : "", wanted.find ?? ""])
             let part = Part(of: page.text, from: wanted.start ?? 0)
-            return ChromePage(title: page.title, url: page.url, text: part.text, next: part.next, controls: page.controls)
-        case "click", "fill":
+            return ChromePage(title: page.title, url: page.url, text: part.text, next: part.next, controls: page.controls, moreControls: page.moreControls == true ? true : nil)
+        case "click", "fill", "choose":
             guard let element = wanted.element, !element.isEmpty else { throw failed("element is required") }
             var arguments = [tool, try id(), element]
             if tool == "fill" {
                 guard let text = wanted.text else { throw failed("text is required") }
-                arguments.append(text)
+                arguments += [text] + (wanted.enter == true ? ["enter"] : [])
+            }
+            if tool == "choose" {
+                guard let option = wanted.option else { throw failed("option is required") }
+                arguments.append(option)
             }
             return try await Self.answer([String: String].self, arguments)
         case "close_tab": return try await Self.answer(ChromeTab.self, ["close", try id()])
@@ -58,48 +62,132 @@ final class ChromeCapability: Forbiddable, @unchecked Sendable {
 
     // Keep the observation on the node itself: replacing or navigating away from it invalidates its id.
     static let interact = #"""
-    function interact(what, tab, key, text) {
+    function interact(what, tab, key, text, enter) {
       const stale = {error: "The control changed or is gone; read the page with controls again."};
       if (!/^https?:$/.test(location.protocol)) return stale;
-      const controls = [], slot = Symbol.for("waypoint.control");
-      for (const node of document.querySelectorAll("a[href],button,input,textarea,[role=button]")) {
-        if (node.matches(":disabled") || node.closest('[inert],[aria-disabled="true"],[aria-hidden="true"]') ||
-            !node.getClientRects().length || getComputedStyle(node).visibility !== "visible") continue;
-        const input = node.tagName === "INPUT", link = node.tagName === "A";
-        const field = node.tagName === "TEXTAREA" || (input && ["text","search","email","url","tel"].includes(node.type));
-        if (field && node.readOnly || input && !field && !["button","submit","checkbox","radio"].includes(node.type)) continue;
-        if (link && !/^https?:$/.test(node.protocol)) continue;
-        const action = field ? "fill" : "click";
-        const label = (node.getAttribute("aria-label") || node.labels?.[0]?.innerText || node.innerText ||
-          node.placeholder || node.title || (input && ["button","submit"].includes(node.type) && node.value) || node.name || "").trim();
-        const signature = JSON.stringify([tab, location.href, node.type, node.name, label, node.href, node.form?.action, node.checked, action]);
-        if (what === "read") {
-          const id = key + "." + (controls.length + 1);
-          node[slot] = {id, signature};
-          controls.push({id, action, label: label.slice(0, 200)});
-          if (controls.length === 200) break;
-        } else if (node[slot]?.id === key) {
-          if (node[slot].signature !== signature || what !== action) return stale;
-          delete node[slot];
-          if (field) {
-            const proto = input ? HTMLInputElement.prototype : HTMLTextAreaElement.prototype;
-            Object.getOwnPropertyDescriptor(proto, "value").set.call(node, text);
-            node.dispatchEvent(new Event("input", {bubbles:true}));
-            node.dispatchEvent(new Event("change", {bubbles:true}));
-            if (node.value !== text) return {error:"The field did not keep the text; read the page again."};
-            return {result:"filled"};
+      const slot = Symbol.for("waypoint.control"), said = text => (text || "").replace(/\s+/g, " ").trim();
+      const typed = ["text","search","email","url","tel","number","date","time","datetime-local","month","week"];
+      const pressed = ["button","link","checkbox","radio","switch","tab","option","combobox","menuitem","menuitemcheckbox","menuitemradio","treeitem"];
+      const usable = ["a[href]","button","input","textarea","select","summary","[contenteditable]", ...pressed.map(role => `[role=${role}]`)].join();
+      // In the page's order, also inside web components and frames of the same site. Another site's frame is closed to the page, and so to this.
+      function* usables(root) {
+        for (const node of root.querySelectorAll("*")) {
+          if (node.matches(usable)) yield node;
+          if (node.shadowRoot) yield* usables(node.shadowRoot);
+          if (node.tagName === "IFRAME" && node.getClientRects().length) {
+            let inside = null;
+            try { inside = node.contentDocument; } catch {}
+            if (inside) yield* usables(inside);
           }
-          node.click();
-          return {result:"click dispatched"};
         }
       }
-      return what === "read" ? {controls} : stale;
+      // A label around a list has the list's options in its text.
+      const without = label => {
+        const copy = label?.cloneNode(true);
+        copy?.querySelectorAll("select").forEach(list => list.remove());
+        return copy?.textContent;
+      };
+      const controls = [], find = what === "read" ? said(text).toLowerCase() : "";
+      let more = false;
+      for (const node of usables(document)) {
+        const view = node.ownerDocument.defaultView, tag = node.tagName, role = node.getAttribute("role");
+        if (node.matches(":disabled") || node.closest('[inert],[aria-disabled="true"],[aria-hidden="true"]') ||
+            !node.getClientRects().length || view.getComputedStyle(node).visibility !== "visible") continue;
+        const input = tag === "INPUT", link = tag === "A", menu = tag === "SELECT";
+        const rich = !input && tag !== "TEXTAREA" && node.isContentEditable;
+        if (rich && node.parentElement?.isContentEditable) continue; // a part of one already listed
+        const field = tag === "TEXTAREA" || rich || (input && typed.includes(node.type));
+        if (field && (node.readOnly || node.getAttribute("aria-readonly") === "true") || input && !field && !["button","submit","checkbox","radio"].includes(node.type)) continue;
+        if (link && !/^https?:$/.test(node.protocol) && !pressed.includes(role)) continue;
+        const action = field ? "fill" : menu ? "choose" : "click";
+        const named = (node.getAttribute("aria-labelledby") || "").split(/\s+/).map(id => id && node.getRootNode().getElementById?.(id)?.innerText || "").join(" ");
+        const label = said(node.getAttribute("aria-label")) || said(named) || said(menu ? without(node.labels?.[0]) : node.labels?.[0]?.innerText) || (!menu && !rich && said(node.innerText)) ||
+          said(node.placeholder || node.getAttribute("aria-placeholder") || node.title || (input && ["button","submit"].includes(node.type) && node.value) || node.name);
+        const checked = ["checkbox","radio"].includes(node.type) ? node.checked :
+          ["aria-checked","aria-selected","aria-pressed"].map(name => node.getAttribute(name)).filter(v => v === "true" || v === "false").map(v => v === "true")[0];
+        const signature = JSON.stringify([tab, location.href, node.type, node.name, label, node.href, node.form?.action, checked, action]);
+        if (what === "read") {
+          if (find && !label.toLowerCase().includes(find)) continue;
+          if (controls.length === 200) { more = true; break; }
+          const id = key + "." + (controls.length + 1);
+          node[slot] = {id, signature};
+          const told = {id, action, label: label.slice(0, 200)};
+          if (field) { const value = rich ? node.innerText.trim() : node.value; if (value) told.value = value.slice(0, 200); }
+          if (menu) {
+            told.value = [...node.selectedOptions].map(o => said(o.label)).join(", ");
+            told.options = [...node.options].filter(o => !o.disabled).slice(0, 300).map(o => said(o.label));
+          }
+          if (checked !== undefined) told.checked = checked;
+          if (node.required || node.getAttribute("aria-required") === "true") told.required = true;
+          if (node.hasAttribute("aria-expanded")) told.expanded = node.getAttribute("aria-expanded") === "true";
+          controls.push(told);
+        } else if (node[slot]?.id === key) {
+          if (node[slot].signature !== signature || what !== action) return stale;
+          const changed = () => { for (const type of ["input", "change"]) node.dispatchEvent(new view.Event(type, {bubbles: true})); };
+          if (menu) {
+            const choices = [...node.options].filter(o => !o.disabled);
+            const choice = choices.find(o => said(o.label) === said(text)) || choices.find(o => said(o.label).toLowerCase() === said(text).toLowerCase());
+            if (!choice) return {error: "It has no such option; read the page with controls for the ones it has."};
+            delete node[slot];
+            choice.selected = true;
+            changed();
+            return choice.selected ? {result: "chosen"} : {error: "The page did not keep the choice; read the page again."};
+          }
+          delete node[slot];
+          if (rich) {
+            node.focus();
+            const all = node.ownerDocument.createRange();
+            all.selectNodeContents(node);
+            view.getSelection().removeAllRanges();
+            view.getSelection().addRange(all);
+            // As typing does it, which is what an editor listens for.
+            node.ownerDocument.execCommand(text ? "insertText" : "delete", false, text);
+            if (said(node.innerText) !== said(text)) return {error: "The editor did not keep the text as given; read the page again."};
+          } else if (field) {
+            const proto = input ? view.HTMLInputElement.prototype : view.HTMLTextAreaElement.prototype;
+            Object.getOwnPropertyDescriptor(proto, "value").set.call(node, text);
+            changed();
+            if (node.value !== text) return {error: "The field did not keep the text; read the page again. A date is written 2026-01-31, a time 14:05."};
+          }
+          if (field) {
+            if (!enter) return {result: "filled"};
+            const press = type => node.dispatchEvent(new view.KeyboardEvent(type, {key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true, cancelable: true, composed: true}));
+            const go = press("keydown") && press("keypress");
+            press("keyup");
+            if (go && input) node.form?.requestSubmit();
+            return {result: "filled, and Return pressed"};
+          }
+          // Everything a mouse does: many menus open as the button goes down, not on the click.
+          const box = node.getBoundingClientRect();
+          const mouse = {bubbles: true, cancelable: true, composed: true, view, button: 0, detail: 1, clientX: box.x + box.width / 2, clientY: box.y + box.height / 2};
+          for (const type of ["pointerdown", "mousedown", "pointerup", "mouseup"]) {
+            const buttons = type.endsWith("down") ? 1 : 0;
+            node.dispatchEvent(type.startsWith("pointer") ? new view.PointerEvent(type, {...mouse, buttons, pointerId: 1, pointerType: "mouse", isPrimary: true}) : new view.MouseEvent(type, {...mouse, buttons}));
+          }
+          node.click();
+          return {result: "click dispatched"};
+        }
+      }
+      return what === "read" ? {controls, more} : stale;
+    }
+    """#
+
+    /// The page's text, and that of the frames in it that are of the same site.
+    static let pageText = #"""
+    function pageText() {
+      const texts = [document.body ? document.body.innerText : ""];
+      for (const frame of document.querySelectorAll("iframe")) {
+        if (!frame.getClientRects().length) continue;
+        try { texts.push(frame.contentDocument.body.innerText); } catch {}
+      }
+      return texts.filter(text => text.trim()).join("\n\n");
     }
     """#
 
     static let script = """
     \(interact)
-    function run([what, given, key, textToFill]) {
+    \(pageText)
+    function run([what, given, key, text, enter]) {
       const chrome = Application("Google Chrome");
       if (what === "ask") { chrome.windows.length; return "yes"; }
       const running = chrome.running();
@@ -140,17 +228,17 @@ final class ChromeCapability: Forbiddable, @unchecked Sendable {
       const { window: w, at, tab } = find(given);
       function interactWithPage() {
         if (!/^https?:\\/\\//i.test(tab.url())) throw new Error("Choose an http or https tab");
-        const args = JSON.stringify([what, given, key, textToFill]);
+        const args = JSON.stringify([what, given, key, text, enter === "enter"]);
         const result = JSON.parse(tab.execute({javascript: "JSON.stringify((" + interact.toString() + ")(..." + args + "))"}));
         if (!result || result.error) throw new Error(result && result.error || "Read the page again before retrying");
         return result;
       }
-      if (what === "click" || what === "fill") return JSON.stringify(interactWithPage());
+      if (["click", "fill", "choose"].includes(what)) return JSON.stringify(interactWithPage());
       if (what === "read") {
         for (let i = 0; i < 40 && tab.loading(); i++) delay(0.25);
-        const text = tab.execute({ javascript: "document.body ? document.body.innerText : ''" });
-        const controls = key ? interactWithPage().controls : undefined;
-        return JSON.stringify({ title: tab.title() || "", url: tab.url() || "", text: text || "", controls });
+        const said = tab.execute({ javascript: "(" + pageText.toString() + ")()" });
+        const { controls, more } = key ? interactWithPage() : {};
+        return JSON.stringify({ title: tab.title() || "", url: tab.url() || "", text: said || "", controls, more_controls: more });
       }
       if (what !== "close") throw new Error("Unknown tab operation");
       const closing = told(tab, w.activeTabIndex() - 1 === at);
@@ -160,7 +248,7 @@ final class ChromeCapability: Forbiddable, @unchecked Sendable {
     """
 }
 
-struct TabRequest: Decodable { var id, url, element, text: String?; var start: Int?; var controls: Bool? }
+struct TabRequest: Decodable { var id, url, element, text, option, find: String?; var start: Int?; var controls, enter: Bool? }
 
 struct ChromeTab: Codable { let id, title, url: String; let active: Bool }
 
@@ -168,8 +256,10 @@ struct ChromePage: Codable {
     let title, url, text: String
     /// Where to read on from, when there is more.
     var next: Int?
-    struct Control: Codable { let id, action, label: String }
+    struct Control: Codable { let id, action, label: String; var value: String?; var options: [String]?; var checked, required, expanded: Bool? }
     var controls: [Control]?
+    /// There are more than were listed.
+    var moreControls: Bool?
 }
 
 extension ChromeCapability {
@@ -180,14 +270,17 @@ extension ChromeCapability {
       {"name":"open_page","title":"Open a page","description":"Opens a web page in a new tab, signed in as the person is, without moving them from the tab they are on. Waits for it to load, and gives the tab's id.",
        "inputSchema":{"type":"object","required":["url"],"properties":{"url":{"type":"string","format":"uri","description":"A whole http or https address."}}},
        "annotations":{"readOnlyHint":false,"destructiveHint":false,"openWorldHint":true}},
-      {"name":"read_page","title":"Read a page","description":"The text of a tab's page. A long page comes in parts: when next is given, ask again with it as start. Set controls to true for up to 200 clickable controls and editable text fields on a web page.",
-       "inputSchema":{"type":"object","required":["id"],"properties":{"id":{"type":"string","description":"The tab's id."},"start":{"type":"integer","minimum":0},"controls":{"type":"boolean"}}},
+      {"name":"read_page","title":"Read a page","description":"The text of a tab's page. A long page comes in parts: when next is given, ask again with it as start. Set controls to true for up to 200 things to use on it: links and buttons to click, fields to fill, lists to choose from, with what each holds now. When more_controls is true, or on a busy page, give find.",
+       "inputSchema":{"type":"object","required":["id"],"properties":{"id":{"type":"string","description":"The tab's id."},"start":{"type":"integer","minimum":0},"controls":{"type":"boolean"},"find":{"type":"string","description":"Only controls with this in their label."}}},
        "annotations":{"readOnlyHint":true,"openWorldHint":true}},
-      {"name":"click","title":"Click a page control","description":"Click a link or button from read_page. May submit a form. Read the page again to check the result.",
+      {"name":"click","title":"Click a page control","description":"Click a link, button, checkbox, tab or menu item from read_page. May submit a form. Read the page again to check the result: a menu's items are listed only once it is open.",
        "inputSchema":{"type":"object","required":["id","element"],"properties":{"id":{"type":"string","description":"Tab id."},"element":{"type":"string","description":"Control id from read_page."}}},
        "annotations":{"readOnlyHint":false,"destructiveHint":true,"openWorldHint":true}},
-      {"name":"fill","title":"Fill a text field","description":"Replace a web field's text. Not for passwords. The site may act on changes immediately.",
-       "inputSchema":{"type":"object","required":["id","element","text"],"properties":{"id":{"type":"string","description":"Tab id."},"element":{"type":"string","description":"Control id from read_page."},"text":{"type":"string"}}},
+      {"name":"fill","title":"Fill a field","description":"Replace what a field or a text editor holds. A date is written 2026-01-31, a time 14:05. Not for passwords. The site may act on changes immediately.",
+       "inputSchema":{"type":"object","required":["id","element","text"],"properties":{"id":{"type":"string","description":"Tab id."},"element":{"type":"string","description":"Control id from read_page."},"text":{"type":"string"},"enter":{"type":"boolean","description":"Press Return after, which searches, sends or submits on many pages."}}},
+       "annotations":{"readOnlyHint":false,"destructiveHint":true,"openWorldHint":true}},
+      {"name":"choose","title":"Choose from a list","description":"Choose an option in a drop-down list from read_page. The site may act on it immediately, and show more fields: read the page again.",
+       "inputSchema":{"type":"object","required":["id","element","option"],"properties":{"id":{"type":"string","description":"Tab id."},"element":{"type":"string","description":"Control id from read_page."},"option":{"type":"string","description":"As listed in its options."}}},
        "annotations":{"readOnlyHint":false,"destructiveHint":true,"openWorldHint":true}},
       {"name":"close_tab","title":"Close a tab","description":"Closes a tab. What was typed in its page and not sent is lost.",
        "inputSchema":{"type":"object","required":["id"],"properties":{"id":{"type":"string","description":"The tab's id."}}},

@@ -9,7 +9,7 @@ final class CalendarTests: XCTestCase {
             (CalendarCapability.definitions, ["list_calendars", "list_events", "create_event", "update_event", "delete_event"]),
             (RemindersCapability.definitions, ["list_lists", "list_reminders", "create_reminder", "update_reminder", "delete_reminder"]),
             (ShortcutsCapability.definitions, ["list_shortcuts", "run_shortcut"]),
-            (ChromeCapability.definitions, ["list_tabs", "open_page", "read_page", "click", "fill", "close_tab"]),
+            (ChromeCapability.definitions, ["list_tabs", "open_page", "read_page", "click", "fill", "choose", "close_tab"]),
             (InterfaceCapability.definitions, ["screen", "click", "type"]),
             (NotesCapability.definitions, ["find_notes", "read_note", "create_note", "add_to_note"]),
         ]
@@ -135,6 +135,62 @@ final class ChromeTests: XCTestCase {
         })()
         """)
         XCTAssertEqual(result as? String, "ok")
+    }
+
+    /// The kinds of control real forms are made of, on a real page.
+    @MainActor
+    func testFormsCanBeFilledIn() async throws {
+        let web = WKWebView(frame: CGRect(x: 0, y: 0, width: 640, height: 480))
+        web.loadHTMLString("""
+        <label>App type <select id=s required><option>Select Option<option>Driving Task<option disabled>Audio</select></label>
+        <label>Day <input id=d type=date></label><label>Agree <input id=c type=checkbox></label>
+        <div id=t role=tab aria-selected=false>Details</div><div id=r contenteditable aria-label=Body><p>old</p></div>
+        <form id=f><input id=q aria-label=Search value=before></form><button id=m>Menu</button><div id=h></div>
+        <iframe id=i srcdoc="<input aria-label=Inside><select aria-label=Size><option>S<option>L</select>"></iframe><input type=password aria-label=Secret>
+        """, baseURL: URL(string: "https://example.com/"))
+        for _ in 0..<100 where web.isLoading { try await Task.sleep(for: .milliseconds(20)) }
+        let result = try await web.evaluateJavaScript("""
+        (() => {
+          \(ChromeCapability.interact)
+          const by = id => document.getElementById(id);
+          by("h").attachShadow({mode: "open"}).innerHTML = "<button>In a component</button>";
+          let turn = 0, listed;
+          const read = find => listed = interact("read", "1", "k" + turn++, find).controls;
+          const use = (what, label, ...rest) => { read(); const c = listed.find(c => c.label === label); return c ? interact(what, "1", c.id, ...rest) : {error: "not listed: " + label}; };
+          const seen = label => read().find(c => c.label === label);
+          const wrong = [];
+          const check = (what, right) => { if (!right) wrong.push(what); };
+          const type = read().find(c => c.options?.includes("Driving Task"));
+          check("options", type?.action === "choose" && type.label === "App type" && type.required && type.value === "Select Option" && !type.options.includes("Audio"));
+          let changes = 0;
+          by("s").onchange = () => changes++;
+          check("no such option", interact("choose", "1", type.id, "Audio").error);
+          check("choose", interact("choose", "1", type.id, "driving task").result && by("s").value === "Driving Task" && changes === 1);
+          check("date", use("fill", "Day", "2026-01-31").result && by("d").value === "2026-01-31" && use("fill", "Day", "31 January").error);
+          check("checkbox", use("click", "Agree").result && by("c").checked && seen("Agree").checked === true);
+          by("t").onclick = () => by("t").setAttribute("aria-selected", "true");
+          check("tab", seen("Details").checked === false && use("click", "Details").result && seen("Details").checked === true);
+          check("editor", seen("Body").value === "old" && use("fill", "Body", "new text").result && by("r").innerText.trim() === "new text");
+          let sent = 0;
+          by("f").onsubmit = e => { e.preventDefault(); sent++; };
+          check("fill alone", seen("Search").value === "before" && use("fill", "Search", "a").result && sent === 0);
+          check("return", use("fill", "Search", "b", true).result && sent === 1);
+          let opened = 0;
+          by("m").onpointerdown = () => opened++;
+          check("menu", use("click", "Menu").result && opened === 1);
+          check("component", use("click", "In a component").result);
+          check("frame", use("fill", "Inside", "x").result && by("i").contentDocument.querySelector("input").value === "x" && use("choose", "Size", "L").result);
+          check("find", read("body").length === 1);
+          check("password", !seen("Secret"));
+          return wrong.join(", ") || "ok";
+        })()
+        """)
+        XCTAssertEqual(result as? String, "ok")
+        // As Chrome is given it: the function's own source, called.
+        web.loadHTMLString("Outside<iframe srcdoc='Inside'></iframe>", baseURL: URL(string: "https://example.com/"))
+        for _ in 0..<100 where web.isLoading { try await Task.sleep(for: .milliseconds(20)) }
+        let text = try await web.evaluateJavaScript("(\(ChromeCapability.pageText))()")
+        XCTAssertEqual(text as? String, "Outside\n\nInside")
     }
 
     func testOnlyWebPagesAreOpened() throws {
