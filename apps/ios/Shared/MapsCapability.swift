@@ -18,7 +18,7 @@ final class MapsCapability: OnDevice {
         "near":{"type":"string","description":"An address or place to look around instead of this phone"}},"required":["query"],"additionalProperties":false},
       "annotations":{"readOnlyHint":true,"openWorldHint":true}},
      {"name":"travel_time","title":"Travel time",
-      "description":"How long it takes to get somewhere now, or leaving at a time, by Apple Maps: minutes, distance and when one would arrive. From this phone unless from says where.",
+      "description":"How long it takes to get somewhere now, or leaving at a time, by Apple Maps: minutes, distance and when one would arrive. Check in the answer that `to` is the place you meant. From this phone unless from says where.",
       "inputSchema":{"type":"object","properties":{
         "to":{"type":"string","description":"An address or a place"},
         "from":{"type":"string","description":"An address or a place to start from instead of this phone"},
@@ -52,7 +52,7 @@ final class MapsCapability: OnDevice {
         case "find_places":
             let asked = try Wire.decoder.decode(Search.self, from: input)
             let around = try await start(asked.near).location
-            let found = try await search(asked.query, around: around)
+            let found = try await near(asked.query, around)
             return found.map { place($0, from: around) }.sorted { ($0.distanceMeters ?? .infinity) < ($1.distanceMeters ?? .infinity) }.prefix(10).map(\.self)
         case "travel_time":
             let asked = try Wire.decoder.decode(Trip.self, from: input)
@@ -79,10 +79,22 @@ final class MapsCapability: OnDevice {
         return found
     }
 
-    private func search(_ query: String, around: CLLocation?) async throws -> [MKMapItem] {
+    /// Apple Maps answers what fits best, not what is nearest, so it is asked close by first, and further out only for want of enough.
+    private func near(_ query: String, _ here: CLLocation) async throws -> [MKMapItem] {
+        for across in [3_000.0, 12_000, 50_000] {
+            let found = try await search(query, around: here, across: across, only: true)
+            if found.count >= 5 { return found }
+        }
+        return try await search(query, around: here) // a place by its name, or an address, wherever it is
+    }
+
+    private func search(_ query: String, around: CLLocation?, across: Double = 20_000, only: Bool = false) async throws -> [MKMapItem] {
         let request = MKLocalSearch.Request()
         request.naturalLanguageQuery = query
-        if let around { request.region = MKCoordinateRegion(center: around.coordinate, latitudinalMeters: 20_000, longitudinalMeters: 20_000) }
+        if let around {
+            request.region = MKCoordinateRegion(center: around.coordinate, latitudinalMeters: across, longitudinalMeters: across)
+            if only { request.regionPriority = .required }
+        }
         do { return try await MKLocalSearch(request: request).start().mapItems } catch let error as MKError where error.code == .placemarkNotFound { return [] }
     }
 
