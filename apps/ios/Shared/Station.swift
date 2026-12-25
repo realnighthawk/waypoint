@@ -25,6 +25,12 @@ enum Station {
         set { choices.set(newValue, forKey: "wake") }
     }
 
+    /// Signed for development, so its push tokens are for Apple's other server. Only such a build carries its profile; the App Store's has none.
+    static let isDevelopment: Bool = {
+        guard let profile = Bundle.main.url(forResource: "embedded", withExtension: "mobileprovision"), let read = try? Data(contentsOf: profile) else { return false }
+        return String(decoding: read, as: UTF8.self).contains(/<key>aps-environment<\/key>\s*<string>development/)
+    }()
+
     static var capabilities: [any OnDevice] { [LocationCapability()] }
 
     /// Off, it links as a device that can't be woken and refuses every call, which is how Tower lets go of its tools.
