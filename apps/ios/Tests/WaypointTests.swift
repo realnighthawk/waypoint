@@ -2,9 +2,31 @@ import XCTest
 
 final class PhoneTests: XCTestCase {
     func testTheToolsAreValidDefinitions() throws {
-        let tools = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(LocationCapability.definitions.utf8)) as? [[String: Any]])
-        XCTAssertEqual(tools.compactMap { $0["name"] as? String }, ["current_location"])
-        XCTAssertEqual((tools[0]["annotations"] as? [String: Any])?["readOnlyHint"] as? Bool, true)
+        for (definitions, names) in [(LocationCapability.definitions, ["current_location"]), (MapsCapability.definitions, ["find_places", "travel_time"]), (HealthCapability.definitions, ["daily", "workouts"])] {
+            let tools = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(definitions.utf8)) as? [[String: Any]])
+            XCTAssertEqual(tools.compactMap { $0["name"] as? String }, names)
+            for tool in tools { XCTAssertEqual((tool["annotations"] as? [String: Any])?["readOnlyHint"] as? Bool, true) }
+        }
+    }
+
+    func testDaysAreWholeAndAtMostAMonth() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "America/Los_Angeles")!
+        let now = Date(timeIntervalSince1970: 1_798_142_400) // noon on the 24th there
+        let span = { try HealthCapability.span(from: $0, to: $1, orBack: $2, now: now, calendar: calendar) }
+        XCTAssertEqual(try span(nil, nil, 0).duration, 86_400)
+        XCTAssertEqual(try span(nil, nil, 6).duration, 7 * 86_400)
+        XCTAssertEqual(try span("2026-11-01", "2026-11-01", 0).duration, 25 * 3600, "the day the clocks change")
+        XCTAssertNoThrow(try span("2026-12-01", "2026-12-31", 0))
+        for (from, to) in [("2026-11-30", "2026-12-31"), ("2026-12-24", "2026-12-23"), ("yesterday", "2026-12-24")] { XCTAssertThrowsError(try span(from, to, 0), from) }
+    }
+
+    func testANightKeptTwiceIsCountedOnce() {
+        let at = { (h: Double) in Date(timeIntervalSince1970: h * 3600) }
+        let night = DateInterval(start: at(18), end: at(42))
+        let watch = [DateInterval(start: at(23), end: at(26)), DateInterval(start: at(26.5), end: at(30))], phone = [DateInterval(start: at(22), end: at(30))]
+        XCTAssertEqual(HealthCapability.covered(watch, in: night), 6.5 * 3600)
+        XCTAssertEqual(HealthCapability.covered(watch + phone, in: night), 8 * 3600)
     }
 
     func testAUseIsSaidInWords() throws {

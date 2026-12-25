@@ -1,5 +1,5 @@
 import Foundation
-import Security
+import WidgetKit
 
 /// What the app and the extension that a notification wakes both use: the person's choices, and Pilot started the same way in either.
 enum Station {
@@ -19,6 +19,37 @@ enum Station {
         get { choices.string(forKey: "device") ?? "iphone" }
         set { choices.set(newValue, forKey: "device") }
     }
+    static var isSignedIn: Bool {
+        get { choices.bool(forKey: "signed-in") }
+        set { choices.set(newValue, forKey: "signed-in") }
+    }
+    /// For the Lock Screen.
+    static var lastUse: LastUse? {
+        get { choices.data(forKey: "last-use").flatMap { try? JSONDecoder().decode(LastUse.self, from: $0) } }
+        set { choices.set(newValue.flatMap { try? JSONEncoder().encode($0) }, forKey: "last-use") }
+    }
+    static let control = "org.nighthawklabs.waypoint.switch"
+    /// The Lock Screen and Control Center, after a change.
+    static func redraw() {
+        WidgetCenter.shared.reloadAllTimelines()
+        ControlCenter.shared.reloadAllControls()
+    }
+
+    /// Links for a moment, so Tower hears whether this phone can be woken. False if it could not.
+    static func tellTower() async -> Bool {
+        let (states, heard) = AsyncStream.makeStream(of: LinkState.self)
+        guard let pilot = try? start(Listener { heard.yield($0) } used: { _ in }) else { return false }
+        let linked = await withTaskGroup(of: Bool.self) { group in
+            group.addTask { for await state in states where state != .connecting { return state == .linked }; return false }
+            group.addTask { try? await Task.sleep(for: .seconds(10)); return false }
+            defer { group.cancelAll() }
+            return await group.next() ?? false
+        }
+        if linked { try? await Task.sleep(for: .milliseconds(700)) } // what it offers follows the link
+        withExtendedLifetime(pilot) {}
+        return linked
+    }
+
     /// What wakes this phone when posted to, once the hub has given it.
     static var wakeURL: String? {
         get { choices.string(forKey: "wake") }
@@ -31,7 +62,8 @@ enum Station {
         return String(decoding: read, as: UTF8.self).contains(/<key>aps-environment<\/key>\s*<string>development/)
     }()
 
-    static var capabilities: [any OnDevice] { [LocationCapability()] }
+    static var capabilities: [any OnDevice] { [LocationCapability(), MapsCapability(), HealthCapability()] }
+    static let isWidget = Bundle.main.bundleIdentifier?.hasSuffix(".widget") == true
 
     /// Off, it links as a device that can't be woken and refuses every call, which is how Tower lets go of its tools.
     static func start(_ observer: any Observer) throws -> Pilot {
@@ -43,6 +75,9 @@ enum Station {
         return try Pilot.start(settings: settings, offers: capabilities.map { $0.offer(on: name) }, observer: observer)
     }
 }
+
+/// The last time an agent used this phone, in words.
+struct LastUse: Codable, Equatable { let said: String; let at: Date }
 
 /// Hears of the link and of what is in use, from Pilot's threads.
 final class Listener: Observer {
