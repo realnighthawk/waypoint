@@ -38,6 +38,14 @@ pub struct Tower {
 }
 
 impl Tower {
+    /// Holds the devices that can be woken, as they were when Tower last ran.
+    pub async fn remember(&self) -> sqlx::Result<()> {
+        for (id, wake, declared, offers) in records::sleeping(&self.db).await? {
+            self.devices.asleep(id, wake, declared, offers);
+        }
+        Ok(())
+    }
+
     pub fn new(db: PgPool, key: common::tls::TowerKey) -> Self {
         Self { db, key, devices: Arc::default(), committed: Arc::new(watch::channel(()).0), peers: None, auth: None, logins: None }
     }

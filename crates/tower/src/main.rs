@@ -22,6 +22,7 @@ async fn main() -> anyhow::Result<()> {
 
     let key = key::load(&db).await.context("Tower's own key")?;
     let mut tower = Tower::new(db.clone(), key);
+    tower.remember().await.context("the devices that sleep")?;
     match config.tailscale_socket {
         Some(socket) => tower.peers = Some(Arc::new(Tailscale { socket })),
         None => tracing::warn!("no peer identity: device ids are not bound to their nodes"),

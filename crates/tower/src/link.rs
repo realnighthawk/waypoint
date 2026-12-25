@@ -23,7 +23,9 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_yamux::Session;
 
 use crate::{
-    Tower, events,
+    Tower,
+    devices::wakes,
+    events,
     records::{self, Install},
 };
 
@@ -111,8 +113,10 @@ async fn serve<T: AsyncRead + AsyncWrite + Unpin>(tower: &Tower, via: Via, mut s
         bail!("the link closed")
     };
     let talk = async {
-        let (device, kind, key) = match tokio::time::timeout(HELLO_TIMEOUT, frames.next()).await.context("no hello")?? {
-            Up::Hello { device, kind, key } => (device, kind.filter(|k| check_connection_name(k).is_ok()), key),
+        let (device, kind, key, wake) = match tokio::time::timeout(HELLO_TIMEOUT, frames.next()).await.context("no hello")?? {
+            Up::Hello { device, kind, key, wake } => {
+                (device, kind.filter(|k| check_connection_name(k).is_ok()), key, wake.filter(|url| wakes(url)))
+            }
             other => bail!("the first frame was {other:?}, not hello"),
         };
         let admitted = match check_connection_name(&device) {
@@ -122,7 +126,8 @@ async fn serve<T: AsyncRead + AsyncWrite + Unpin>(tower: &Tower, via: Via, mut s
             },
             Err(e) => Err(e.to_string().into()),
         };
-        let admitted = admitted.and_then(|()| Ok(tower.devices.attach(&device, link, control, matches!(via, Via::SignIn))?));
+        let admitted =
+            admitted.and_then(|()| Ok(tower.devices.attach(&device, link, control, matches!(via, Via::SignIn), wake.clone())?));
         if let Err(Refusal { reason, removed }) = admitted {
             frames.send(&Down::Refused { reason: reason.clone(), removed }).await?;
             // The device hangs up once it has heard; hanging up first could cut the reason off.
@@ -132,6 +137,7 @@ async fn serve<T: AsyncRead + AsyncWrite + Unpin>(tower: &Tower, via: Via, mut s
         tracing::info!(device, "device linked");
         let _attached = Attached { tower, device: &device, link };
         records::seen(&tower.db, &device, kind.as_deref()).await.context("recording the device")?;
+        records::wakes(&tower.db, &device, wake.as_deref()).await.context("recording how to wake the device")?;
         follow(tower, &device, &mut frames).await
     };
     tokio::select! {
@@ -156,7 +162,12 @@ impl<T: Into<String>> From<T> for Refusal {
 async fn bind_install(tower: &Tower, device: &str, key: Option<&str>) -> Result<(), Refusal> {
     let key = key.filter(|k| k.len() >= 32 && k.len() <= 128).ok_or("a device that signs in needs a key of its own")?;
     match records::bind_install(&tower.db, device, key).await {
-        Ok(Install::Bound) => Ok(()),
+        Ok(Install::Bound { was }) => {
+            if let Some(was) = was {
+                tower.devices.remove(&was).await;
+            }
+            Ok(())
+        }
         Ok(Install::Taken) => {
             Err(format!("you have another device named {device:?}; give this one another name, or remove that one in the Hub").into())
         }
@@ -216,7 +227,14 @@ async fn follow(tower: &Tower, id: &str, frames: &mut Frames) -> anyhow::Result<
     frames.send(&Down::Welcome).await?;
     loop {
         match frames.next::<Up>().await? {
-            Up::Declare(declared) => tower.devices.declare(id, declared),
+            Up::Declare(declared) => {
+                let declared = tower.devices.declare(id, declared);
+                records::keep(&tower.db, id, Some(&declared), None).await?;
+            }
+            Up::Offered(offers) => {
+                records::keep(&tower.db, id, None, Some(&offers)).await?;
+                tower.devices.offered(id, offers);
+            }
             Up::Changed => tower.devices.notify(),
             Up::Events { batch, events } => {
                 events::commit(&tower.db, id, &events).await?;

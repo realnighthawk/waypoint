@@ -30,6 +30,8 @@ uniffi::setup_scaffolding!();
 const CALLER_SESSION_IDLE: Duration = Duration::from_secs(15 * 60);
 const EVENTS_POLL: Duration = Duration::from_secs(5);
 const CALL_LOG_DAYS: u32 = 30;
+/// How long starting waits for the capabilities to open.
+const OPENING: Duration = Duration::from_secs(2);
 
 #[derive(uniffi::Record)]
 pub struct Settings {
@@ -45,6 +47,9 @@ pub struct Settings {
     pub tower_url: String,
     /// Where the browser returns the person to after signing in to Tower: an address in a scheme of the app's own.
     pub sign_in_redirect: String,
+    /// For a phone, which sleeps between links: the address that wakes it when posted to, from whoever sends its notifications. Tower keeps
+    /// its tools listed and calls it there.
+    pub wake_url: Option<String>,
     /// Whether the person had stopped it when the app last ran.
     pub stopped: bool,
 }
@@ -176,6 +181,13 @@ impl Pilot {
         self.run(async move { login.sign_out().await }).await
     }
 
+    /// The address that wakes this phone, for `Settings::wake_url`. `phone` is how to notify it, as JSON that whoever sends the app's
+    /// notifications reads: its push token, say.
+    pub async fn wake_address(&self, phone: String) -> Result<String, RequestError> {
+        let (login, http) = (self.login.clone(), self.state.http.clone());
+        self.run(async move { login.wake_address(&http, phone).await }).await
+    }
+
     /// Who is signed in, as their provider names them.
     pub async fn account(&self) -> Result<Option<String>, RequestError> {
         let login = self.login.clone();
@@ -230,6 +242,20 @@ async fn start(settings: Settings, offers: Vec<Offer>, observer: Arc<dyn Observe
         }
     }
     state.links.start_all().await?;
+    // A call may be why this runs, and come the moment Tower hears of the device: be ready for it, or give up waiting on what is slow.
+    let opening = async {
+        while sqlx::query_scalar::<_, i64>("SELECT count(*) FROM connections WHERE enabled AND status = 'connecting'")
+            .fetch_one(&state.db)
+            .await?
+            > 0
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        anyhow::Ok(())
+    };
+    if let Ok(read) = tokio::time::timeout(OPENING, opening).await {
+        read?;
+    }
 
     let (mut activity, told) = (state.activity.subscribe(), observer.clone());
     tokio::spawn(async move {
@@ -260,7 +286,7 @@ async fn start(settings: Settings, offers: Vec<Offer>, observer: Arc<dyn Observe
             }
         }
     });
-    let device = link::Device { id: settings.device_id, kind: Some(settings.kind), login: Some(login.clone()) };
+    let device = link::Device { id: settings.device_id, kind: Some(settings.kind), login: Some(login.clone()), wake: settings.wake_url };
     link::spawn(state.clone(), app.clone(), reqwest::Client::builder().http1_only().build()?, device, settings.tower_url);
     calls::prune_daily(state.db.clone(), CALL_LOG_DAYS);
     Ok((state, login, app))

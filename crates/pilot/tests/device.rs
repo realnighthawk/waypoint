@@ -61,7 +61,7 @@ fn link(pilot: &Pilot, id: &str, tower: SocketAddr) -> JoinHandle<()> {
 
 /// Links a device that says what it is, as a native app's does.
 fn link_as(pilot: &Pilot, id: &str, kind: Option<&str>, tower: SocketAddr) -> JoinHandle<()> {
-    let device = pilot::link::Device { id: id.into(), kind: kind.map(Into::into), login: None };
+    let device = pilot::link::Device { id: id.into(), kind: kind.map(Into::into), login: None, wake: None };
     pilot::link::spawn(pilot.state.clone(), pilot.app.clone(), http1(), device, format!("http://{tower}"))
 }
 
@@ -716,6 +716,8 @@ struct Mac {
     pilot: Pilot,
     login: Arc<pilot::login::Login>,
     address: String,
+    /// For one that sleeps.
+    wake: Option<String>,
 }
 
 impl Mac {
@@ -724,11 +726,12 @@ impl Mac {
         let sealer = pilot::secrets::Sealer::from_base64("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=").unwrap();
         let (db, sign_in) = (pilot.state.db.clone(), pilot.state.sign_in.clone());
         let login = Arc::new(pilot::login::Login::new(db, sealer, sign_in, address, "waypoint:/signed-in".into()));
-        Self { pilot, login, address: address.into() }
+        Self { pilot, login, address: address.into(), wake: None }
     }
 
     fn link(&self, id: &str) -> JoinHandle<()> {
-        let device = pilot::link::Device { id: id.into(), kind: Some("mac".into()), login: Some(self.login.clone()) };
+        let device =
+            pilot::link::Device { id: id.into(), kind: Some("mac".into()), login: Some(self.login.clone()), wake: self.wake.clone() };
         pilot::link::spawn(self.pilot.state.clone(), self.pilot.app.clone(), http1(), device, self.address.clone())
     }
 
@@ -823,4 +826,118 @@ async fn a_device_links_from_anywhere_once_its_person_signs_in() {
     first.sign_in().await;
     eventually("it is back", async || tower.devices.linked() == ["air", "studio"]).await;
     again.abort();
+}
+
+/// Tower at a new address, where a device's token is taken as `a_device_links_from_anywhere_once_its_person_signs_in` has it.
+async fn signed_in_tower(db: &PgPool) -> (Tower, String) {
+    let mut tower = Tower::new(db.clone(), key::load(db).await.unwrap());
+    tower.remember().await.unwrap();
+    tower.logins = Some(Arc::new(DeviceTokens));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    let resource = json!({ "resource": format!("{address}/device/link"), "authorization_servers": [provider().await], "scopes_supported": ["openid"] });
+    let front = router(tower.clone())
+        .route("/.well-known/oauth-protected-resource/device/link", axum::routing::get(async move || axum::Json(resource)));
+    tokio::spawn(axum::serve(listener, front.into_make_service_with_connect_info::<SocketAddr>()).into_future());
+    (tower, address)
+}
+
+#[tokio::test]
+async fn a_sleeping_device_keeps_its_tools_and_is_woken_to_use_them() {
+    let db = PgPool::connect(&fresh_database().await).await.unwrap();
+    MIGRATOR.run(&db).await.unwrap();
+    let (tower, address) = signed_in_tower(&db).await;
+    let mut phone = Mac::new(&address).await;
+    // Whoever sends its notifications: posted to, it says so here, and the phone links.
+    let (called, mut calls) = tokio::sync::mpsc::unbounded_channel();
+    let caller = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    phone.wake = Some(format!("http://{}/wake", caller.local_addr().unwrap()));
+    let gone = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let answers = gone.clone();
+    let wake = axum::routing::post(async move || {
+        called.send(()).unwrap();
+        if answers.load(std::sync::atomic::Ordering::SeqCst) { StatusCode::GONE } else { StatusCode::ACCEPTED }
+    });
+    tokio::spawn(axum::serve(caller, axum::Router::new().route("/wake", wake)).into_future());
+
+    let (_engine, url) = TestEngine::serve(true).await;
+    connect(&phone.pilot, "broker", &url).await;
+    let deny = json!({ "agent": "bot", "connection": "broker", "tool": "headers", "effect": "deny" });
+    assert_eq!(phone.pilot.send(Method::POST, "/api/rules", Some(deny)).await.0, StatusCode::NO_CONTENT);
+    phone.sign_in().await;
+    let awake = phone.link("iphone");
+    eventually("it says what it offers", async || {
+        sqlx::query_scalar("SELECT offers IS NOT NULL FROM devices WHERE id = 'iphone'").fetch_optional(&db).await.unwrap() == Some(true)
+    })
+    .await;
+
+    let names = |offers: Vec<(String, Vec<rmcp::model::Tool>)>| -> Vec<String> {
+        offers.into_iter().flat_map(|(_, tools)| tools).map(|t| t.name.to_string()).collect()
+    };
+    awake.abort();
+    eventually("it sleeps", async || tower.devices.linked().is_empty()).await;
+    assert_eq!(names(tower.devices.offered_asleep(None)), ["broker__change", "broker__headers"]);
+    assert_eq!(
+        names(tower.devices.offered_asleep(Some("bot"))),
+        ["broker__change"],
+        "a denied tool is not listed because its device sleeps"
+    );
+    assert_eq!(names(tower.devices.offered_asleep(Some("new"))), ["broker__change", "broker__headers"]);
+    let listed: Value = reqwest::get(format!("{address}/hub/api/tools?detail=name")).await.unwrap().json().await.unwrap();
+    assert_eq!(listed["items"].as_array().unwrap().len(), 2, "{listed}");
+    let devices: Value = reqwest::get(format!("{address}/hub/api/devices")).await.unwrap().json().await.unwrap();
+    assert_eq!((&devices["items"][0]["status"], &devices["items"][0]["connections"]), (&json!("asleep"), &json!(["broker"])));
+    assert!(calls.try_recv().is_err(), "it was woken only to be listed");
+
+    // Used, it is woken once, however many ask, and answers them all.
+    let person = Upstream::connect(&format!("{address}/hub/mcp"), HashMap::new()).await.unwrap();
+    let tools = person.tools().await.unwrap();
+    assert!(tools.iter().all(|t| t.description.as_deref().unwrap().starts_with("On iphone.")), "{tools:?}");
+    let wakes = async {
+        calls.recv().await.unwrap();
+        Some(phone.link("iphone"))
+    };
+    let (one, two, awake) = tokio::join!(person.call("broker__headers", None), person.call("broker__headers", None), wakes);
+    assert!(one.is_ok() && two.is_ok(), "{one:?} {two:?}");
+    assert!(calls.try_recv().is_err(), "woken twice for two calls at once");
+    awake.unwrap().abort();
+    eventually("it sleeps again", async || tower.devices.linked().is_empty()).await;
+
+    // A Tower started anew knows it still.
+    let (tower, _) = signed_in_tower(&db).await;
+    assert_eq!(tower.devices.serving_connection("broker").as_deref(), Some("iphone"));
+
+    // It can't be reached: the call says so at once, not after a wait.
+    gone.store(true, std::sync::atomic::Ordering::SeqCst);
+    let ask = || axum::http::Request::get("/healthz").body(axum::body::Body::empty()).unwrap();
+    let refused = tokio::time::timeout(Duration::from_secs(5), tower.devices.request("iphone", ask())).await.unwrap().unwrap_err();
+    assert!(refused.to_string().contains("410"), "{refused}");
+}
+
+#[tokio::test]
+async fn a_device_switched_off_is_offline_and_not_asleep() {
+    let db = PgPool::connect(&fresh_database().await).await.unwrap();
+    MIGRATOR.run(&db).await.unwrap();
+    let (tower, address) = signed_in_tower(&db).await;
+    let mut phone = Mac::new(&address).await;
+    phone.wake = Some("https://wake.example/1".into());
+    let (_engine, url) = TestEngine::serve(true).await;
+    connect(&phone.pilot, "broker", &url).await;
+    phone.sign_in().await;
+    for (wake, stays) in [(Some("https://wake.example/1"), true), (None, false), (Some("http://10.0.0.1/admin"), false)] {
+        phone.wake = wake.map(Into::into);
+        let link = phone.link("iphone");
+        eventually("it links", async || tower.devices.linked() == ["iphone"] && tower.devices.serving_connection("broker").is_some()).await;
+        link.abort();
+        eventually("its link ends", async || tower.devices.linked().is_empty()).await;
+        assert_eq!(tower.devices.serving_connection("broker").is_some(), stays, "{wake:?}");
+    }
+    // Removed while it sleeps, it is gone from every list.
+    phone.wake = Some("https://wake.example/1".into());
+    let link = phone.link("iphone");
+    eventually("it links", async || tower.devices.serving_connection("broker").is_some()).await;
+    link.abort();
+    eventually("it sleeps", async || tower.devices.linked().is_empty()).await;
+    assert_eq!(reqwest::Client::new().delete(format!("{address}/hub/api/devices/iphone")).send().await.unwrap().status(), 204);
+    assert!(tower.devices.declarations().is_empty());
 }

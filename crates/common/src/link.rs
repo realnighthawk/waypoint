@@ -7,7 +7,7 @@
 //!
 //! From Zenoh, and only this: the open link is the device's liveliness, and what it declares (names only) lives as long as the link.
 
-use std::time::Duration;
+use std::{collections::BTreeMap, time::Duration};
 
 use anyhow::Context;
 use axum::body::Body;
@@ -15,6 +15,7 @@ use bytes::Bytes;
 use futures_util::{Sink, SinkExt, Stream, StreamExt, future};
 use http::{Request, Response, header};
 use hyper_util::rt::TokioIo;
+use rmcp::model::Tool;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_tungstenite::{
@@ -36,11 +37,15 @@ use crate::{
 pub const LINK_PATH: &str = "/device/link";
 /// Beside it, for a Tower that devices sign in to: the app as an OAuth client (a client ID metadata document), which whoever fronts Tower serves.
 pub const CLIENT_PATH: &str = "/device/client.json";
+/// Beside them, where a signed-in phone gives how to notify it, and gets the address that wakes it (`Up::Hello`).
+pub const WAKE_PATH: &str = "/device/wake";
 /// The WebSocket's subprotocol: the link inside TLS (`tls`), in binary messages.
 pub const PROTOCOL: &str = "waypoint-link-tls";
 /// The link without TLS, straight on an `Upgrade` of this name, as `PROTOCOL` once was too. Tower still takes both from a device on an older
 /// version; no device asks for them any more, whatever answers.
 pub const OLD_PROTOCOL: &str = "waypoint-link";
+/// How long a sleeping device may take to link once it is called.
+pub const WAKE_TIMEOUT: Duration = Duration::from_secs(20);
 /// How long the first exchange may take.
 pub const HELLO_TIMEOUT: Duration = Duration::from_secs(30);
 /// Largest control frame: a batch of notices.
@@ -62,8 +67,19 @@ pub struct Declaration {
     pub apps: Vec<String>,
 }
 
+/// The tools a device offers, by whom to, for Tower to list while it sleeps. The device's own rules have been applied.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct Offers {
+    /// To the person themselves.
+    pub person: Vec<Tool>,
+    /// To an agent no rule names.
+    pub anyone: Vec<Tool>,
+    /// To each agent a rule names.
+    pub agents: BTreeMap<String, Vec<Tool>>,
+}
+
 /// Device to Tower.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Up {
     /// The first frame: the device's id, `[a-z0-9-]`, unique within the tenant.
@@ -75,8 +91,14 @@ pub enum Up {
         /// Which of the person's installs it is, if Tower knows it by their sign-in: a secret of its own.
         #[serde(default)]
         key: Option<String>,
+        /// For a device that sleeps between links: an address that wakes it when posted to, as a browser's push subscription has one. Tower
+        /// keeps its tools listed and calls it there. None: it is offline once its link ends.
+        #[serde(default)]
+        wake: Option<String>,
     },
     Declare(Declaration),
+    /// After a declaration and whenever it changes, from a device that can be woken.
+    Offered(Offers),
     /// Something agents see (tools, a connection's status) may have changed; Tower asks the device again when it needs to.
     Changed,
     /// Notices from the outbox. The device keeps them until Tower confirms this batch.
