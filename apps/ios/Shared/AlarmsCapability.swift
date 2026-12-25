@@ -33,6 +33,14 @@ final class AlarmsCapability: OnDevice {
     /// What AlarmKit does not give back: it knows an alarm by its id.
     struct Kept: Codable, Equatable, Identifiable {
         let id: UUID; let label: String; var at: Date?; var time: String?; var days: [String]?
+        /// The next time it rings.
+        func next(after now: Date) -> Date? {
+            if let at { return at > now ? at : nil }
+            guard let parts = time?.split(separator: ":").compactMap({ Int($0) }), parts.count == 2 else { return nil }
+            return (days ?? []).compactMap { AlarmsCapability.weekdays.firstIndex(of: $0) }.compactMap {
+                Calendar.current.nextDate(after: now, matching: DateComponents(hour: parts[0], minute: parts[1], weekday: $0 + 1), matchingPolicy: .nextTime)
+            }.min()
+        }
         /// When it rings, for the person.
         var when: String {
             if let at { return at.formatted(date: Calendar.current.isDateInToday(at) ? .omitted : .abbreviated, time: .shortened) }
@@ -78,9 +86,16 @@ final class AlarmsCapability: OnDevice {
         }
     }
 
+    static let weekdays = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"] // as Calendar counts them
+
+    /// The next to ring, by what is kept: a widget may not ask AlarmKit.
+    static func next(after now: Date) -> (alarm: Kept, at: Date)? {
+        kept.compactMap { alarm in alarm.next(after: now).map { (alarm, $0) } }.min { $0.1 < $1.1 }
+    }
+
     private static var kept: [Kept] {
         get { Station.choices.data(forKey: "alarms").flatMap { try? JSONDecoder().decode([Kept].self, from: $0) } ?? [] }
-        set { Station.choices.set(try? JSONEncoder().encode(newValue), forKey: "alarms") }
+        set { Station.choices.set(try? JSONEncoder().encode(newValue), forKey: "alarms"); Station.redraw() }
     }
 
     /// Those still to ring, soonest first and the repeating ones last.

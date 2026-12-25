@@ -55,6 +55,14 @@ final class PhoneTests: XCTestCase {
         XCTAssertTrue(try about(ActionsCapability.definitions, "add_clock_alarm").contains("set_alarm"))
     }
 
+    func testTheNextAlarmIsTheOneThatRingsFirst() throws {
+        let now = Calendar.current.date(from: DateComponents(year: 2026, month: 12, day: 25, hour: 12))! // a Friday
+        func next(_ alarm: AlarmsCapability.Kept) -> DateComponents? { alarm.next(after: now).map { Calendar.current.dateComponents([.day, .hour], from: $0) } }
+        XCTAssertEqual(next(.init(id: UUID(), label: "a", time: "07:00", days: ["mon", "fri"])), DateComponents(day: 28, hour: 7))
+        XCTAssertEqual(next(.init(id: UUID(), label: "a", time: "13:00", days: ["fri"])), DateComponents(day: 25, hour: 13))
+        XCTAssertNil(next(.init(id: UUID(), label: "a", at: now.addingTimeInterval(-1))))
+    }
+
     func testAChangeIsSaidAsOne() throws {
         func said(_ connection: String, _ tool: String, _ about: String?, ok: Bool = true) throws -> String {
             let call = #"{"id":7,"at":"2026-12-23T20:41:18.645Z","connection":"\#(connection)","tool":"\#(tool)","caller":"user_a","agent":null,"ok":\#(ok),"denied":false,"error":null,"detail":"\#(about ?? "")"}"#
