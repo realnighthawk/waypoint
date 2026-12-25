@@ -11,7 +11,7 @@ final class PhoneTests: XCTestCase {
 
     func testWhatNeedsATapSaysSo() throws {
         let tools = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(ActionsCapability.definitions.utf8)) as? [[String: Any]])
-        XCTAssertEqual(tools.compactMap { $0["name"] as? String }, ["start_navigation", "write_message", "call", "run_shortcut", "set_alarm"])
+        XCTAssertEqual(tools.compactMap { $0["name"] as? String }, ["start_navigation", "write_message", "call", "run_shortcut", "add_clock_alarm"])
         for tool in tools { XCTAssertTrue((tool["description"] as? String)?.contains("you are not told") == true) }
         XCTAssertEqual(ActionsCapability.directions(latitude: 37.6, longitude: -122.4, by: "car").absoluteString, "https://maps.apple.com/directions?destination=37.6,-122.4&mode=driving&start=1")
     }
@@ -31,6 +31,28 @@ final class PhoneTests: XCTestCase {
     func testAnAlarmTakesATimeOfDay() {
         XCTAssertNotNil(ActionsCapability.clock("07:00"))
         for wrong in ["24:00", "7:00", "07:60", "07:00\nx", ""] { XCTAssertNil(ActionsCapability.clock(wrong), wrong) }
+    }
+
+    func testAnAlarmIsForOneTime() throws {
+        let now = Date(timeIntervalSince1970: 1_798_142_400)
+        let plan = { (json: String) in try AlarmsCapability.plan(Wire.decoder.decode(AlarmsCapability.Wanted.self, from: Data(json.utf8)), now: now) }
+        XCTAssertEqual(try plan(#"{"label":"Tea","minutes":4}"#).1.at, now.addingTimeInterval(240))
+        XCTAssertEqual(try plan(#"{"label":"Up","time":"07:05","days":["mon","fri"]}"#).0, .relative(.init(time: .init(hour: 7, minute: 5), repeats: .weekly([.monday, .friday]))))
+        let next = try XCTUnwrap(plan(#"{"label":"Up","time":"07:05"}"#).1.at)
+        XCTAssertTrue(next > now && next <= now.addingTimeInterval(86_400))
+        XCTAssertEqual(Calendar.current.dateComponents([.hour, .minute], from: next), DateComponents(hour: 7, minute: 5))
+        for wrong in [#"{"label":"a"}"#, #"{"label":"a","minutes":4,"time":"07:00"}"#, #"{"label":"a","minutes":0}"#, #"{"label":"a","minutes":4,"days":["mon"]}"#, #"{"label":"a","at":"2020-01-01T00:00:00Z"}"#, #"{"label":"a","time":"24:00"}"#, #"{"label":"a","time":"07:00","days":["someday"]}"#] {
+            XCTAssertThrowsError(try plan(wrong), wrong)
+        }
+    }
+
+    func testTheTwoKindsOfAlarmPointToEachOther() throws {
+        func about(_ definitions: String, _ name: String) throws -> String {
+            let tools = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(definitions.utf8)) as? [[String: Any]])
+            return try XCTUnwrap(tools.first { $0["name"] as? String == name }?["description"] as? String)
+        }
+        XCTAssertTrue(try about(AlarmsCapability.definitions, "set_alarm").contains("add_clock_alarm"))
+        XCTAssertTrue(try about(ActionsCapability.definitions, "add_clock_alarm").contains("set_alarm"))
     }
 
     func testAChangeIsSaidAsOne() throws {

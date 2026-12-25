@@ -20,6 +20,8 @@ final class Phone {
     let capabilities = Station.capabilities
     /// What agents prepared, for the person to start.
     private(set) var waiting = Handoff.waiting
+    /// Alarms agents set, which are in no other list.
+    private(set) var alarms: [AlarmsCapability.Kept] = []
     /// A message to look over and send.
     var composing: Handoff?
     @ObservationIgnored private(set) var records: Records!
@@ -74,6 +76,7 @@ final class Phone {
 
     private func used(_ calls: [InUse]) async {
         inUse = calls
+        readWaiting()
         await records.refresh()
         guard calls.isEmpty, let last = records.calls.first else { return }
         let use = LastUse(said: last.sentence, at: last.at)
@@ -96,7 +99,12 @@ final class Phone {
         start()
     }
 
-    func readWaiting() { waiting = Handoff.waiting }
+    func readWaiting() { (waiting, alarms) = (Handoff.waiting, (try? AlarmsCapability.waiting()) ?? []) }
+
+    func cancel(_ alarm: AlarmsCapability.Kept) {
+        try? AlarmsCapability.cancel(alarm.id)
+        readWaiting()
+    }
 
     func start(_ id: UUID) async {
         guard let handoff = Handoff.waiting.first(where: { $0.id == id }) else { return readWaiting() }

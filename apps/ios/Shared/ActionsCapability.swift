@@ -35,8 +35,8 @@ final class ActionsCapability: OnDevice {
         "name":{"type":"string","minLength":1,"description":"Its exact name"},
         "input":{"type":"string","description":"Text to give it"}},"required":["name"],"additionalProperties":false},
       "annotations":{"readOnlyHint":false,"destructiveHint":true,"openWorldHint":true}},
-     {"name":"set_alarm","title":"Set an alarm",
-      "description":"Offers to set an alarm in the Clock app, for the next time it is that time of day. It is set when they tap, by a shortcut of theirs named Waypoint Alarm, and you are not told whether they did. If they say the shortcut is missing, it is one action, Clock's Create Alarm, with Shortcut Input as its time.",
+     {"name":"add_clock_alarm","title":"Add an alarm to the Clock app, with a tap",
+      "description":"Offers an alarm in Apple's Clock app, for the next time it is that time of day. For when the person asks you for a single alarm: they are there to tap, and it is in the list they know. It is NOT set until they tap, and you are not told whether they did, so say that it is waiting for their tap. When nobody is there to tap, or for a timer or an alarm that repeats, use set_alarm if you have it, and never both for one alarm. A shortcut of theirs named Waypoint Alarm does it. If they say the shortcut is missing, it is one action, Clock's Create Alarm, with Shortcut Input as its time.",
       "inputSchema":{"type":"object","properties":{
         "time":{"type":"string","pattern":"^([01][0-9]|2[0-3]):[0-5][0-9]$","description":"24-hour, where the phone is, such as 07:00"},
         "why":{"type":"string","description":"What it is for, shown to the person when they are asked"}},"required":["time"],"additionalProperties":false},
@@ -68,7 +68,7 @@ final class ActionsCapability: OnDevice {
         case "write_message": (try? Wire.decoder.decode(Message.self, from: input)).map { "a message to \($0.to.map(Self.person).formatted())" }
         case "call": (try? Wire.decoder.decode(Dial.self, from: input)).map { "a call to \(Self.person($0.to))" }
         case "run_shortcut": (try? Wire.decoder.decode(Shortcut.self, from: input)).map { "the shortcut “\($0.name)”" }
-        case "set_alarm": (try? Wire.decoder.decode(Wake.self, from: input)).map { "an alarm for \($0.time)" }
+        case "add_clock_alarm": (try? Wire.decoder.decode(Wake.self, from: input)).map { "an alarm for \($0.time)" }
         default: nil
         }
     }
@@ -95,10 +95,10 @@ final class ActionsCapability: OnDevice {
             let asked = try Wire.decoder.decode(Shortcut.self, from: input)
             let detail = asked.input.map { "With “\($0)”" } ?? "From your Shortcuts"
             return try await offer("Run the shortcut “\(asked.name)”?", detail, by, .open(Self.shortcut(asked.name, input: asked.input)), "square.2.layers.3d", nil)
-        case "set_alarm":
+        case "add_clock_alarm":
             let asked = try Wire.decoder.decode(Wake.self, from: input)
             guard let time = Self.clock(asked.time) else { throw failed("time takes hours and minutes, such as 07:00") }
-            return try await offer("Set an alarm for \(time)?", asked.why ?? "In the Clock app", by, .open(Self.shortcut("Waypoint Alarm", input: asked.time)), "alarm", nil)
+            return try await offer("Add an alarm to Clock for \(time)?", asked.why ?? "In the Clock app", by, .open(Self.shortcut("Waypoint Alarm", input: asked.time)), "alarm", nil)
         default: throw failed("no tool named \(tool)")
         }
     }

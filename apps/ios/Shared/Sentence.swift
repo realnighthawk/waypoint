@@ -7,6 +7,8 @@ extension Call {
         case "create": (ran: "added", tried: "add")
         case "update": (ran: "changed", tried: "change")
         case "delete": (ran: "deleted", tried: "delete")
+        case "set": (ran: "set", tried: "set")
+        case "cancel": (ran: "cancelled", tried: "cancel")
         default: (ran: "checked", tried: "check")
         }
         return switch outcome {

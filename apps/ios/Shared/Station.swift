@@ -68,7 +68,8 @@ enum Station {
         return String(decoding: read, as: UTF8.self).contains(/<key>aps-environment<\/key>\s*<string>development/)
     }()
 
-    static var capabilities: [any OnDevice] { [ActionsCapability(), LocationCapability(), MapsCapability(), CalendarCapability(), RemindersCapability(), ContactsCapability(), HealthCapability()] }
+    static var capabilities: [any OnDevice] { [ActionsCapability(), LocationCapability(), MapsCapability(), CalendarCapability(), RemindersCapability(), AlarmsCapability(), ContactsCapability(), HealthCapability()] }
+    static let isExtension = Bundle.main.bundleURL.pathExtension == "appex"
     static let isWidget = Bundle.main.bundleIdentifier?.hasSuffix(".widget") == true
 
     /// Off, it links as a device that can't be woken and refuses every call, which is how Tower lets go of its tools.
