@@ -11,7 +11,7 @@ final class PhoneTests: XCTestCase {
 
     func testWhatNeedsATapSaysSo() throws {
         let tools = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(ActionsCapability.definitions.utf8)) as? [[String: Any]])
-        XCTAssertEqual(tools.compactMap { $0["name"] as? String }, ["start_navigation", "write_message", "call", "write_email", "play_music", "run_shortcut", "add_clock_alarm"])
+        XCTAssertEqual(tools.compactMap { $0["name"] as? String }, ["start_navigation", "write_message", "call", "write_email", "play_music", "open_link", "run_shortcut", "add_clock_alarm"])
         for tool in tools { XCTAssertTrue((tool["description"] as? String)?.contains("you are not told") == true) }
         XCTAssertEqual(ActionsCapability.directions(latitude: 37.6, longitude: -122.4, by: "car").absoluteString, "https://maps.apple.com/directions?destination=37.6,-122.4&mode=driving&start=1")
     }
@@ -30,9 +30,18 @@ final class PhoneTests: XCTestCase {
         for wrong in [[], ["Priya"], ["a@b.co?bcc=x@y.co"], ["a@b.co,x@y.co"]] { XCTAssertNil(ActionsCapability.email(to: wrong, cc: [], subject: "", body: "")) }
     }
 
+    func testALinkSaysWhereItGoes() throws {
+        for (address, site) in [("https://www.youtube.com/watch?v=a", "YouTube"), ("https://youtu.be/a", "YouTube"), ("https://open.spotify.com/search/a", "Spotify"), ("https://www.linkedin.com/in/a", "LinkedIn"),
+                                ("https://youtube.com.example.com/a", "youtube.com.example.com"), ("https://example.com/?a=youtube.com", "example.com")] {
+            XCTAssertEqual(ActionsCapability.site(try XCTUnwrap(ActionsCapability.link(address))), site)
+        }
+        for wrong in ["http://example.com", "javascript:1", "tel:911", "shortcuts://run-shortcut?name=a", "https://youtube.com@example.com/", "https://localhost/", "youtube.com", ""] { XCTAssertNil(ActionsCapability.link(wrong), wrong) }
+        XCTAssertEqual(ActionsCapability.email(to: ["a@b.co"], cc: [], subject: "Hi", body: "", gmail: true)?.absoluteString, "googlegmail:///co?to=a@b%2Eco&subject=Hi&body=")
+    }
+
     func testACarShowsOnlyWhatIsForDriving() {
         let is_ = { (action: Handoff.Action) in Handoff(id: UUID(), title: "", detail: "", by: "", at: .now, action: action).isForDriving }
-        for right in ["tel://5550100", "https://maps.apple.com/directions?destination=1,2"] { XCTAssertTrue(is_(.open(URL(string: right)!)), right) }
+        for right in ["tel://5550100", "https://maps.apple.com/directions?destination=1,2", ActionsCapability.googleDirections(latitude: 1, longitude: 2, by: "car").absoluteString] { XCTAssertTrue(is_(.open(URL(string: right)!)), right) }
         for wrong in ["facetime://5550100", "mailto:a@b.co", "shortcuts://run-shortcut?name=a"] { XCTAssertFalse(is_(.open(URL(string: wrong)!)), wrong) }
         XCTAssertFalse(is_(.message(to: ["5550100"], text: "")))
         XCTAssertFalse(is_(.play(songs: ["1"], page: nil)))

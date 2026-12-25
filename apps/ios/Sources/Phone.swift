@@ -118,7 +118,7 @@ final class Phone {
         switch handoff.action {
         case .open(let url):
             let opened = if let car { await car.open(url, options: nil) } else { await UIApplication.shared.open(url) }
-            guard opened else { return }
+            guard opened else { return problem = url.scheme == "googlegmail" ? "Gmail isn’t on this phone." : "Nothing on this phone could open this." }
         case .play(let songs, let page):
             do { try await Music.play(songs: songs) } catch {
                 // No subscription, say. The page has what can be had without one.

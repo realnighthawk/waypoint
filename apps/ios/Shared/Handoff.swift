@@ -32,7 +32,7 @@ extension Handoff {
     /// Directions and phone calls: the rest is not for a driver.
     var isForDriving: Bool {
         guard case .open(let url) = action else { return false }
-        return url.scheme == "tel" || url.host() == "maps.apple.com"
+        return url.scheme == "tel" || url.host() == "maps.apple.com" || url.absoluteString.hasPrefix("https://www.google.com/maps/dir/")
     }
 
     private static let kept = "handoffs"
