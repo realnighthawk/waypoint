@@ -86,11 +86,7 @@ final class Phone {
     /// Gets the address that wakes this phone, and tells Tower. It changes when iOS gives the app a new push token, or the hub a new key.
     private func arrangeWaking() async {
         guard let pushToken, let pilot, link == .linked else { return }
-        #if DEBUG
-        let development = true
-        #else
-        let development = false
-        #endif
+        let development = Station.isDevelopment
         let known = "\(development) \(pushToken) \(account ?? "")"
         guard Station.wakeURL == nil || Station.choices.string(forKey: "wake-for") != known else { return }
         guard let url = try? await pilot.wakeAddress(phone: #"{"token":"\#(pushToken)","development":\#(development)}"#) else { return }
