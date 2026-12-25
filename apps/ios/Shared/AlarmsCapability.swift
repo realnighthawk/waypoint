@@ -34,7 +34,8 @@ final class AlarmsCapability: OnDevice {
     private struct Ref: Decodable { let id: UUID }
     private struct Nothing: AlarmMetadata {}
 
-    var allowed: Bool { AlarmManager.shared.authorizationState == .authorized }
+    /// iOS tells an extension that it isn't authorized, so there it goes by what the app last saw. A permission taken away since fails the call.
+    var allowed: Bool { Station.isExtension ? Station.allowed.contains(name) : AlarmManager.shared.authorizationState == .authorized }
     func ask() async -> Bool { (try? await AlarmManager.shared.requestAuthorization()) == .authorized }
 
     func about(tool: String, arguments: String) throws -> String? {
