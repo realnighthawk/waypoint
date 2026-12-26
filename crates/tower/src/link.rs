@@ -226,7 +226,10 @@ impl Drop for Attached<'_> {
 /// The control stream after the welcome: what the device says, and what Tower asks of it (ADR 0006).
 async fn follow(tower: &Tower, id: &str, frames: &mut Frames) -> anyhow::Result<()> {
     frames.send(&Down::Welcome).await?;
-    // Asks and steps made while this link was being taken are said at once, in order.
+    // This link is offered the ask again if it stands: it may not be the link the ask was first sent to, and one that
+    // does not last — a phone's waking extension — must not have consumed it from the app that will show it. Then the
+    // asks and steps made while this link was being taken, in order.
+    tower.devices.reoffer(id);
     while let Some(frame) = tower.devices.take(id) {
         frames.send(&frame).await?;
     }
