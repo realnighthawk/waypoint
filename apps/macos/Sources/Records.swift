@@ -125,6 +125,20 @@ struct Following: Decodable, Equatable {
     var said: String { detail ?? tool.replacingOccurrences(of: "__", with: ": ") }
 }
 
+/// An agent's ask to follow something on this Mac, waiting for the person to accept it (ADR 0006), as Pilot says it.
+struct Asking: Decodable, Equatable {
+    let id: String
+    let tool: String
+    /// What it was asked for, in words. Never what was typed.
+    let detail: String?
+    /// How long it may run at most, once accepted.
+    let seconds: Int
+    /// Which agent asked, so the person sees who asks. Null when it is unknown.
+    let agent: String?
+
+    var said: String { detail ?? tool.replacingOccurrences(of: "__", with: ": ") }
+}
+
 extension InUse {
     var sentence: String { "\(agent.map(Agent.name(of:)) ?? "You"): \(detail ?? "\(connection), \(tool)")" }
 }

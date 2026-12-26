@@ -43,8 +43,6 @@ struct Session {
     owner: String,
     /// What Tower asked, until its link has been told.
     asked: Option<FollowRequest>,
-    /// Whether the device has said it began.
-    started: bool,
     /// What it has said since it began.
     said: Updates,
 }
@@ -52,8 +50,6 @@ struct Session {
 /// What a session has said that an agent asking for its next word should hear.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Heard {
-    /// The device has begun following.
-    Started,
     /// It changed, and this is the latest word.
     Update(Updates),
     /// It ended, and why, with its last word.
@@ -251,10 +247,10 @@ impl Devices {
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|s| s.as_nanos()).unwrap_or_default();
         let id = format!("{nanos:x}-{}", NEXT.fetch_add(1, Ordering::Relaxed));
         // Held before the link is woken, so an ask made while it links is not lost.
-        self.sessions.lock().unwrap().insert(
-            device.to_owned(),
-            Session { id: id.clone(), owner: owner.to_owned(), asked: Some(request), started: false, said: Updates::default() },
-        );
+        self.sessions
+            .lock()
+            .unwrap()
+            .insert(device.to_owned(), Session { id: id.clone(), owner: owner.to_owned(), asked: Some(request), said: Updates::default() });
         self.notify(); // its link has something to say
         // Waking a sleeping device is the same as for any request; the ask itself waits on its link's own stream (`take`).
         if let Err(e) = self.reach(device).await {
@@ -265,20 +261,6 @@ impl Devices {
             return Err(e);
         }
         Ok(id)
-    }
-
-    /// Waits until a session has begun on its device, or ended.
-    pub async fn began(&self, id: &str, owner: &str, limit: Duration) -> Heard {
-        self.wait_on(id, owner, limit, |session| {
-            if let Some(why) = &session.said.ended {
-                Some(Heard::Ended { why: why.clone(), text: session.said.text.clone() })
-            } else if session.started {
-                Some(Heard::Started)
-            } else {
-                None
-            }
-        })
-        .await
     }
 
     /// Waits for the next word of a session: the one after `after`, or why it ended.
@@ -363,14 +345,12 @@ impl Devices {
         let Some(session) = held.values_mut().find(|s| s.id == id) else { return };
         match state {
             FollowState::Started => {
-                session.started = true;
                 session.said.seq = seq;
                 if let Some(text) = text {
                     session.said.text = text;
                 }
             }
             FollowState::Changed => {
-                session.started = true;
                 session.said.text = text.unwrap_or_default();
                 session.said.seq = seq;
             }
@@ -381,11 +361,6 @@ impl Devices {
         }
         drop(held);
         self.notify(); // an agent waiting for its next word hears of it
-    }
-
-    /// Forgets a device's session, when its link ends or it says the session ended.
-    pub fn forget(&self, device: &str) {
-        self.sessions.lock().unwrap().remove(device);
     }
 
     /// Sends a request to a device over its link, waking it first if it sleeps.
@@ -486,7 +461,7 @@ mod tests {
     #[tokio::test]
     async fn an_ask_waits_for_the_device_s_own_link_and_is_said_once() {
         let devices = Devices::default();
-        let request = FollowRequest { tool: "chrome__read_page".into(), arguments: None, seconds: 30 };
+        let request = FollowRequest { tool: "chrome__read_page".into(), arguments: None, seconds: 30, agent: None };
         // Nothing linked yet: the ask is held, and its link is told of it as soon as there is one.
         let asked = devices.begin("pi", "alice", request.clone());
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -498,11 +473,8 @@ mod tests {
         assert_eq!(again.tool, "chrome__read_page");
         assert!(devices.take("pi").is_none(), "said once");
 
-        // Started says it began; another owner hears nothing of it.
-        assert_eq!(devices.began(&id, "alice", Duration::from_millis(5)).await, Heard::NoChange);
-        devices.say(&id, FollowState::Started, 0, None);
-        assert_eq!(devices.began(&id, "alice", Duration::from_millis(5)).await, Heard::Started);
-        assert_eq!(devices.began(&id, "bob", Duration::from_millis(5)).await, Heard::Gone);
+        // Another owner hears nothing of it.
+        assert_eq!(devices.followed(&id, "bob", 0, Duration::from_millis(5)).await, Heard::Gone);
 
         // Changes come in order, one at a time, until it ends and says why.
         devices.say(&id, FollowState::Changed, 1, Some("the page changed".into()));

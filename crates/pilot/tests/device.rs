@@ -539,10 +539,17 @@ async fn an_agent_follows_a_device_tool_as_it_changes() {
     let started = agent.call("follow", Some(args(json!({ "tool": "broker__headers", "seconds": 30 })))).await.unwrap();
     assert_ne!(started.is_error, Some(true), "{started:?}");
     let text = started.content[0].as_text().unwrap().text.clone();
+    assert!(text.contains("Asked the person"), "{text}");
     let id = text.split("(session ").nth(1).and_then(|rest| rest.split(')').next()).expect(&text).to_owned();
-    // The person sees what is being followed on the device.
-    let (_, running) = pilot.send(Method::GET, "/api/sessions", None).await;
-    assert_eq!(running["session"]["tool"], "broker__headers", "{running}");
+    // Nothing runs until the person accepts it on the device: the ask is shown, and there is no session yet.
+    let asked = pilot.until("/api/sessions", |v| v["ask"]["tool"] == "broker__headers").await;
+    assert!(asked["session"].is_null(), "{asked}");
+
+    // The person accepts, and only then does the session run.
+    let (status, _) = pilot.send(Method::POST, "/api/sessions/accept", None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let running = pilot.until("/api/sessions", |v| v["session"]["tool"] == "broker__headers").await;
+    assert!(running["ask"].is_null(), "{running}");
 
     // The next call waits for the tool's first word inside the same session.
     let next = agent.call("follow", Some(args(json!({ "session": id, "after": 0 })))).await.unwrap();

@@ -11,6 +11,9 @@ struct Panel: View {
         VStack(alignment: .leading, spacing: 16) {
             StatusHeader(status: device.shown, name: device.inUse.first?.sentence ?? device.name)
             if device.status == .signedOut { SignInButton().controlSize(.large) } else { CapabilityList(device: device) }
+            if let ask = device.asking {
+                AskingRow(ask: ask, accept: { await device.acceptFollowing() }, decline: { await device.stopFollowing() })
+            }
             if let now = device.following { FollowingRow(now: now) { await device.stopFollowing() } }
             controls
         }
@@ -71,6 +74,30 @@ struct CapabilityList: View {
             }
         }
         .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 12))
+    }
+}
+
+/// An agent's ask to follow something on this Mac. Nothing runs until the person accepts it here (ADR 0006).
+struct AskingRow: View {
+    let ask: Asking
+    let accept: () async -> Void
+    let decline: () async -> Void
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "hand.raised.fill").foregroundStyle(.orange).accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 4) {
+                Text("\(ask.agent.map { "\(Agent.name(of: $0)) wants" } ?? "An agent wants") to follow \(ask.said)")
+                    .fixedSize(horizontal: false, vertical: true)
+                Text("For up to \(ask.seconds / 60 > 0 ? "\(ask.seconds / 60) min" : "\(ask.seconds) s")").font(.callout).foregroundStyle(.secondary)
+            }
+            Spacer()
+            Button("Decline") { Task { await decline() } }.buttonStyle(.glass).controlSize(.small)
+            Button("Accept") { Task { await accept() } }.buttonStyle(.glass).controlSize(.small)
+        }
+        .padding(12)
+        .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 12))
+        .accessibilityElement(children: .contain)
     }
 }
 

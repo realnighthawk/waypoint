@@ -229,9 +229,9 @@ async fn talk(state: &AppState, frames: &mut Frames, sleeps: bool) -> anyhow::Re
                     events::delivered(&state.db, &ids).await?;
                 }
                 Down::Follow { id, request } => {
-                    // One at a time: it runs beside the link, and says what it follows as it changes.
+                    // One at a time: it waits beside the link for the person to accept, then says what it follows as it changes.
                     let (state, say) = (state.clone(), say.clone());
-                    tokio::spawn(async move { sessions::run(state, id, request, say).await });
+                    tokio::spawn(async move { sessions::ask(state, id, request, say).await });
                 }
                 Down::Refused { reason, .. } => bail!("Tower dropped the link: {reason}"),
                 other => bail!("Tower sent {other:?} out of turn"),

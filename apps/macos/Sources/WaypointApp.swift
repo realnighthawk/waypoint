@@ -55,6 +55,8 @@ private struct MenuBarIcon: View {
     }
 
     private var symbol: String {
+        // An ask waits for the person, so it shows first: the eye is for a session already running.
+        if device.asking != nil { return "hand.raised.fill" }
         if device.following != nil { return "eye.fill" }
         return device.inUse.isEmpty ? device.shown.symbol : "bolt.horizontal.circle.fill"
     }

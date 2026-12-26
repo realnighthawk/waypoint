@@ -88,6 +88,9 @@ pub struct FollowRequest {
     pub arguments: Option<serde_json::Value>,
     /// How long it may run at most; the device also ends it sooner if it cannot go on, and the person may stop it.
     pub seconds: u32,
+    /// Which agent asked, so the person sees who asks before accepting (ADR 0006). None when it is unknown.
+    #[serde(default)]
+    pub agent: Option<String>,
 }
 
 /// What a device follows now, for Tower to tell the person. One at a time.
@@ -168,7 +171,8 @@ pub enum Down {
     /// Tower has committed the batch; the device may forget it.
     Committed { batch: u64 },
     /// Follow something for a bounded time (ADR 0006). A session is one at a time: another asked of the same device ends this one first, and
-    /// the person is told on the device. The device answers with `Up::Follow`, `started` first.
+    /// the person is told on the device. The device holds the ask until the person accepts it there, then answers with `Up::Follow`,
+    /// `started` first; a declined or unanswered ask ends instead.
     Follow { id: String, request: FollowRequest },
 }
 
