@@ -151,16 +151,29 @@ final class Phone {
         signFor = nil
         await Self.takeDownSigns()
         guard let now, ActivityAuthorizationInfo().areActivitiesEnabled else { return }
-        signFor = now.id
         let attributes = SessionActivity(
             by: acceptedFrom.map(Agent.name(of:)) ?? "An agent", what: now.said, endsAt: .now.addingTimeInterval(TimeInterval(now.seconds)),
             symbol: now.tool.hasPrefix("location__") ? "location.fill" : "eye.fill")
-        _ = try? Activity.request(attributes: attributes, content: .init(state: .init(), staleDate: attributes.endsAt))
+        // iOS starts one only with the app on the screen; refused, it is asked again on the next reading, until it shows.
+        if (try? Activity.request(attributes: attributes, content: .init(state: .init(), staleDate: attributes.endsAt))) != nil { signFor = now.id }
     }
 
     /// Every sign this app shows, also one left from before the app was last stopped.
     nonisolated private static func takeDownSigns() async {
         for sign in Activity<SessionActivity>.activities { await sign.end(nil, dismissalPolicy: .immediate) }
+    }
+
+    /// The person answered an ask on its notification. The app may have only just started, so its link and the ask Tower offers it
+    /// again may be a moment away: it waits for the ask a little, then answers it as the buttons in the app do.
+    func answer(accept: Bool) async {
+        if pilot == nil { start() }
+        pollSessions()
+        for _ in 0..<60 where asking == nil {
+            try? await Task.sleep(for: .milliseconds(250))
+            await refreshSessions()
+        }
+        guard asking != nil else { return } // it ended meanwhile: nothing to answer
+        if accept { await acceptSession() } else { await stopSession() }
     }
 
     /// The person accepts the ask waiting for them, so its session runs. A location follow starts keeping location flowing

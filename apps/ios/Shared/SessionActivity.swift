@@ -1,6 +1,31 @@
 import ActivityKit
 import AppIntents
 import Foundation
+import UserNotifications
+
+/// The notification that tells of an agent's ask to follow or report here, with its answers on it (ADR 0006 decision 2). Approve
+/// asks for the person's face or code and opens Waypoint, which accepts, so the session starts as it does from the app; Decline
+/// needs neither.
+enum SessionAsk {
+    static let category = "org.nighthawklabs.waypoint.session-ask"
+    static let approve = "approve", decline = "decline"
+
+    static var notificationCategory: UNNotificationCategory {
+        UNNotificationCategory(identifier: category, actions: [
+            UNNotificationAction(identifier: approve, title: "Approve", options: [.authenticationRequired, .foreground]),
+            UNNotificationAction(identifier: decline, title: "Decline", options: [.destructive]),
+        ], intentIdentifiers: [])
+    }
+
+    /// Adds this one to the categories already registered, from the extension too: its answers must be there even if the app has
+    /// not run since the phone started.
+    static func register() async {
+        let center = UNUserNotificationCenter.current()
+        var all = await center.notificationCategories().filter { $0.identifier != category }
+        all.insert(notificationCategory)
+        center.setNotificationCategories(all)
+    }
+}
 
 /// The sign that a session runs on this phone, on the Lock Screen and in the Dynamic Island (ADR 0006 decision 2). A sign, not a
 /// connection: what keeps the session going is the app's own background location.

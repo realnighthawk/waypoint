@@ -4,18 +4,38 @@ import UserNotifications
 
 /// What a notification runs: this phone links, answers what it was woken for, says so in the notification, and sleeps again.
 final class NotificationService: UNNotificationServiceExtension, @unchecked Sendable { // all it keeps is behind the lock
-    private let shown = Mutex<(@Sendable (String) -> Void)?>(nil)
+    private let shown = Mutex<(@Sendable (Said) -> Void)?>(nil)
 
     override func didReceive(_ request: UNNotificationRequest, withContentHandler handler: @escaping (UNNotificationContent) -> Void) {
         nonisolated(unsafe) let content = request.content.mutableCopy() as! UNMutableNotificationContent
         nonisolated(unsafe) let handler = handler
-        shown.withLock { $0 = { said in content.body = said; handler(content) } }
-        Task { self.show(await Answer.run()) }
+        shown.withLock {
+            $0 = { said in
+                content.body = said.text
+                // An ask is answered on the notification itself: Approve, or Decline.
+                if said.asks { content.categoryIdentifier = SessionAsk.category }
+                handler(content)
+            }
+        }
+        Task {
+            let said = await Answer.run()
+            if said.asks { await SessionAsk.register() }
+            self.show(said)
+        }
     }
 
     override func serviceExtensionTimeWillExpire() { show("An agent asked for something, and it took too long.") }
 
-    private func show(_ said: String) { shown.withLock { show in show?(said); show = nil } }
+    private func show(_ said: Said) { shown.withLock { show in show?(said); show = nil } }
+}
+
+/// What the notification says, and whether it is an ask the person answers on it.
+struct Said: ExpressibleByStringInterpolation, Sendable {
+    let text: String
+    var asks = false
+    init(text: String, asks: Bool = false) { (self.text, self.asks) = (text, asks) }
+    init(stringLiteral text: String) { self.init(text: text) }
+    init(stringInterpolation: DefaultStringInterpolation) { self.init(text: String(stringInterpolation: stringInterpolation)) }
 }
 
 private enum Answer {
@@ -26,7 +46,7 @@ private enum Answer {
 
     struct Now { var link: LinkState?; var linkedAt: ContinuousClock.Instant?; var busy = false; var lastUse: ContinuousClock.Instant? }
 
-    static func run() async -> String {
+    static func run() async -> Said {
         let now = Mutex(Now()), clock = ContinuousClock(), began = clock.now
         // A class, for the threads that Pilot calls from.
         final class Box: Sendable { let now: Mutex<Now>; init(_ now: consuming sending Mutex<Now>) { self.now = now } }
@@ -61,7 +81,7 @@ private enum Answer {
             Station.redraw()
         }
         for call in new.reversed() where !said.contains(call.sentence) { said.append(call.sentence) }
-        return said.joined(separator: "\n")
+        return Said(text: said.joined(separator: "\n"))
     }
 
     private struct Listed: Decodable { let items: [Call] }
@@ -72,13 +92,12 @@ private enum Answer {
 
     /// The ask waiting for the person, if this phone was woken for a session (ADR 0006) rather than a call. The phone writes
     /// who asks, as ADR 0005 means: the notification Apple and the router sent named nothing.
-    private struct SessionAsk: Decodable { let ask: Asking? }
-    private static func sessionAsk(_ pilot: Pilot) async -> String? {
+    private struct Asked: Decodable { let ask: Asking? }
+    private static func sessionAsk(_ pilot: Pilot) async -> Said? {
         guard let said = try? await pilot.request(method: "GET", path: "/api/sessions", body: nil),
-            let ask = (try? Wire.decoder.decode(SessionAsk.self, from: Data(said.utf8)))?.ask
+            let ask = (try? Wire.decoder.decode(Asked.self, from: Data(said.utf8)))?.ask
         else { return nil }
         let by = ask.agent.map(Agent.name(of:)) ?? "An agent"
-        return ask.isProgress ? "\(by) wants to report progress on this phone. Open Waypoint to allow it."
-            : "\(by) wants to follow this phone. Open Waypoint to allow it."
+        return Said(text: ask.isProgress ? "\(by) wants to report progress on this phone." : "\(by) wants to follow this phone.", asks: true)
     }
 }
