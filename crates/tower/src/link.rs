@@ -223,25 +223,42 @@ impl Drop for Attached<'_> {
     }
 }
 
+/// The control stream after the welcome: what the device says, and what Tower asks of it (ADR 0006).
 async fn follow(tower: &Tower, id: &str, frames: &mut Frames) -> anyhow::Result<()> {
     frames.send(&Down::Welcome).await?;
+    // An ask made while this link was being taken is said at once.
+    if let Some((session, request)) = tower.devices.take(id) {
+        frames.send(&Down::Follow { id: session, request }).await?;
+    }
     loop {
-        match frames.next::<Up>().await? {
-            Up::Declare(declared) => {
-                let declared = tower.devices.declare(id, declared);
-                records::keep(&tower.db, id, Some(&declared), None).await?;
+        tokio::select! {
+            up = frames.next::<Up>() => match up? {
+                Up::Declare(declared) => {
+                    let declared = tower.devices.declare(id, declared);
+                    records::keep(&tower.db, id, Some(&declared), None).await?;
+                }
+                Up::Offered(offers) => {
+                    records::keep(&tower.db, id, None, Some(&offers)).await?;
+                    tower.devices.offered(id, offers);
+                }
+                Up::Changed => tower.devices.notify(),
+                Up::Events { batch, events } => {
+                    events::commit(&tower.db, id, &events).await?;
+                    tower.committed.send_replace(());
+                    frames.send(&Down::Committed { batch }).await?;
+                }
+                Up::Follow { id: session, state, seq, text } => {
+                    tower.devices.say(&session, state, seq, text);
+                    // Said to whoever waits on it: an agent's `follow` call, and the Hub's own view of the device.
+                    tower.committed.send_replace(());
+                }
+                Up::Hello { .. } => bail!("{id} said hello twice"),
+            },
+            // An ask made after this link began goes out on this same stream: it is the only one the device reads frames from.
+            () = tower.devices.asked(id) => {
+                let Some((session, request)) = tower.devices.take(id) else { continue };
+                frames.send(&Down::Follow { id: session, request }).await?;
             }
-            Up::Offered(offers) => {
-                records::keep(&tower.db, id, None, Some(&offers)).await?;
-                tower.devices.offered(id, offers);
-            }
-            Up::Changed => tower.devices.notify(),
-            Up::Events { batch, events } => {
-                events::commit(&tower.db, id, &events).await?;
-                tower.committed.send_replace(());
-                frames.send(&Down::Committed { batch }).await?;
-            }
-            Up::Hello { .. } => bail!("{id} said hello twice"),
         }
     }
 }

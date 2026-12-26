@@ -11,6 +11,7 @@ struct Panel: View {
         VStack(alignment: .leading, spacing: 16) {
             StatusHeader(status: device.shown, name: device.inUse.first?.sentence ?? device.name)
             if device.status == .signedOut { SignInButton().controlSize(.large) } else { CapabilityList(device: device) }
+            if let now = device.following { FollowingRow(now: now) { await device.stopFollowing() } }
             controls
         }
         .padding(16)
@@ -19,6 +20,7 @@ struct Panel: View {
             device.refreshPermissions()
             device.dial()
         }
+        .task { await device.refreshFollowing() }
     }
 
     private var controls: some View {
@@ -69,6 +71,27 @@ struct CapabilityList: View {
             }
         }
         .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 12))
+    }
+}
+
+/// What an agent is following on this Mac now, and the person's end to it (ADR 0006).
+struct FollowingRow: View {
+    let now: Following
+    let stop: () async -> Void
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "eye.fill").foregroundStyle(.green).accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Following \(now.said)").fixedSize(horizontal: false, vertical: true)
+                Text("For up to \(now.seconds / 60 > 0 ? "\(now.seconds / 60) min" : "\(now.seconds) s")").font(.callout).foregroundStyle(.secondary)
+            }
+            Spacer()
+            Button("Stop") { Task { await stop() } }.buttonStyle(.glass).controlSize(.small)
+        }
+        .padding(12)
+        .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 12))
+        .accessibilityElement(children: .contain)
     }
 }
 

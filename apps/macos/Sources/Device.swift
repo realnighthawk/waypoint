@@ -29,6 +29,8 @@ final class Device {
     var interfaceApps = InterfaceCapability.apps { didSet { InterfaceCapability.apps = interfaceApps } }
     /// The calls running now.
     private(set) var inUse: [InUse] = []
+    /// What this Mac is following for an agent, if anything (ADR 0006).
+    private(set) var following: Following?
     /// How this Mac stands, as the person sees it.
     var shown: Status { stopped && status == .linked ? .stopped : status }
     /// The capabilities the person has allowed, by name.
@@ -65,6 +67,18 @@ final class Device {
 
     /// Tries Tower now, if it is not linked.
     func dial() { pilot?.dial() }
+
+    /// What this Mac is following for an agent, read again while the panel is open.
+    func refreshFollowing() async {
+        struct Answer: Decodable { let session: Following? }
+        following = (try? Wire.decoder.decode(Answer.self, from: Data(try await ask("GET", "/api/sessions").utf8)))?.session
+    }
+
+    /// The person ends what is being followed.
+    func stopFollowing() async {
+        _ = try? await ask("POST", "/api/sessions/stop")
+        await refreshFollowing()
+    }
 
     func start() {
         // The old one lets go of its link first, or Tower would refuse this one as already linked.

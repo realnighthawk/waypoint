@@ -4,7 +4,7 @@ use axum::{
     Json, Router,
     http::StatusCode,
     response::{IntoResponse, Response},
-    routing::{any, get, put},
+    routing::{any, get, post, put},
 };
 use serde_json::json;
 use std::{sync::Arc, time::Duration};
@@ -13,7 +13,7 @@ use object_store::ObjectStore;
 
 use crate::{
     activity::Activity, adapter::Adapter, apps, calls, connections, icons, link::Signals, links::Links, mcp, oauth, oauth::SignIn, policy,
-    secrets::Sealer, services, store::Db, tools,
+    secrets::Sealer, services, sessions, sessions::Sessions, store::Db, tools,
 };
 
 #[derive(Clone)]
@@ -27,6 +27,8 @@ pub struct AppState {
     pub policy: Arc<policy::Policy>,
     /// What they are doing now, and the person's stop.
     pub activity: Arc<Activity>,
+    /// What it is following for someone now (ADR 0006). One at a time.
+    pub sessions: Arc<Sessions>,
     /// For the app proxy and the pushes to Tower.
     pub http: reqwest::Client,
     /// Where icons are kept.
@@ -55,6 +57,7 @@ impl AppState {
             signals,
             policy: Arc::default(),
             activity: Arc::default(),
+            sessions: Arc::default(),
             http: reqwest::Client::new(),
             icons: options.icons,
         }
@@ -74,6 +77,8 @@ pub fn router(state: AppState) -> Router {
         .route("/api/tool-switches", axum::routing::post(tools::switch))
         .route("/api/tower", axum::routing::delete(forget_tower))
         .route("/api/rules", get(policy::list).post(policy::change))
+        .route("/api/sessions", get(sessions::list))
+        .route("/api/sessions/stop", post(sessions::stop))
         .route("/api/usage", get(calls::usage))
         .route("/api/calls", get(calls::list))
         .route("/api/icons", get(icons::list))

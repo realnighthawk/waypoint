@@ -6,12 +6,15 @@
 
 use std::{
     collections::HashMap,
-    sync::Mutex,
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
 use axum::body::Body;
-use common::link::{self, Declaration, Offers, WAKE_TIMEOUT};
+use common::link::{self, Declaration, FollowRequest, FollowState, Offers, WAKE_TIMEOUT};
 use http::{Request, Response};
 use rmcp::model::Tool;
 use tokio::sync::broadcast;
@@ -27,7 +30,49 @@ pub struct Devices {
     held: Mutex<HashMap<String, Held>>,
     /// Fires when a device links, unlinks, declares, or says something agents see changed.
     changed: broadcast::Sender<()>,
+    /// What each device is following now, and what it has last said of it (ADR 0006).
+    sessions: Mutex<HashMap<String, Session>>,
     http: reqwest::Client,
+}
+
+/// A session a device is following for someone. One at a time per device; what it follows is the device's own to say.
+#[derive(Clone)]
+struct Session {
+    id: String,
+    /// Who asked for it, so only they may wait on it.
+    owner: String,
+    /// What Tower asked, until its link has been told.
+    asked: Option<FollowRequest>,
+    /// Whether the device has said it began.
+    started: bool,
+    /// What it has said since it began.
+    said: Updates,
+}
+
+/// What a session has said that an agent asking for its next word should hear.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Heard {
+    /// The device has begun following.
+    Started,
+    /// It changed, and this is the latest word.
+    Update(Updates),
+    /// It ended, and why, with its last word.
+    Ended { why: String, text: String },
+    /// Nothing new within the time given.
+    NoChange,
+    /// There is no such session, or it is not this caller's.
+    Gone,
+}
+
+/// What a session has said since it began.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Updates {
+    /// Its number, from 1; `0` is the session itself beginning or ending.
+    pub seq: u64,
+    /// Its last word.
+    pub text: String,
+    /// Whether it has ended, and why.
+    pub ended: Option<String>,
 }
 
 struct Held {
@@ -59,7 +104,7 @@ pub enum RequestError {
 
 impl Default for Devices {
     fn default() -> Self {
-        Self { held: Mutex::default(), changed: broadcast::channel(16).0, http: reqwest::Client::new() }
+        Self { held: Mutex::default(), changed: broadcast::channel(16).0, sessions: Mutex::default(), http: reqwest::Client::new() }
     }
 }
 
@@ -199,6 +244,150 @@ impl Devices {
         all
     }
 
+    /// Asks a device to follow something for a bounded time (ADR 0006), and gives the session's id. Its own words come back as `Up::Follow`.
+    /// The ask waits on the device's own link, which is the only stream it reads frames from; one that sleeps is woken first, as for any request.
+    pub async fn begin(&self, device: &str, owner: &str, request: FollowRequest) -> Result<String, RequestError> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|s| s.as_nanos()).unwrap_or_default();
+        let id = format!("{nanos:x}-{}", NEXT.fetch_add(1, Ordering::Relaxed));
+        // Held before the link is woken, so an ask made while it links is not lost.
+        self.sessions.lock().unwrap().insert(
+            device.to_owned(),
+            Session { id: id.clone(), owner: owner.to_owned(), asked: Some(request), started: false, said: Updates::default() },
+        );
+        self.notify(); // its link has something to say
+        // Waking a sleeping device is the same as for any request; the ask itself waits on its link's own stream (`take`).
+        if let Err(e) = self.reach(device).await {
+            let mut held = self.sessions.lock().unwrap();
+            if held.get(device).is_some_and(|s| s.id == id) {
+                held.remove(device);
+            }
+            return Err(e);
+        }
+        Ok(id)
+    }
+
+    /// Waits until a session has begun on its device, or ended.
+    pub async fn began(&self, id: &str, owner: &str, limit: Duration) -> Heard {
+        self.wait_on(id, owner, limit, |session| {
+            if let Some(why) = &session.said.ended {
+                Some(Heard::Ended { why: why.clone(), text: session.said.text.clone() })
+            } else if session.started {
+                Some(Heard::Started)
+            } else {
+                None
+            }
+        })
+        .await
+    }
+
+    /// Waits for the next word of a session: the one after `after`, or why it ended.
+    pub async fn followed(&self, id: &str, owner: &str, after: u64, limit: Duration) -> Heard {
+        self.wait_on(id, owner, limit, |session| {
+            if let Some(why) = &session.said.ended {
+                Some(Heard::Ended { why: why.clone(), text: session.said.text.clone() })
+            } else if session.said.seq > after {
+                Some(Heard::Update(session.said.clone()))
+            } else {
+                None
+            }
+        })
+        .await
+    }
+
+    async fn wait_on(&self, id: &str, owner: &str, limit: Duration, seen: impl Fn(&Session) -> Option<Heard>) -> Heard {
+        let mut changed = self.changed.subscribe(); // before looking, so a word said meanwhile is not missed
+        let deadline = Instant::now() + limit;
+        loop {
+            let heard = {
+                let held = self.sessions.lock().unwrap();
+                match held.values().find(|s| s.id == id && s.owner == owner) {
+                    Some(session) => seen(session),
+                    None => Some(Heard::Gone),
+                }
+            };
+            if let Some(heard) = heard {
+                return heard;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Heard::NoChange;
+            }
+            if tokio::time::timeout(left, changed.recv()).await.is_err() {
+                return Heard::NoChange;
+            }
+        }
+    }
+
+    /// Waits until a device has an ask for its link to say. The link then calls `take`.
+    pub async fn asked(&self, device: &str) {
+        let mut changed = self.changed.subscribe(); // before looking, so an ask made meanwhile is not missed
+        loop {
+            if self.waiting(device).is_some() {
+                return;
+            }
+            let _ = changed.recv().await;
+        }
+    }
+
+    /// An ask held for a device's link to say, if it has one.
+    fn waiting(&self, device: &str) -> Option<(String, FollowRequest)> {
+        self.sessions.lock().unwrap().get(device).filter(|s| s.asked.is_some()).map(|s| (s.id.clone(), s.asked.clone().expect("checked")))
+    }
+
+    /// What a device's link should say next, if anything: the ask it has not been told yet. Called by that link, on its own stream.
+    pub fn take(&self, device: &str) -> Option<(String, FollowRequest)> {
+        let mut held = self.sessions.lock().unwrap();
+        let session = held.get_mut(device)?;
+        let request = session.asked.take()?;
+        Some((session.id.clone(), request))
+    }
+
+    /// What a session has said since it began, whether it runs or ended lately.
+    pub fn updates(&self, id: &str) -> Option<Updates> {
+        self.sessions.lock().unwrap().values().find(|s| s.id == id).map(|s| s.said.clone())
+    }
+
+    /// How a session stands now, for an agent that waits on it.
+    pub fn state(&self, id: &str) -> (FollowState, Updates) {
+        match self.updates(id) {
+            Some(said) if said.ended.is_some() => (FollowState::Ended, said),
+            Some(said) => (if said.seq == 0 { FollowState::Started } else { FollowState::Changed }, said),
+            None => (FollowState::Ended, Updates { ended: Some("there is no such session".to_owned()), ..Default::default() }),
+        }
+    }
+
+    /// Takes what a device says of a session: its number and word, or why it ended. Whether the word is new is for the caller to see.
+    pub fn say(&self, id: &str, state: FollowState, seq: u64, text: Option<String>) {
+        let mut held = self.sessions.lock().unwrap();
+        let Some(session) = held.values_mut().find(|s| s.id == id) else { return };
+        match state {
+            FollowState::Started => {
+                session.started = true;
+                session.said.seq = seq;
+                if let Some(text) = text {
+                    session.said.text = text;
+                }
+            }
+            FollowState::Changed => {
+                session.started = true;
+                session.said.text = text.unwrap_or_default();
+                session.said.seq = seq;
+            }
+            FollowState::Ended => {
+                session.said.ended = Some(text.unwrap_or_default());
+                session.said.seq = seq;
+            }
+        }
+        drop(held);
+        self.notify(); // an agent waiting for its next word hears of it
+    }
+
+    /// Forgets a device's session, when its link ends or it says the session ended.
+    pub fn forget(&self, device: &str) {
+        self.sessions.lock().unwrap().remove(device);
+    }
+
     /// Sends a request to a device over its link, waking it first if it sleeps.
     pub async fn request(&self, id: &str, request: Request<Body>) -> Result<Response<Body>, RequestError> {
         let mut control = self.reach(id).await?;
@@ -292,5 +481,45 @@ mod tests {
         devices.declare("home", serving(&["broker", "life"]));
         assert_eq!(devices.serving_connection("broker").as_deref(), Some("pi"));
         assert_eq!(devices.serving_connection("life").as_deref(), Some("home"));
+    }
+
+    #[tokio::test]
+    async fn an_ask_waits_for_the_device_s_own_link_and_is_said_once() {
+        let devices = Devices::default();
+        let request = FollowRequest { tool: "chrome__read_page".into(), arguments: None, seconds: 30 };
+        // Nothing linked yet: the ask is held, and its link is told of it as soon as there is one.
+        let asked = devices.begin("pi", "alice", request.clone());
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(devices.updates("").is_none());
+        devices.attach("pi", 1, control(), false, None).unwrap();
+        let id = asked.await.expect("it was asked");
+        let (said, again) = devices.take("pi").expect("its link has something to say");
+        assert_eq!(said, id);
+        assert_eq!(again.tool, "chrome__read_page");
+        assert!(devices.take("pi").is_none(), "said once");
+
+        // Started says it began; another owner hears nothing of it.
+        assert_eq!(devices.began(&id, "alice", Duration::from_millis(5)).await, Heard::NoChange);
+        devices.say(&id, FollowState::Started, 0, None);
+        assert_eq!(devices.began(&id, "alice", Duration::from_millis(5)).await, Heard::Started);
+        assert_eq!(devices.began(&id, "bob", Duration::from_millis(5)).await, Heard::Gone);
+
+        // Changes come in order, one at a time, until it ends and says why.
+        devices.say(&id, FollowState::Changed, 1, Some("the page changed".into()));
+        assert_eq!(
+            devices.followed(&id, "alice", 0, Duration::from_millis(5)).await,
+            Heard::Update(Updates { seq: 1, text: "the page changed".into(), ended: None })
+        );
+        assert_eq!(devices.followed(&id, "alice", 1, Duration::from_millis(5)).await, Heard::NoChange);
+        devices.say(&id, FollowState::Ended, 2, Some("stopped".into()));
+        assert_eq!(
+            devices.followed(&id, "alice", 1, Duration::from_millis(5)).await,
+            Heard::Ended { why: "stopped".into(), text: "the page changed".into() }
+        );
+
+        // Asking another of the same device replaces this one.
+        let other = devices.begin("pi", "alice", request).await.expect("asked again");
+        assert_ne!(other, id);
+        assert!(devices.updates(&id).is_none());
     }
 }

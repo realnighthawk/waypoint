@@ -78,6 +78,28 @@ pub struct Offers {
     pub agents: BTreeMap<String, Vec<Tool>>,
 }
 
+/// A session a device follows for someone (ADR 0006): the device streams what changes until it ends, and only one may run at a time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FollowRequest {
+    /// Which of its connections to follow: `<connection>__<tool>`, as agents name tools.
+    pub tool: String,
+    /// What the person asked for, in the tool's own arguments.
+    #[serde(default)]
+    pub arguments: Option<serde_json::Value>,
+    /// How long it may run at most; the device also ends it sooner if it cannot go on, and the person may stop it.
+    pub seconds: u32,
+}
+
+/// What a device follows now, for Tower to tell the person. One at a time.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Following {
+    pub id: String,
+    /// `<connection>__<tool>`, as agents name tools.
+    pub tool: String,
+    /// How long it may run at most.
+    pub seconds: u32,
+}
+
 /// Device to Tower.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -106,6 +128,28 @@ pub enum Up {
         batch: u64,
         events: Vec<DeviceEvent>,
     },
+    /// A change of a session's: it began, an update of it, or it ended. `id` is the session's, and `state` says which. The device sends one
+    /// whenever something changed since last, and again while the session runs, so Tower need not ask twice for the same thing.
+    Follow {
+        id: String,
+        state: FollowState,
+        /// `0` when it begins; each change and its end take the next number.
+        seq: u64,
+        /// The change, in words for the agent to read; when it has ended, why it ended.
+        text: Option<String>,
+    },
+}
+
+/// How a session stands, as the device says it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FollowState {
+    /// It is running, and this is its first word.
+    Started,
+    /// A change of it.
+    Changed,
+    /// It ended: `text` says why, in words for the agent.
+    Ended,
 }
 
 /// Tower to device.
@@ -123,6 +167,9 @@ pub enum Down {
     },
     /// Tower has committed the batch; the device may forget it.
     Committed { batch: u64 },
+    /// Follow something for a bounded time (ADR 0006). A session is one at a time: another asked of the same device ends this one first, and
+    /// the person is told on the device. The device answers with `Up::Follow`, `started` first.
+    Follow { id: String, request: FollowRequest },
 }
 
 /// The control stream, as frames.

@@ -17,5 +17,6 @@ pub mod oauth;
 pub mod policy;
 pub mod secrets;
 pub mod services;
+pub mod sessions;
 pub mod store;
 pub mod tools;
