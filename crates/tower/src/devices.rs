@@ -33,6 +33,8 @@ pub struct Devices {
     /// Fires only when the tools agents see may have changed: a device links, unlinks, declares, or says something changed. Agents
     /// that hear it list the tools again, a list as long as every device's tools, so a session's words must not fire it.
     tools: broadcast::Sender<()>,
+    /// How many times the tools agents see may have changed, so a list made before the last change is known to be old.
+    generation: AtomicU64,
     /// What each device is following or reporting progress on now, and what it has last said of it (ADR 0006).
     sessions: Mutex<HashMap<String, Session>>,
     http: reqwest::Client,
@@ -124,6 +126,7 @@ impl Default for Devices {
             held: Mutex::default(),
             changed: broadcast::channel(16).0,
             tools: broadcast::channel(16).0,
+            generation: AtomicU64::new(0),
             sessions: Mutex::default(),
             http: reqwest::Client::new(),
         }
@@ -221,6 +224,8 @@ impl Devices {
 
     /// The devices or what they offer may have changed: agents list their tools again, and whatever waits here looks again.
     pub fn notify(&self) {
+        // Counted before agents hear of it, so a list they ask for after hearing is never taken for current.
+        self.generation.fetch_add(1, Ordering::SeqCst);
         let _ = self.tools.send(()); // nobody listening is fine
         self.stir();
     }
@@ -228,6 +233,11 @@ impl Devices {
     /// Something a wait here may be for happened, and the tools did not change: a session's ask, step or word.
     fn stir(&self) {
         let _ = self.changed.send(());
+    }
+
+    /// Which change of the tools agents see is the latest (`notify`).
+    pub fn tools_generation(&self) -> u64 {
+        self.generation.load(Ordering::SeqCst)
     }
 
     /// Hears each time the tools agents see may have changed.

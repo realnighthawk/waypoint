@@ -534,6 +534,31 @@ async fn an_agent_uses_every_device_through_hub_mcp() {
     assert_eq!(names(agent.tools().await.unwrap()), ["broker__headers", "follow", "progress"]);
 }
 
+/// The tools an agent sees are made once for each change of them, and are made anew as soon as they change.
+#[tokio::test]
+async fn the_tools_are_listed_anew_when_they_change_and_not_otherwise() {
+    let (pilot, tower, base, _engine, _link) = linked_broker().await;
+    let headers = HashMap::from([(HeaderName::from_static(CALLER_HEADER), HeaderValue::from_static("user_7"))]);
+    let agent = Upstream::connect(&format!("{base}/hub/mcp"), headers).await.unwrap();
+    let names = |tools: Vec<rmcp::model::Tool>| tools.into_iter().map(|t| t.name.to_string()).collect::<Vec<_>>();
+    assert_eq!(names(agent.tools().await.unwrap()), ["broker__change", "broker__headers", "follow", "progress"]);
+
+    // Changed on the device without its saying so, it is not asked again: the list made before is what the agent gets.
+    sqlx::query("UPDATE tools SET enabled = 0 WHERE connection = 'broker' AND name = 'change'").execute(&pilot.state.db).await.unwrap();
+    assert_eq!(names(agent.tools().await.unwrap()), ["broker__change", "broker__headers", "follow", "progress"], "kept until a change");
+
+    // Once Tower hears of a change, the next list is made anew from the device. The agent lists them when it hears of it, as agents do.
+    tower.devices.notify();
+    tokio::time::timeout(Duration::from_secs(5), agent.tools_changed()).await.expect("the agent hears the change");
+    assert_eq!(names(agent.tools().await.unwrap()), ["broker__headers", "follow", "progress"], "made anew after a change");
+
+    // A switch on the device says so itself, and the agent's next list has it at once.
+    let switch = json!({ "connection": "broker", "tools": { "change": true } });
+    assert_eq!(pilot.send(Method::POST, "/api/tool-switches", Some(switch)).await.0, StatusCode::NO_CONTENT);
+    tokio::time::timeout(Duration::from_secs(5), agent.tools_changed()).await.expect("the agent hears the change");
+    assert_eq!(names(agent.tools().await.unwrap()), ["broker__change", "broker__headers", "follow", "progress"], "a switch shows at once");
+}
+
 #[tokio::test]
 async fn an_agent_follows_a_device_tool_as_it_changes() {
     let (pilot, _tower, base, _engine, _link) = linked_broker().await;

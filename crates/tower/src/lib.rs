@@ -36,6 +36,8 @@ pub struct Tower {
     pub auth: Option<auth::Auth>,
     /// Names the person a device's link is signed in as, for devices on no network that `peers` knows. Without one, no device signs in.
     pub logins: Option<Arc<dyn auth::CallerIdentity>>,
+    /// The tools each caller sees, as last made: made once for every change of them, not for every list asked for.
+    pub listed: Arc<mcp::Listed>,
 }
 
 impl Tower {
@@ -48,7 +50,16 @@ impl Tower {
     }
 
     pub fn new(db: PgPool, key: common::tls::TowerKey) -> Self {
-        Self { db, key, devices: Arc::default(), committed: Arc::new(watch::channel(()).0), peers: None, auth: None, logins: None }
+        Self {
+            db,
+            key,
+            devices: Arc::default(),
+            committed: Arc::new(watch::channel(()).0),
+            peers: None,
+            auth: None,
+            logins: None,
+            listed: Arc::default(),
+        }
     }
 }
 

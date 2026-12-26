@@ -38,17 +38,23 @@ pub struct Pilot {
 static POSTGRES: OnceCell<ContainerAsync<Postgres>> = OnceCell::const_new();
 
 pub async fn fresh_database() -> String {
-    let postgres = POSTGRES
-        .get_or_init(|| async {
-            Postgres::default()
-                .with_container_name("waypoint-test-postgres")
-                .with_reuse(ReuseDirective::Always)
-                .start()
-                .await
-                .expect("the test postgres container")
-        })
-        .await;
-    let server = format!("postgres://postgres:postgres@127.0.0.1:{}", postgres.get_host_port_ipv4(5432).await.unwrap());
+    // A Postgres named outright, for a run that cannot start containers of its own: inside one, say, under a profiler.
+    let server = match std::env::var("WAYPOINT_TEST_POSTGRES") {
+        Ok(server) => server,
+        Err(_) => {
+            let postgres = POSTGRES
+                .get_or_init(|| async {
+                    Postgres::default()
+                        .with_container_name("waypoint-test-postgres")
+                        .with_reuse(ReuseDirective::Always)
+                        .start()
+                        .await
+                        .expect("the test postgres container")
+                })
+                .await;
+            format!("postgres://postgres:postgres@127.0.0.1:{}", postgres.get_host_port_ipv4(5432).await.unwrap())
+        }
+    };
     let name = format!("t{}", uuid_like());
     let admin = PgPool::connect(&format!("{server}/postgres")).await.unwrap();
     // The name is ours (digits and underscores), so it is safe to splice.
