@@ -30,8 +30,9 @@ const RETRY_MAX: Duration = Duration::from_secs(300);
 pub enum CallError {
     #[error("{0:?} is not connected")]
     NotConnected(String),
-    #[error("{0:?} is not reachable now")]
-    Unavailable(String),
+    /// Its link is not open: why, as far as the connection says (still opening, or what its service or capability last said).
+    #[error("{0:?} is not reachable now{1}")]
+    Unavailable(String, String),
     #[error("{0}")]
     Adapter(#[from] AdapterError),
 }
@@ -126,7 +127,21 @@ impl Links {
     ) -> Result<CallToolResult, CallError> {
         let shared =
             self.links.lock().unwrap().get(name).map(|l| l.shared.clone()).ok_or_else(|| CallError::NotConnected(name.to_owned()))?;
-        let session = shared.session.read().unwrap().clone().ok_or_else(|| CallError::Unavailable(name.to_owned()))?;
+        let Some(session) = shared.session.read().unwrap().clone() else {
+            // How it stands, so the one who called can tell opening from refused.
+            let stands: Option<(String, Option<String>)> = sqlx::query_as("SELECT status, last_error FROM connections WHERE name = $1")
+                .bind(name)
+                .fetch_optional(&self.db)
+                .await
+                .ok()
+                .flatten();
+            let why = match stands {
+                Some((status, Some(error))) => format!(" ({status}: {error})"),
+                Some((status, None)) => format!(" ({status})"),
+                None => String::new(),
+            };
+            return Err(CallError::Unavailable(name.to_owned(), why));
+        };
         Ok(session.call(tool, arguments, caller).await?)
     }
 }

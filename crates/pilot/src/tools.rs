@@ -75,21 +75,34 @@ pub async fn replace(db: &Db, connection: &str, tools: Vec<Tool>) -> anyhow::Res
 
 /// Every tool agents may use now: switched on, of a connection whose service is reachable. Named as the service names them.
 pub async fn offered(db: &Db) -> sqlx::Result<Vec<(String, Tool)>> {
+    offered_of(db, &[Status::Available]).await
+}
+
+/// The same for while this device sleeps: one still opening counts with the tools it last read, as it will offer them once open.
+/// Said while just woken, for a moment, it would otherwise leave Tower listing this device without them until it next linked.
+/// One that is unavailable or failed is left out, as now.
+async fn offered_while_asleep(db: &Db) -> sqlx::Result<Vec<(String, Tool)>> {
+    offered_of(db, &[Status::Available, Status::Connecting]).await
+}
+
+async fn offered_of(db: &Db, standing: &[Status]) -> sqlx::Result<Vec<(String, Tool)>> {
+    let standing: Vec<&str> = standing.iter().map(|s| s.as_str()).collect();
     let rows: Vec<(String, SqlJson<Tool>)> = sqlx::query_as(
         "SELECT t.connection, t.definition FROM tools t JOIN connections c ON c.name = t.connection
-         WHERE t.enabled AND c.enabled AND c.status = $1 ORDER BY t.connection, t.name",
+         WHERE t.enabled AND c.enabled AND c.status IN (SELECT value FROM json_each($1)) ORDER BY t.connection, t.name",
     )
-    .bind(Status::Available.as_str())
+    .bind(SqlJson(&standing))
     .fetch_all(db)
     .await?;
     Ok(rows.into_iter().map(|(c, t)| (c, t.0)).collect())
 }
 
-/// The offered tools the rules let `agent` use, each with its connection.
-async fn allowed(state: &AppState, agent: Option<&str>) -> anyhow::Result<Vec<(String, Tool)>> {
+/// The offered tools the rules let `agent` use, each with its connection: as they stand now, or for while this device sleeps.
+async fn allowed(state: &AppState, agent: Option<&str>, asleep: bool) -> anyhow::Result<Vec<(String, Tool)>> {
     let rules = state.policy.rules(&state.db).await?;
     let mut allowed = Vec::new();
-    for (connection, tool) in offered(&state.db).await? {
+    let offered = if asleep { offered_while_asleep(&state.db).await? } else { offered(&state.db).await? };
+    for (connection, tool) in offered {
         if policy::allows(&rules, agent, &connection, &tool.name)? {
             allowed.push((connection, tool));
         }
@@ -102,20 +115,20 @@ pub async fn offers(state: &AppState) -> anyhow::Result<Offers> {
     let named: Vec<String> = sqlx::query_scalar("SELECT DISTINCT agent FROM rules WHERE agent <> '*'").fetch_all(&state.db).await?;
     let mut agents = BTreeMap::new();
     for agent in named {
-        let tools = offered_to(state, Some(&agent)).await?;
+        let tools = offered_to(state, Some(&agent), true).await?;
         agents.insert(agent, tools);
     }
     // No agent has an empty id, so only the rules for any agent apply to it.
-    Ok(Offers { person: offered_to(state, None).await?, anyone: offered_to(state, Some("")).await?, agents })
+    Ok(Offers { person: offered_to(state, None, true).await?, anyone: offered_to(state, Some(""), true).await?, agents })
 }
 
 /// The tools the agent in `headers` may use, named `<connection>__<tool>`.
 pub async fn offered_named(state: &AppState, headers: &HeaderMap) -> anyhow::Result<Vec<Tool>> {
-    offered_to(state, named(headers, AGENT_HEADER)).await
+    offered_to(state, named(headers, AGENT_HEADER), false).await
 }
 
-async fn offered_to(state: &AppState, agent: Option<&str>) -> anyhow::Result<Vec<Tool>> {
-    Ok(allowed(state, agent)
+async fn offered_to(state: &AppState, agent: Option<&str>, asleep: bool) -> anyhow::Result<Vec<Tool>> {
+    Ok(allowed(state, agent, asleep)
         .await?
         .into_iter()
         .filter_map(|(connection, mut tool)| {
@@ -228,7 +241,7 @@ enum Detail {
 /// `GET /api/tools`: every tool for the person, switched off ones too; for an agent, those it may use.
 pub async fn list(State(state): State<AppState>, headers: HeaderMap, Query(query): Query<ListQuery>) -> ApiResult<Json<Value>> {
     let offered: Option<HashSet<(String, String)>> = match named(&headers, AGENT_HEADER) {
-        Some(agent) => Some(allowed(&state, Some(agent)).await?.into_iter().map(|(c, t)| (c, t.name.into_owned())).collect()),
+        Some(agent) => Some(allowed(&state, Some(agent), false).await?.into_iter().map(|(c, t)| (c, t.name.into_owned())).collect()),
         None => None,
     };
     let rows: Vec<(String, SqlJson<Tool>, String, bool)> = sqlx::query_as(
@@ -314,5 +327,29 @@ mod tests {
         assert!(replace(&db, "broker", vec![tool("b", "two")]).await.unwrap(), "a tool gone");
         sqlx::query("UPDATE connections SET status = 'failed' WHERE name = 'broker'").execute(&db).await.unwrap();
         assert!(replace(&db, "broker", vec![tool("b", "two")]).await.unwrap(), "available again");
+    }
+
+    /// Told while it opens, as a link that lasts a moment is, what a device offers while it sleeps keeps what it read before.
+    #[tokio::test]
+    async fn a_connection_still_opening_is_offered_while_asleep_with_what_it_last_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::store::open(&dir.path().join("pilot.db")).await.unwrap();
+        for name in ["open", "opening", "refused"] {
+            sqlx::query("INSERT INTO connections (name, url, auth, secrets) VALUES ($1, 'http://x', '{}', x'')")
+                .bind(name)
+                .execute(&db)
+                .await
+                .unwrap();
+            replace(&db, name, vec![tool("t", "one")]).await.unwrap();
+        }
+        sqlx::query("UPDATE connections SET status = 'connecting' WHERE name = 'opening'").execute(&db).await.unwrap();
+        sqlx::query("UPDATE connections SET status = 'unavailable' WHERE name = 'refused'").execute(&db).await.unwrap();
+        let of = |listed: Vec<(String, Tool)>| listed.into_iter().map(|(c, _)| c).collect::<Vec<_>>();
+        assert_eq!(of(offered(&db).await.unwrap()), ["open"], "now: only what is open");
+        assert_eq!(
+            of(offered_while_asleep(&db).await.unwrap()),
+            ["open", "opening"],
+            "asleep: and what is opening, never what was refused"
+        );
     }
 }
