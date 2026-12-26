@@ -76,8 +76,21 @@ pub enum Linked {
 pub fn spawn(state: AppState, router: Router, client: reqwest::Client, device: Device, tower: String) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut retry = RETRY_MIN;
+        // What sessions say, for as long as this device runs: a session outlives its link (ADR 0007 decision 3), so what it says while
+        // the link is down, its end included, waits and goes out on the next.
+        let (say, mut saying) = tokio::sync::mpsc::unbounded_channel::<Up>();
+        let mut unsent = None;
         loop {
-            let ended = session(&state, &router, &client, &device, &tower, &mut retry).await;
+            let ended = session(
+                &state,
+                &router,
+                &client,
+                &device,
+                &tower,
+                &mut retry,
+                Said { say: &say, saying: &mut saying, unsent: &mut unsent },
+            )
+            .await;
             let ended = ended.unwrap_err();
             let why = format!("{ended:#}");
             tracing::warn!(error = why, retry_in = ?retry, "link to Tower down");
@@ -97,6 +110,13 @@ pub fn spawn(state: AppState, router: Router, client: reqwest::Client, device: D
     })
 }
 
+/// What this device's sessions say, kept across links: where they say it, what waits to go out, and one a link dropped while sending it.
+struct Said<'a> {
+    say: &'a crate::sessions::Say,
+    saying: &'a mut tokio::sync::mpsc::UnboundedReceiver<Up>,
+    unsent: &'a mut Option<Up>,
+}
+
 /// One link, from dialing until it fails. Returns only with why it ended.
 async fn session(
     state: &AppState,
@@ -105,6 +125,7 @@ async fn session(
     device: &Device,
     tower: &str,
     retry: &mut Duration,
+    said: Said<'_>,
 ) -> anyhow::Result<()> {
     let known: Option<Vec<u8>> =
         sqlx::query_scalar("SELECT fingerprint FROM towers WHERE url = $1").bind(tower).fetch_optional(&state.db).await?;
@@ -156,7 +177,7 @@ async fn session(
             .await?;
         tracing::info!(device = device.id, "linked to Tower");
         state.signals.linked.send_replace(Linked::Yes);
-        talk(state, &mut frames, device.wake.is_some()).await
+        talk(state, &mut frames, device.wake.is_some(), said).await
     };
     tokio::pin!(talk);
     let ended = tokio::select! {
@@ -167,8 +188,7 @@ async fn session(
             Err(_) => ended,
         },
     };
-    // A session has nobody to say to once the link is gone.
-    state.sessions.stop().await;
+    // Its sessions go on: they end when they are done, stopped or out of time, not with a link (ADR 0007 decision 3).
     ended
 }
 
@@ -188,9 +208,19 @@ async fn declaration(db: &Db) -> sqlx::Result<Declaration> {
 }
 
 /// The control stream after the welcome: declarations, changes, the outbox, and what is followed (ADR 0006).
-async fn talk(state: &AppState, frames: &mut Frames, sleeps: bool) -> anyhow::Result<()> {
-    // A session says its words through here, so they go out on the same stream the link reads frames from.
-    let (say, mut saying) = tokio::sync::mpsc::unbounded_channel::<Up>();
+async fn talk(state: &AppState, frames: &mut Frames, sleeps: bool, Said { say, saying, unsent }: Said<'_>) -> anyhow::Result<()> {
+    // Sessions say their words through `say`, so they go out on the same stream the link reads frames from. One that a link dropped while
+    // it was being sent goes first, so nothing a session said is lost or out of order.
+    if let Some(up) = unsent.take()
+        && let Err(e) = frames.send(&up).await
+    {
+        *unsent = Some(up);
+        return Err(e);
+    }
+    // And how each session that ended lately ended, again: a link that dropped may have lost it after it was sent (ADR 0007 decision 3).
+    for end in state.sessions.endings() {
+        frames.send(&end).await?;
+    }
     let mut declared = declaration(&state.db).await?;
     frames.send(&Up::Declare(declared.clone())).await?;
     if sleeps {
@@ -222,7 +252,12 @@ async fn talk(state: &AppState, frames: &mut Frames, sleeps: bool) -> anyhow::Re
             }
             () = state.signals.outbox.notified(), if in_flight.is_none() => {}
             () = tokio::time::sleep(OUTBOX_POLL), if in_flight.is_none() => {}
-            Some(up) = saying.recv() => frames.send(&up).await?,
+            Some(up) = saying.recv() => {
+                if let Err(e) = frames.send(&up).await {
+                    *unsent = Some(up);
+                    return Err(e);
+                }
+            }
             down = frames.next::<Down>() => match down? {
                 Down::Committed { batch } if in_flight.as_ref().is_some_and(|(b, _)| *b == batch) => {
                     let (_, ids) = in_flight.take().expect("checked");

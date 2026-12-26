@@ -534,6 +534,50 @@ async fn an_agent_uses_every_device_through_hub_mcp() {
     assert_eq!(names(agent.tools().await.unwrap()), ["broker__headers", "follow", "progress"]);
 }
 
+/// A session lives as long as it was accepted for, not as long as a link (ADR 0007 decision 3): an ask offered again on a new link is the
+/// same ask, and what the device says while its link is down reaches the agent once it links again.
+#[tokio::test]
+async fn a_session_outlives_its_link() {
+    let (pilot, tower, base, _engine, _link) = linked_broker().await;
+    let headers = HashMap::from([(HeaderName::from_static(CALLER_HEADER), HeaderValue::from_static("user_7"))]);
+    let agent = Upstream::connect(&format!("{base}/hub/mcp"), headers).await.unwrap();
+    let args = |value: Value| value.as_object().unwrap().clone();
+    let started = agent.call("follow", Some(args(json!({ "tool": "broker__headers", "seconds": 60 })))).await.unwrap();
+    let text = started.content[0].as_text().unwrap().text.clone();
+    let id = text.split("(session ").nth(1).and_then(|rest| rest.split(')').next()).expect(&text).to_owned();
+    pilot.until("/api/sessions", |v| v["ask"]["id"] == id.as_str()).await;
+    let relinked = async || {
+        tower.devices.remove("pi").await; // as a network that drops it: the device dials again by itself
+        eventually("it links again", async || tower.devices.linked().contains(&"pi".to_owned())).await;
+    };
+
+    // The link drops before the person answers. Tower offers the ask again on the next; it is the same ask, still waiting.
+    relinked().await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let (_, waiting) = pilot.send(Method::GET, "/api/sessions", None).await;
+    assert_eq!(waiting["ask"]["id"], id.as_str(), "{waiting}");
+    pilot.send(Method::POST, "/api/sessions/accept", None).await;
+    let first = agent.call("follow", Some(args(json!({ "session": id, "after": 0 })))).await.unwrap();
+    assert!(first.content[0].as_text().unwrap().text.contains("after 1"), "{first:?}");
+
+    // The link drops while it runs, and the person stops it before the device links again: Tower hears it once it does.
+    tower.devices.remove("pi").await;
+    pilot.send(Method::POST, "/api/sessions/stop", None).await;
+    eventually("it links again", async || tower.devices.linked().contains(&"pi".to_owned())).await;
+    let ended = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let heard = agent.call("follow", Some(args(json!({ "session": id, "after": 1 })))).await.unwrap();
+            let text = heard.content[0].as_text().unwrap().text.clone();
+            if text.contains("Ended") {
+                return text;
+            }
+        }
+    })
+    .await
+    .expect("the agent hears it ended");
+    assert!(ended.contains("Ended: stopped"), "{ended}");
+}
+
 /// Tower keeps its sessions (ADR 0007 decision 6): what was asked, that the person accepted, how it ended, and nothing that passed through
 /// it; one that restarts holds those still open, and ends those whose time ran out meanwhile.
 #[tokio::test]
@@ -590,6 +634,16 @@ async fn tower_keeps_its_sessions_and_a_tower_that_restarts_holds_them() {
     assert_eq!(later.devices.open_on("pi"), None);
     let ended: Option<String> = sqlx::query_scalar("SELECT ended FROM sessions WHERE id = 'old'").fetch_one(&tower.db).await.unwrap();
     assert_eq!(ended.as_deref(), Some(tower_hub::kept::RAN_OUT));
+
+    // While Tower runs too: one whose time ran out, that no device said ended, is ended, and whoever waits on it hears why.
+    sqlx::query("INSERT INTO sessions (id, device, owner, mode, seconds, asked_at) VALUES ('stale', 'pi', 'user_7', 'follow', 5, now() - interval '1 minute')")
+        .execute(&tower.db)
+        .await
+        .unwrap();
+    later.devices.restore(tower_hub::kept::Open { id: "stale".into(), device: "pi".into(), owner: "user_7".into(), ask: None });
+    later.end_ran_out().await.unwrap();
+    let heard = later.devices.followed("stale", "user_7", 0, Duration::from_millis(50)).await;
+    assert_eq!(heard, tower_hub::devices::Heard::Ended { why: tower_hub::kept::RAN_OUT.into(), text: String::new() });
 
     // One at a time on a device: asking another ends the record of the one it takes the place of.
     let first = agent.call("follow", Some(args(json!({ "tool": "broker__headers", "seconds": 30 })))).await.unwrap();

@@ -43,6 +43,14 @@ pub struct Tower {
 
 impl Tower {
     /// Holds the devices that can be woken, as they were when Tower last ran.
+    /// Ends the sessions whose time ran out and whose device did not say so, as `kept::ran_out` finds them. Run now and then.
+    pub async fn end_ran_out(&self) -> sqlx::Result<()> {
+        for id in kept::ran_out(&self.db).await? {
+            self.devices.end(&id, kept::RAN_OUT);
+        }
+        Ok(())
+    }
+
     pub async fn remember(&self) -> sqlx::Result<()> {
         for (id, wake, declared, offers) in records::sleeping(&self.db).await? {
             self.devices.asleep(id, wake, declared, offers);

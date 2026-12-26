@@ -64,19 +64,25 @@ pub struct Open {
     pub ask: Option<Down>,
 }
 
-/// What a session's end says when it ran out of the time it was asked for while Tower was not running.
-pub const RAN_OUT: &str = "its time ran out while Tower restarted";
+/// What a session's end says when the time it was asked for ran out and its device did not say it ended: a device that is gone cannot.
+pub const RAN_OUT: &str = "its time ran out";
 
-/// The sessions open now. Those whose time ran out meanwhile, by the seconds they were asked for, are ended first: nothing lasts longer than
-/// it was asked for, an ask not answered included.
-pub async fn open(db: &PgPool) -> sqlx::Result<Vec<Open>> {
-    sqlx::query(
+/// Ends the sessions whose time ran out, by the seconds they were asked for, and gives their ids: nothing lasts longer than it was asked
+/// for, an ask not answered included. Tower carries the device's own limit; it does not set one (ADR 0007 decision 1).
+pub async fn ran_out(db: &PgPool) -> sqlx::Result<Vec<String>> {
+    sqlx::query_scalar(
         "UPDATE sessions SET ended_at = now(), ended = $1, ask = NULL
-         WHERE ended_at IS NULL AND coalesce(accepted_at, asked_at) + make_interval(secs => seconds) < now()",
+         WHERE ended_at IS NULL AND coalesce(accepted_at, asked_at) + make_interval(secs => seconds) < now()
+         RETURNING id",
     )
     .bind(RAN_OUT)
-    .execute(db)
-    .await?;
+    .fetch_all(db)
+    .await
+}
+
+/// The sessions open now, those whose time ran out meanwhile ended first.
+pub async fn open(db: &PgPool) -> sqlx::Result<Vec<Open>> {
+    ran_out(db).await?;
     let rows: Vec<(String, String, String, Option<Json<Down>>)> =
         sqlx::query_as("SELECT id, device, owner, ask FROM sessions WHERE ended_at IS NULL ORDER BY asked_at").fetch_all(db).await?;
     Ok(rows.into_iter().map(|(id, device, owner, ask)| Open { id, device, owner, ask: ask.map(|a| a.0) }).collect())

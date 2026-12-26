@@ -97,6 +97,9 @@ pub struct Sessions {
     said: Mutex<std::collections::HashMap<String, Updates>>,
     /// Fires whenever a session or ask began, changed or ended.
     changed: broadcast::Sender<()>,
+    /// The sessions that ended lately, as they were said to have: said again on each link that connects (`endings`), as a link that drops
+    /// may have lost the first saying. Kept as long as the session could still have run; after that Tower ends it by its time itself.
+    ended: std::sync::Mutex<std::collections::HashMap<String, (Up, tokio::time::Instant)>>,
 }
 
 struct Running {
@@ -153,6 +156,7 @@ impl Default for Sessions {
             pending: Mutex::new(None),
             said: Mutex::new(std::collections::HashMap::new()),
             changed,
+            ended: std::sync::Mutex::default(),
         }
     }
 }
@@ -222,6 +226,43 @@ impl Sessions {
             let _ = ask.decide.send(false).await;
         }
         self.changed.send(()).ok();
+    }
+
+    /// Says that a session ended and why, and keeps it to say again on each link that connects, for `keep` (ADR 0007 decision 3).
+    pub fn say_end(&self, say: &Say, id: String, seq: u64, why: String, keep: Duration) {
+        let end = Up::Follow { id: id.clone(), state: FollowState::Ended, seq, text: Some(why) };
+        let mut ended = self.ended.lock().unwrap();
+        let now = tokio::time::Instant::now();
+        ended.retain(|_, (_, until)| *until > now);
+        ended.insert(id, (end.clone(), now + keep.max(KEPT)));
+        drop(ended);
+        let _ = say.send(end);
+    }
+
+    /// How the sessions that ended lately ended, to say again on a link that has just connected. Tower takes a session's end once, so
+    /// saying it again changes nothing there, and makes sure one a dropped link lost is heard.
+    pub fn endings(&self) -> Vec<Up> {
+        let now = tokio::time::Instant::now();
+        let mut ended = self.ended.lock().unwrap();
+        ended.retain(|_, (_, until)| *until > now);
+        ended.values().map(|(end, _)| end.clone()).collect()
+    }
+
+    /// Holds an ask for the person, unless it is one this device has already: Tower offers an ask to each link that connects until it hears
+    /// the answer, and a session outlives its link (ADR 0007), so the same ask may come again while it waits for the person or after it was
+    /// accepted. That is not a new ask, and must not replace the one held, nor ask again for one running. False: it was already here.
+    async fn hold(&self, ask: Pending) -> bool {
+        {
+            let already = self.running.lock().await.as_ref().is_some_and(|now| now.id == ask.id)
+                || self.progress.lock().await.as_ref().is_some_and(|now| now.id == ask.id);
+            let mut pending = self.pending.lock().await;
+            if already || pending.as_ref().is_some_and(|held| held.id == ask.id) {
+                return false;
+            }
+            *pending = Some(ask);
+        }
+        self.changed.send(()).ok();
+        true
     }
 
     /// The person accepts the ask waiting for them, so its session runs.
@@ -318,7 +359,7 @@ impl Sessions {
             }
         };
         self.changed.send(()).ok();
-        let _ = say.send(Up::Follow { id: now.id.clone(), state: FollowState::Ended, seq, text: Some(why) });
+        self.say_end(&say, now.id.clone(), seq, why, Duration::from_secs(seconds.into()));
         let mut held = self.running.lock().await;
         if held.as_ref().is_some_and(|last| last.id == now.id) {
             *held = None;
@@ -338,16 +379,13 @@ impl Sessions {
 /// Accepting runs it; declining, or no answer within `ASK_TIMEOUT`, ends it with a reason. One ask at a time: a second replaces the first.
 pub async fn ask(state: AppState, id: String, request: FollowRequest, say: Say) {
     let Ok(tool) = ToolName::parse(&request.tool) else {
-        let _ = say.send(Up::Follow { id, state: FollowState::Ended, seq: 0, text: Some("that is not a tool of this device".to_owned()) });
+        state.sessions.say_end(&say, id, 0, "that is not a tool of this device".to_owned(), KEPT);
         return;
     };
     let sessions = state.sessions.clone();
     let detail = state.links.about(&tool.connection, &tool.tool, request.arguments.as_ref().and_then(Value::as_object));
     let (decide, mut waiting) = mpsc::channel(1);
-    // shortcut: Tower re-sends an unanswered ask to every link, so if this pilot's own link flaps while an ask is
-    // waiting, the re-send replaces the live ask and ends it as if unanswered. Add an "already waiting" guard here
-    // (and in `progress`) if a device with a flaky link ever hits it.
-    *sessions.pending.lock().await = Some(Pending {
+    let ask = Pending {
         id: id.clone(),
         mode: AskMode::Follow,
         tool: tool.to_string(),
@@ -355,8 +393,10 @@ pub async fn ask(state: AppState, id: String, request: FollowRequest, say: Say) 
         seconds: request.seconds,
         agent: request.agent.clone(),
         decide,
-    });
-    sessions.changed.send(()).ok();
+    };
+    if !sessions.hold(ask).await {
+        return;
+    }
 
     // Wait for the person's answer, up to ASK_TIMEOUT. A dropped sender means a later ask replaced this one.
     let decision = tokio::time::timeout(ASK_TIMEOUT, waiting.recv()).await.unwrap_or(None);
@@ -373,10 +413,10 @@ pub async fn ask(state: AppState, id: String, request: FollowRequest, say: Say) 
             let _ = run(state, id, request, say).await;
         }
         Some(false) => {
-            let _ = say.send(Up::Follow { id, state: FollowState::Ended, seq: 0, text: Some("the person said no".to_owned()) });
+            sessions.say_end(&say, id, 0, "the person said no".to_owned(), KEPT);
         }
         None => {
-            let _ = say.send(Up::Follow { id, state: FollowState::Ended, seq: 0, text: Some("the person did not answer".to_owned()) });
+            sessions.say_end(&say, id, 0, "the person did not answer".to_owned(), KEPT);
         }
     }
 }
@@ -388,9 +428,10 @@ pub async fn progress(state: AppState, id: String, seconds: u32, agent: Option<S
     let seconds = seconds.clamp(MIN_SECONDS, MAX_SECONDS);
     let sessions = state.sessions.clone();
     let (decide, mut waiting) = mpsc::channel(1);
-    *sessions.pending.lock().await =
-        Some(Pending { id: id.clone(), mode: AskMode::Progress, tool: String::new(), detail: None, seconds, agent, decide });
-    sessions.changed.send(()).ok();
+    if !sessions.hold(Pending { id: id.clone(), mode: AskMode::Progress, tool: String::new(), detail: None, seconds, agent, decide }).await
+    {
+        return;
+    }
 
     // Wait for the person's answer, up to ASK_TIMEOUT. A dropped sender means a later ask replaced this one.
     let decision = tokio::time::timeout(ASK_TIMEOUT, waiting.recv()).await.unwrap_or(None);
@@ -405,10 +446,10 @@ pub async fn progress(state: AppState, id: String, seconds: u32, agent: Option<S
     match decision {
         Some(true) => show(sessions, id, seconds, say).await,
         Some(false) => {
-            let _ = say.send(Up::Follow { id, state: FollowState::Ended, seq: 0, text: Some("the person said no".to_owned()) });
+            sessions.say_end(&say, id, 0, "the person said no".to_owned(), KEPT);
         }
         None => {
-            let _ = say.send(Up::Follow { id, state: FollowState::Ended, seq: 0, text: Some("the person did not answer".to_owned()) });
+            sessions.say_end(&say, id, 0, "the person did not answer".to_owned(), KEPT);
         }
     }
 }
@@ -469,7 +510,7 @@ async fn show(sessions: Arc<Sessions>, id: String, seconds: u32, say: Say) {
     }
     sessions.changed.send(()).ok();
     if let Some(why) = why.filter(|why| !why.is_empty()) {
-        let _ = say.send(Up::Follow { id, state: FollowState::Ended, seq: 0, text: Some(why) });
+        sessions.say_end(&say, id, 0, why, Duration::from_secs(seconds.into()));
     }
 }
 
@@ -484,7 +525,7 @@ pub async fn word(state: &AppState, id: &str, text: Option<String>) {
 /// Runs one session Tower asked of this device (ADR 0006): it says what it follows on every change of it, and why it ended.
 pub async fn run(state: AppState, id: String, request: FollowRequest, say: Say) {
     let Ok(tool) = ToolName::parse(&request.tool) else {
-        let _ = say.send(Up::Follow { id, state: FollowState::Ended, seq: 0, text: Some("that is not a tool of this device".to_owned()) });
+        state.sessions.say_end(&say, id, 0, "that is not a tool of this device".to_owned(), KEPT);
         return;
     };
     let arguments = request.arguments.as_ref().and_then(Value::as_object).cloned();

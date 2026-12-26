@@ -43,6 +43,17 @@ async fn main() -> anyhow::Result<()> {
         }
         None => tracing::warn!("no caller identity: whoever reaches Tower is served"),
     }
+    // A session ends when its time is up, also when its device is gone and cannot say so (ADR 0007 decision 3).
+    let sweeping = tower.clone();
+    tokio::spawn(async move {
+        let mut every = tokio::time::interval(Duration::from_secs(30));
+        loop {
+            every.tick().await;
+            if let Err(e) = sweeping.end_ran_out().await {
+                tracing::error!(error = %e, "ending the sessions whose time ran out");
+            }
+        }
+    });
     let days = config.event_retention_days;
     tokio::spawn(async move {
         let mut daily = tokio::time::interval(Duration::from_secs(24 * 60 * 60));
