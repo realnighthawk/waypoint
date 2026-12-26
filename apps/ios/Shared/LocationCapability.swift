@@ -32,7 +32,10 @@ final class LocationCapability: OnDevice {
 
     func run(_ tool: String, _ input: Data) async throws -> any Encodable {
         guard tool == "current_location" else { throw failed("no tool named \(tool)") }
-        let found = try await Fix.now()
+        // While a session is following location, the tracker keeps the latest fix and reading it is instant, so the session
+        // can say where the phone is as often as it changes. On its own, a call asks once.
+        let found: CLLocation
+        if let latest = await LocationTracking.shared.latest { found = latest } else { found = try await Fix.now() }
         return Place(
             latitude: found.coordinate.latitude, longitude: found.coordinate.longitude, accuracyMeters: found.horizontalAccuracy.rounded(),
             measuredAt: found.timestamp, address: await address(of: found))
@@ -47,6 +50,44 @@ final class LocationCapability: OnDevice {
             return await group.next() ?? nil
         }
     }
+}
+
+/// Keeps location flowing for a session the person accepted (ADR 0006). With the location background mode, iOS keeps this app alive
+/// while it is locked to deliver these, so a following session can keep saying where the phone is. It runs only while such a
+/// session runs, and iOS shows its own indicator the whole time, so "location is flowing" is never silent.
+@MainActor
+final class LocationTracking: NSObject, @preconcurrency CLLocationManagerDelegate {
+    static let shared = LocationTracking()
+
+    private let manager = CLLocationManager()
+    private(set) var latest: CLLocation?
+    private(set) var running = false
+
+    private override init() {
+        super.init()
+        manager.delegate = self
+        manager.desiredAccuracy = kCLLocationAccuracyHundredMeters
+    }
+
+    /// Starts keeping location flowing, for a session the person accepted. Flowing in the background needs Always, which the
+    /// location capability is only offered with; without it, this still flows while the app is open.
+    func begin() {
+        guard !running else { return }
+        manager.allowsBackgroundLocationUpdates = manager.authorizationStatus == .authorizedAlways
+        manager.showsBackgroundLocationIndicator = true
+        manager.startUpdatingLocation()
+        running = true
+    }
+
+    /// Stops: the session ended, or the person stopped it. The cached fix goes too, so a call asked after this asks fresh.
+    func end() {
+        guard running else { return }
+        manager.stopUpdatingLocation()
+        running = false
+        latest = nil
+    }
+
+    func locationManager(_: CLLocationManager, didUpdateLocations found: [CLLocation]) { latest = found.last }
 }
 
 /// One reading.
