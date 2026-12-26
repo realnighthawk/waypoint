@@ -1,0 +1,435 @@
+//! A session a device follows for someone (ADR 0006): one at a time, for a bounded time, ended by the person's Stop. The device reads what it
+//! follows on every change of it and says when it changed; Tower holds what it last said, so an agent waits for the next word instead of asking
+//! again and again.
+
+use std::{future::Future, sync::Arc, time::Duration};
+
+use axum::{Json, extract::State, http::StatusCode};
+use common::{
+    contract::ToolName,
+    link::{FollowRequest, FollowState, Following, Up},
+};
+use serde_json::{Value, json};
+use tokio::sync::{Mutex, broadcast, mpsc};
+
+/// Says a word of a session to Tower, on the link's own control stream.
+pub type Say = mpsc::UnboundedSender<Up>;
+
+/// What a session's reading gives back.
+type BoxFuture<'a, T> = std::pin::Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+use crate::{
+    api::{ApiResult, AppState},
+    tools,
+};
+
+/// How long a session may run at most, whatever was asked.
+pub const MAX_SECONDS: u32 = 3600;
+/// The least it may run for.
+pub const MIN_SECONDS: u32 = 5;
+/// What one update says at most.
+const TEXT_LIMIT: usize = 4000;
+/// How long a session's last words are kept after it ends, for a reader that arrives as it does.
+const KEPT: Duration = Duration::from_secs(60);
+/// How often what is followed is read again.
+const POLL: Duration = Duration::from_millis(500);
+
+#[derive(Debug, thiserror::Error)]
+pub enum SessionError {
+    #[error("{0} is not available")]
+    Unavailable(String),
+}
+
+/// A session running now, for the app to show.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Session {
+    pub id: String,
+    pub tool: String,
+    /// What it was asked for, in words for the log. Never what was typed.
+    pub detail: Option<String>,
+    pub seconds: u32,
+}
+
+/// What a session has said since it began.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Updates {
+    /// Its number, from 1; `0` is the session itself beginning or ending.
+    pub seq: u64,
+    /// The last word, in words for the agent to read.
+    pub text: String,
+    /// Whether it has ended, and why.
+    pub ended: Option<String>,
+}
+
+/// One device's sessions: the one running now, and what each of them last said.
+pub struct Sessions {
+    /// The session running now, if any.
+    running: Mutex<Option<Arc<Running>>>,
+    /// Every session's words by its id.
+    said: Mutex<std::collections::HashMap<String, Updates>>,
+    /// Fires whenever a session began, changed or ended.
+    changed: broadcast::Sender<()>,
+}
+
+struct Running {
+    id: String,
+    tool: String,
+    detail: Option<String>,
+    seconds: u32,
+    /// Ends it; the person's Stop ends it too.
+    stop: mpsc::Sender<()>,
+}
+
+impl Default for Sessions {
+    fn default() -> Self {
+        let (changed, _) = broadcast::channel(16);
+        Self { running: Mutex::new(None), said: Mutex::new(std::collections::HashMap::new()), changed }
+    }
+}
+
+impl Sessions {
+    /// Hears every session that begins, changes or ends.
+    pub fn subscribe(&self) -> broadcast::Receiver<()> {
+        self.changed.subscribe()
+    }
+
+    /// What it is following now.
+    pub async fn running(&self) -> Option<Session> {
+        self.running.lock().await.as_ref().map(|now| Session {
+            id: now.id.clone(),
+            tool: now.tool.clone(),
+            detail: now.detail.clone(),
+            seconds: now.seconds,
+        })
+    }
+
+    /// What a session has said since it began, whether it runs or ended lately.
+    pub async fn updates(&self, id: &str) -> Option<Updates> {
+        self.said.lock().await.get(id).cloned()
+    }
+
+    /// How a session stands now, for Tower to tell an agent that waits on it.
+    pub async fn state(&self, id: &str) -> (FollowState, Updates) {
+        match self.updates(id).await {
+            Some(said) if said.ended.is_some() => (FollowState::Ended, said),
+            Some(said) => (if said.seq == 0 { FollowState::Started } else { FollowState::Changed }, said),
+            None => (FollowState::Ended, Updates { ended: Some("there is no such session".to_owned()), ..Default::default() }),
+        }
+    }
+
+    /// What it is following, for the Hub to show.
+    pub async fn following(&self) -> Option<Following> {
+        self.running().await.map(|now| Following { id: now.id, tool: now.tool, seconds: now.seconds })
+    }
+
+    /// Ends what is being followed now, if anything.
+    pub async fn stop(self: &Arc<Self>) {
+        let now = self.running.lock().await.take();
+        if let Some(now) = now {
+            let _ = now.stop.try_send(());
+        }
+        self.changed.send(()).ok();
+    }
+
+    /// Runs `work` as a session of at most `seconds`, saying its first word, every change after it, and why it ended. One runs at a time:
+    /// asking another ends this one first, and the person is told on the device.
+    pub async fn run(
+        self: Arc<Self>,
+        state: AppState,
+        id: String,
+        request: FollowRequest,
+        say: Say,
+        work: impl Fn() -> BoxFuture<'static, Result<String, String>> + Send + Sync,
+    ) -> Result<(), SessionError> {
+        let seconds = request.seconds.clamp(MIN_SECONDS, MAX_SECONDS);
+        let name = ToolName::parse(&request.tool).map_err(|e| SessionError::Unavailable(e.to_string()))?;
+        let arguments = request.arguments.as_ref().and_then(Value::as_object).cloned();
+        let detail = state.links.about(&name.connection, &name.tool, arguments.as_ref());
+        let (stop, mut stopped) = mpsc::channel(1);
+        let now = Arc::new(Running { id, tool: name.to_string(), detail, seconds, stop });
+        {
+            let mut held = self.running.lock().await;
+            if let Some(last) = held.take() {
+                // One at a time. The person is told on the device that this one ended for another.
+                let _ = last.stop.send(()).await;
+            }
+            *held = Some(now.clone());
+        }
+        self.said.lock().await.insert(now.id.clone(), Updates::default());
+        let _ = say.send(Up::Follow { id: now.id.clone(), state: FollowState::Started, seq: 0, text: None });
+        self.changed.send(()).ok();
+
+        // One deadline for the whole session: changing words do not start the time over.
+        let deadline = tokio::time::sleep(Duration::from_secs(seconds.into()));
+        tokio::pin!(deadline);
+        let words = async {
+            let mut said = 0u64;
+            let mut last = String::new();
+            loop {
+                tokio::select! {
+                    heard = stopped.recv() => match heard {
+                        Some(()) => return "stopped".to_owned(),
+                        // The sender went with the session ending: nothing more to say.
+                        None => return String::new(),
+                    },
+                    () = &mut deadline => return format!("it ran for {seconds} seconds"),
+                    word = (work)() => match word {
+                        Ok(text) if text.chars().count() > TEXT_LIMIT => {
+                            return format!("what it had to say was longer than {TEXT_LIMIT} characters");
+                        }
+                        // Said only when there is something new: the first word, and each change after it.
+                        Ok(text) if said == 0 || text != last => {
+                            (last, said) = (text.clone(), said + 1);
+                            self.said.lock().await.insert(now.id.clone(), Updates { seq: said, text: text.clone(), ended: None });
+                            let _ = say.send(Up::Follow {
+                                id: now.id.clone(),
+                                state: FollowState::Changed,
+                                seq: said,
+                                text: Some(text),
+                            });
+                            self.changed.send(()).ok();
+                        }
+                        // Nothing new: wait before reading again, or an answer that comes at once would be read over and over.
+                        Ok(_) => tokio::time::sleep(POLL).await,
+                        Err(why) => return why,
+                    },
+                }
+            }
+        };
+        let why = state.activity.until_stopped(words).await.unwrap_or_else(|| "this device was stopped".to_owned());
+        let seq = {
+            let mut held = self.said.lock().await;
+            match held.get_mut(&now.id) {
+                Some(said) => {
+                    said.seq += 1;
+                    said.text = why.clone();
+                    said.ended = Some(why.clone());
+                    said.seq
+                }
+                None => 0,
+            }
+        };
+        self.changed.send(()).ok();
+        let _ = say.send(Up::Follow { id: now.id.clone(), state: FollowState::Ended, seq, text: Some(why) });
+        let mut held = self.running.lock().await;
+        if held.as_ref().is_some_and(|last| last.id == now.id) {
+            *held = None;
+        }
+        drop(held);
+        // Its words are kept a little, for a reader that arrives as it ends.
+        let (kept, id) = (self.clone(), now.id.clone());
+        tokio::spawn(async move {
+            tokio::time::sleep(KEPT).await;
+            kept.said.lock().await.remove(&id);
+        });
+        Ok(())
+    }
+}
+
+/// Runs one session Tower asked of this device (ADR 0006): it says what it follows on every change of it, and why it ended.
+pub async fn run(state: AppState, id: String, request: FollowRequest, say: Say) {
+    let Ok(tool) = ToolName::parse(&request.tool) else {
+        let _ = say.send(Up::Follow { id, state: FollowState::Ended, seq: 0, text: Some("that is not a tool of this device".to_owned()) });
+        return;
+    };
+    let arguments = request.arguments.as_ref().and_then(Value::as_object).cloned();
+    let links = state.links.clone();
+    let db = state.db.clone();
+    let running = state.sessions.clone();
+    // Read what is followed again on every change of it, and say it when it changed.
+    let read = move || -> BoxFuture<'static, Result<String, String>> {
+        let (links, db, tool, arguments) = (links.clone(), db.clone(), tool.clone(), arguments.clone());
+        Box::pin(async move {
+            // Whether it is switched on is asked of the device each time: a switch changes what may be followed.
+            let on = tools::enabled(&db, &tool.connection, &tool.tool).await.map_err(|e| e.to_string())?;
+            if !on.unwrap_or(false) {
+                return Err(format!("{tool} is not available"));
+            }
+            let last = String::new();
+            loop {
+                match links.call(&tool.connection, &tool.tool, arguments.clone(), None).await {
+                    Ok(answer) => {
+                        let said: String =
+                            answer.content.iter().filter_map(|c| c.as_text()).map(|t| t.text.as_str()).collect::<Vec<_>>().join("\n");
+                        if said != last {
+                            return Ok(said);
+                        }
+                    }
+                    Err(e) => return Err(e.to_string()),
+                }
+                tokio::time::sleep(POLL).await;
+            }
+        })
+    };
+    let _ = running.run(state.clone(), id, request, say, read).await;
+}
+
+/// `GET /api/sessions`: what this device is following now, and what it has said of it. For the app to show.
+pub async fn list(State(state): State<AppState>) -> ApiResult<Json<Value>> {
+    let running = state.sessions.running().await;
+    Ok(Json(
+        json!({ "session": running.map(|now| json!({ "id": now.id, "tool": now.tool, "detail": now.detail, "seconds": now.seconds })) }),
+    ))
+}
+
+/// `POST /api/sessions/stop`: the person ends what is being followed.
+pub async fn stop(State(state): State<AppState>) -> ApiResult<StatusCode> {
+    state.sessions.stop().await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A Pilot with nothing connected, for a session to run on.
+    async fn state() -> AppState {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::store::open(&dir.path().join("pilot.db")).await.unwrap();
+        let sealer = crate::secrets::Sealer::from_base64("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=").unwrap();
+        let sign_in = Arc::new(crate::oauth::SignIn::new(db.clone(), sealer.clone(), None));
+        let options = crate::api::Options {
+            adapter: Arc::new(Nothing),
+            events_poll: Duration::from_secs(1),
+            icons: Arc::new(object_store::memory::InMemory::new()),
+        };
+        std::mem::forget(dir); // the database lives as long as the test
+        AppState::new(db, sealer, sign_in, options)
+    }
+
+    /// An adapter with nothing to open.
+    #[derive(Debug)]
+    struct Nothing;
+
+    #[async_trait::async_trait]
+    impl crate::adapter::Adapter for Nothing {
+        async fn open(
+            &self,
+            _: &str,
+            _: &crate::connections::Target,
+        ) -> Result<Arc<dyn crate::adapter::Session>, crate::adapter::AdapterError> {
+            Err(crate::adapter::AdapterError::Failed(anyhow::anyhow!("nothing is connected")))
+        }
+    }
+
+    fn asked() -> FollowRequest {
+        FollowRequest { tool: "chrome__read_page".into(), arguments: None, seconds: 30 }
+    }
+
+    /// A session's id in a test.
+    fn new_id() -> String {
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        format!("test-{}", NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// A session that says `word` on every reading, until the person stops it.
+    fn said(sessions: Arc<Sessions>, state: AppState, word: String) -> impl Future<Output = Result<(), SessionError>> + use<> {
+        let word = std::sync::Arc::new(word);
+        let (say, _) = mpsc::unbounded_channel();
+        let id = new_id();
+        sessions.run(state, id, asked(), say, move || {
+            let word = word.clone();
+            Box::pin(async move { Ok((*word).clone()) })
+        })
+    }
+
+    /// Every word a session says, as the app would see them: it waits for one to begin, then hears it until it ends.
+    async fn heard(sessions: Arc<Sessions>) -> Vec<Updates> {
+        let mut heard: Vec<Updates> = Vec::new();
+        loop {
+            let latest = sessions.said.lock().await.values().next().cloned();
+            match latest {
+                Some(said) if !heard.contains(&said) => {
+                    let ended = said.ended.is_some();
+                    heard.push(said);
+                    if ended {
+                        return heard;
+                    }
+                }
+                _ => {}
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn each_word_and_the_end_are_said_to_tower() {
+        let sessions: Arc<Sessions> = Default::default();
+        let state = state().await;
+        let (say, mut frames) = mpsc::unbounded_channel();
+        let id = "s".to_owned();
+        let said = id.clone();
+        let running = tokio::spawn(sessions.clone().run(state.clone(), id, asked(), say, move || {
+            let said = said.clone();
+            Box::pin(async move { Ok(said) })
+        }));
+        let started = tokio::time::timeout(Duration::from_secs(1), frames.recv()).await.unwrap().unwrap();
+        assert!(matches!(started, Up::Follow { state: FollowState::Started, seq: 0, .. }), "{started:?}");
+        let changed = tokio::time::timeout(Duration::from_secs(1), frames.recv()).await.unwrap().unwrap();
+        assert!(matches!(&changed, Up::Follow { state: FollowState::Changed, seq: 1, text: Some(text), .. } if text == "s"), "{changed:?}");
+        sessions.stop().await;
+        let ended = tokio::time::timeout(Duration::from_secs(2), frames.recv()).await.unwrap().unwrap();
+        assert!(matches!(&ended, Up::Follow { state: FollowState::Ended, text: Some(text), .. } if text == "stopped"), "{ended:?}");
+        running.await.unwrap().expect("it ran");
+    }
+
+    #[tokio::test]
+    async fn what_it_says_is_kept_while_it_runs_and_a_little_after() {
+        let sessions: Arc<Sessions> = Default::default();
+        let state = state().await;
+        let listener = tokio::spawn(heard(sessions.clone()));
+        let running = tokio::spawn(said(sessions.clone(), state.clone(), "the page changed".into()));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        sessions.stop().await;
+        running.await.unwrap().expect("it ran");
+        // Its first word, the changes, and why it ended.
+        let heard = listener.await.unwrap();
+        let words: Vec<(u64, String)> = heard.into_iter().map(|s| (s.seq, s.text)).collect();
+        assert!(words.contains(&(1, "the page changed".to_owned())), "{words:?}");
+        assert_eq!(words.last().map(|(_, why)| why.as_str()), Some("stopped"));
+        assert!(sessions.running().await.is_none());
+
+        // Asking another ends the one running.
+        let first = tokio::spawn(said(sessions.clone(), state.clone(), "first".into()));
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let second = tokio::spawn(said(sessions.clone(), state.clone(), "second".into()));
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        first.await.unwrap().expect("the first ended");
+        sessions.stop().await;
+        second.await.unwrap().expect("the second ran");
+    }
+
+    #[tokio::test]
+    async fn the_persons_stop_ends_it() {
+        let sessions: Arc<Sessions> = Default::default();
+        let state = state().await;
+        state.activity.set_stopped(true);
+        let running = tokio::spawn(said(sessions.clone(), state.clone(), String::new()));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        state.activity.set_stopped(false);
+        running.await.unwrap().expect("it ran");
+        let said = sessions.said.lock().await.values().next().cloned().expect("it said why");
+        assert_eq!(said.ended.as_deref(), Some("this device was stopped"));
+        assert!(sessions.running().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_tool_that_is_not_there_ends_it_saying_so() {
+        let state = state().await;
+        let (say, mut heard) = mpsc::unbounded_channel();
+        run(state.clone(), "s".into(), asked(), say).await;
+        let mut frames = Vec::new();
+        while let Ok(frame) = heard.try_recv() {
+            frames.push(frame);
+        }
+        let ended = frames
+            .iter()
+            .filter_map(|frame| match frame {
+                Up::Follow { state: FollowState::Ended, text, .. } => text.clone(),
+                _ => None,
+            })
+            .next_back();
+        assert_eq!(ended.as_deref(), Some("chrome__read_page is not available"));
+        assert!(state.sessions.running().await.is_none());
+    }
+}

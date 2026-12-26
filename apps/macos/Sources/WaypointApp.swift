@@ -37,7 +37,7 @@ private struct MenuBarIcon: View {
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
-        Label("Waypoint", systemImage: device.inUse.isEmpty ? device.shown.symbol : "bolt.horizontal.circle.fill")
+        Label("Waypoint", systemImage: symbol)
             .labelStyle(.iconOnly)
             .onReceive(NotificationCenter.default.publisher(for: AppDelegate.reopened)) { _ in
                 open(device.welcomed || !device.needsSignIn ? "main" : "welcome")
@@ -45,6 +45,18 @@ private struct MenuBarIcon: View {
             .onChange(of: device.needsSignIn, initial: true) { _, needed in
                 if needed, !device.welcomed { open("welcome") }
             }
+            // A followed session shows in the menu bar while it runs, and this is what notices it begin or end.
+            .task(id: device.running) {
+                while !Task.isCancelled, device.running {
+                    await device.refreshFollowing()
+                    try? await Task.sleep(for: .seconds(2))
+                }
+            }
+    }
+
+    private var symbol: String {
+        if device.following != nil { return "eye.fill" }
+        return device.inUse.isEmpty ? device.shown.symbol : "bolt.horizontal.circle.fill"
     }
 }
 

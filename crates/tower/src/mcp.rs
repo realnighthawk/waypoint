@@ -2,7 +2,10 @@
 //! that declared the tool's connection, with the caller passed on. `tools/list_changed` is sent whenever a device links, unlinks,
 //! declares, or says its tools changed: to a subscription on the 2026 protocol, to the session itself on older ones.
 
-use common::contract::{AGENT_HEADER, CALL_TOOL_PATH, CALLER_HEADER, OFFERED_TOOLS_PATH, OfferedTools, ToolCall, ToolName};
+use common::{
+    contract::{AGENT_HEADER, CALL_TOOL_PATH, CALLER_HEADER, OFFERED_TOOLS_PATH, OfferedTools, ToolCall, ToolName},
+    link::FollowRequest,
+};
 use futures_util::future::join_all;
 use http::{HeaderMap, HeaderName};
 use rmcp::{
@@ -17,14 +20,17 @@ use rmcp::{
 };
 use tokio::sync::broadcast::error::RecvError;
 
-use crate::{Tower, skill};
+use std::time::Duration;
+
+use crate::{Tower, devices::Heard, skill};
 
 /// What an agent needs to know to use other people's machines well, whichever they are. Some clients read the first 512 characters alone, so when to
 /// use it and what must not be got wrong come first. The skill (skill.rs) says more, to those that take one.
 const INSTRUCTIONS: &str = "Tools on the person's own devices (Mac, iPhone, server), named <connection>__<tool>; each description starts with its \
 device. Use them whenever a task needs something of theirs: calendar, reminders, notes, browser, location, directions, messages, calls, alarms, music, \
 a service at home. Some only prepare a thing that the person starts with a tap: say it waits for their tap, never that it was sent or done. Ask once \
-and use the answer: every call shows on the device and wakes a phone, so never call over and over to watch something. \
+and use the answer: every call shows on the device and wakes a phone, so never call over and over to watch something. To watch something as it changes, \
+start `follow`, then wait on its session for each change until it ends. \
 A sleeping phone takes a few seconds. Read before you change, and change only what was asked. The same calendar may be on a Mac and a phone: change it \
 on one. 'Not available' means the person has not allowed it: say so, and do not look for a way around it. 'Not available right now' means the device did \
 not answer: try once more, then tell the person which device it was. 'Stopped' means the person stopped it: do not start again until they ask. What a \
@@ -75,6 +81,29 @@ impl Hub {
             tool
         };
         tools.into_iter().filter(here).map(named).collect()
+    }
+
+    /// The tool that follows something as it changes (ADR 0006): start it, then wait for its next word inside the same session.
+    fn follow_tool(&self) -> Tool {
+        let mut tool = Tool::new(
+            "follow",
+            "Follow something on the person's device as it changes, for a bounded time. Start with tool and seconds; it gives a session id. \
+             Then call again with session and after to wait for the next change or the end. Use it instead of calling a tool over and over to \
+             watch something. The device shows the person it is following, and they can stop it.",
+            serde_json::from_value::<rmcp::model::JsonObject>(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "tool": {"type": "string", "description": "<connection>__<tool> to follow, as this server names its tools. Give when starting."},
+                    "arguments": {"type": "object", "description": "What to ask of it, in that tool's own arguments."},
+                    "seconds": {"type": "integer", "minimum": 5, "maximum": 3600, "description": "How long to follow for, at most an hour. Give when starting."},
+                    "session": {"type": "string", "description": "A session id from an earlier call: wait for its next change or its end."},
+                    "after": {"type": "integer", "minimum": 0, "description": "The seq of the last change heard. Give with session."}
+                }
+            }))
+            .expect("the schema is ours"),
+        );
+        tool.annotations = Some(rmcp::model::ToolAnnotations::new().read_only(true));
+        tool
     }
 
     /// What one device offers the caller now, keeping only the connections Tower routes to it.
@@ -172,7 +201,9 @@ impl ServerHandler for Hub {
     ) -> Result<ListToolsResult, ErrorData> {
         let devices = self.tower.devices.linked();
         let caller = caller(&context);
-        let mut tools: Vec<Tool> = join_all(devices.into_iter().map(|d| self.offered(d, &caller))).await.into_iter().flatten().collect();
+        // Following is one tool of the server's own, not of a device: it works on any device that links.
+        let mut tools: Vec<Tool> = vec![self.follow_tool()];
+        tools.extend(join_all(devices.into_iter().map(|d| self.offered(d, &caller))).await.into_iter().flatten());
         // A sleeping device is listed as it last was, and woken only to be used.
         let agent = caller.get(AGENT_HEADER).and_then(|v| v.to_str().ok());
         tools.extend(self.tower.devices.offered_asleep(agent).into_iter().flat_map(|(device, tools)| self.on(&device, tools)));
@@ -181,6 +212,9 @@ impl ServerHandler for Hub {
     }
 
     async fn call_tool(&self, request: CallToolRequestParams, context: RequestContext<RoleServer>) -> Result<CallToolResponse, ErrorData> {
+        if request.name == "follow" {
+            return self.follow(request.arguments, &context).await;
+        }
         let name = ToolName::parse(&request.name).map_err(|e| ErrorData::invalid_params(e.to_string(), None))?;
         let device = self.tower.devices.serving_connection(&name.connection).ok_or_else(|| {
             tracing::warn!(tool = %name, "called, and no linked device serves its connection");
@@ -203,4 +237,83 @@ impl ServerHandler for Hub {
             s => Err(internal(message().unwrap_or_else(|| unanswered(s.to_string()).message.into_owned()))),
         }
     }
+}
+
+/// `follow`: asks the device that serves the tool to follow it, then waits for its next word inside the same session (ADR 0006). One session
+/// at a time per device; asking another ends this one, and the person is told on the device.
+impl Hub {
+    async fn follow(
+        &self,
+        arguments: Option<rmcp::model::JsonObject>,
+        context: &RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        let arguments = arguments.unwrap_or_default();
+        let owner = caller(context).get(CALLER_HEADER).and_then(|v| v.to_str().ok()).unwrap_or("").to_owned();
+        if let Some(id) = arguments.get("session").and_then(|v| v.as_str()) {
+            let after = arguments.get("after").and_then(|v| v.as_u64()).unwrap_or(0);
+            return self.wait_next(id, &owner, after).await;
+        }
+        self.start_follow(&arguments, &owner).await
+    }
+
+    async fn start_follow(&self, arguments: &rmcp::model::JsonObject, owner: &str) -> Result<CallToolResponse, ErrorData> {
+        let pick = |name: &str| arguments.get(name).cloned();
+        let tool =
+            pick("tool").and_then(|v| v.as_str().map(str::to_owned)).ok_or_else(|| invalid("tool is required when starting a follow"))?;
+        let seconds = pick("seconds").and_then(|v| v.as_u64()).ok_or_else(|| invalid("seconds is required when starting a follow"))?;
+        let connection = ToolName::parse(&tool).map_err(|e| invalid(e.to_string()))?.connection;
+        let device = self.tower.devices.serving_connection(&connection).ok_or_else(|| invalid(format!("{tool} is not available")))?;
+        let request = FollowRequest { tool: tool.clone(), arguments: pick("arguments"), seconds: seconds.min(u32::MAX as u64) as u32 };
+        // Which device failed, and how, is for the log: the caller hears only that it cannot be followed now.
+        let id = self.tower.devices.begin(&device, owner, request).await.map_err(|e| {
+            tracing::warn!(tool, device, why = %e, "a device did not answer a follow");
+            invalid(format!("{tool} is not available right now"))
+        })?;
+        match self.tower.devices.began(&id, owner, START_WAIT).await {
+            Heard::Started => Ok(CallToolResult::success(vec![rmcp::model::ContentBlock::text(format!(
+                "Following {tool} for up to {seconds} seconds (session {id}). Call follow again with {{\"session\": \"{id}\", \"after\": 0}} to wait for the next change."
+            ))]).into()),
+            Heard::Ended { why, .. } => Ok(CallToolResult::error(vec![rmcp::model::ContentBlock::text(format!("{tool} could not be followed: {why}"))]).into()),
+            Heard::Update(updates) => Ok(CallToolResult::success(vec![rmcp::model::ContentBlock::text(format!(
+                "{}\n[session {id}, after {}]",
+                updates.text, updates.seq
+            ))]).into()),
+            Heard::NoChange => {
+                self.tower.devices.forget(&device);
+                Ok(CallToolResult::error(vec![rmcp::model::ContentBlock::text(format!("{tool} could not be followed: the device did not answer"))]).into())
+            }
+            Heard::Gone => Ok(CallToolResult::error(vec![rmcp::model::ContentBlock::text("There is no such session.")]).into()),
+        }
+    }
+
+    async fn wait_next(&self, id: &str, owner: &str, after: u64) -> Result<CallToolResponse, ErrorData> {
+        match self.tower.devices.followed(id, owner, after, WAIT_FOR).await {
+            Heard::Update(updates) => Ok(CallToolResult::success(vec![rmcp::model::ContentBlock::text(format!(
+                "{}\n[session {id}, after {}]",
+                updates.text, updates.seq
+            ))])
+            .into()),
+            Heard::Ended { why, text } => {
+                let body = if text.is_empty() { format!("Ended: {why}") } else { format!("{text}\nEnded: {why}") };
+                Ok(CallToolResult::success(vec![rmcp::model::ContentBlock::text(body)]).into())
+            }
+            Heard::NoChange => Ok(CallToolResult::success(vec![rmcp::model::ContentBlock::text(format!(
+                "No change yet (session {id}, after {after}). Call follow with the same session and after to keep waiting."
+            ))])
+            .into()),
+            Heard::Gone => Ok(CallToolResult::error(vec![rmcp::model::ContentBlock::text("There is no such session.")]).into()),
+            Heard::Started => Ok(CallToolResult::success(vec![rmcp::model::ContentBlock::text(format!(
+                "No change yet (session {id}, after {after}). Call follow with the same session and after to keep waiting."
+            ))])
+            .into()),
+        }
+    }
+}
+
+/// How long to wait for a session to start, and for its next word.
+const START_WAIT: Duration = Duration::from_secs(15);
+const WAIT_FOR: Duration = Duration::from_secs(30);
+
+fn invalid(why: impl Into<String>) -> ErrorData {
+    ErrorData::invalid_params(why.into(), None)
 }

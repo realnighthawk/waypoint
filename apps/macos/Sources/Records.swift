@@ -112,6 +112,19 @@ struct Tool: Decodable, Identifiable {
 
 struct Usage: Decodable { let connection: String; let agents: [String] }
 
+/// What this Mac is following for an agent now (ADR 0006), as Pilot says it.
+struct Following: Decodable, Equatable {
+    let id: String
+    /// `<connection>__<tool>`, as the server names it.
+    let tool: String
+    /// What it was asked for, in words. Never what was typed.
+    let detail: String?
+    /// How long it may run at most.
+    let seconds: Int
+
+    var said: String { detail ?? tool.replacingOccurrences(of: "__", with: ": ") }
+}
+
 extension InUse {
     var sentence: String { "\(agent.map(Agent.name(of:)) ?? "You"): \(detail ?? "\(connection), \(tool)")" }
 }

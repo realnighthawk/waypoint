@@ -13,7 +13,7 @@ use hyper_util::{rt::TokioIo, service::TowerToHyperService};
 use tokio::task::JoinHandle;
 use tokio_yamux::StreamHandle;
 
-use crate::{api::AppState, events, login::Login, oauth::NotSignedIn, store::Db, tools};
+use crate::{api::AppState, events, login::Login, oauth::NotSignedIn, sessions, store::Db, tools};
 
 const RETRY_MIN: Duration = Duration::from_secs(1);
 const RETRY_MAX: Duration = Duration::from_secs(60);
@@ -159,14 +159,17 @@ async fn session(
         talk(state, &mut frames, device.wake.is_some()).await
     };
     tokio::pin!(talk);
-    tokio::select! {
+    let ended = tokio::select! {
         ended = &mut talk => ended,
         // Tower says why it refuses, then closes; the reason may still be waiting to be read.
         ended = serve => match tokio::time::timeout(LAST_WORDS, talk).await {
             Ok(said) => said,
             Err(_) => ended,
         },
-    }
+    };
+    // A session has nobody to say to once the link is gone.
+    state.sessions.stop().await;
+    ended
 }
 
 async fn serve_request(stream: StreamHandle, router: Router) {
@@ -184,8 +187,10 @@ async fn declaration(db: &Db) -> sqlx::Result<Declaration> {
     })
 }
 
-/// The control stream after the welcome: declarations, changes, and the outbox.
+/// The control stream after the welcome: declarations, changes, the outbox, and what is followed (ADR 0006).
 async fn talk(state: &AppState, frames: &mut Frames, sleeps: bool) -> anyhow::Result<()> {
+    // A session says its words through here, so they go out on the same stream the link reads frames from.
+    let (say, mut saying) = tokio::sync::mpsc::unbounded_channel::<Up>();
     let mut declared = declaration(&state.db).await?;
     frames.send(&Up::Declare(declared.clone())).await?;
     if sleeps {
@@ -217,10 +222,16 @@ async fn talk(state: &AppState, frames: &mut Frames, sleeps: bool) -> anyhow::Re
             }
             () = state.signals.outbox.notified(), if in_flight.is_none() => {}
             () = tokio::time::sleep(OUTBOX_POLL), if in_flight.is_none() => {}
+            Some(up) = saying.recv() => frames.send(&up).await?,
             down = frames.next::<Down>() => match down? {
                 Down::Committed { batch } if in_flight.as_ref().is_some_and(|(b, _)| *b == batch) => {
                     let (_, ids) = in_flight.take().expect("checked");
                     events::delivered(&state.db, &ids).await?;
+                }
+                Down::Follow { id, request } => {
+                    // One at a time: it runs beside the link, and says what it follows as it changes.
+                    let (state, say) = (state.clone(), say.clone());
+                    tokio::spawn(async move { sessions::run(state, id, request, say).await });
                 }
                 Down::Refused { reason, .. } => bail!("Tower dropped the link: {reason}"),
                 other => bail!("Tower sent {other:?} out of turn"),
