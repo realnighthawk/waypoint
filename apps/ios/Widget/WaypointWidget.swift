@@ -7,6 +7,46 @@ struct Widgets: WidgetBundle {
     var body: some Widget {
         SwitchControl()
         StatusWidget()
+        SessionSign()
+    }
+}
+
+/// A session running on this phone, while it runs (ADR 0006 decision 2): who asked, what for, the time left, and Stop.
+struct SessionSign: Widget {
+    var body: some WidgetConfiguration {
+        ActivityConfiguration(for: SessionActivity.self) { context in
+            HStack(spacing: 12) {
+                Image(systemName: context.attributes.symbol).font(.title2).foregroundStyle(.yellow)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("\(context.attributes.by) is following \(context.attributes.what)").font(.headline).lineLimit(2)
+                    Text(timerInterval: Date.now...max(.now, context.attributes.endsAt), countsDown: true).font(.caption).foregroundStyle(.secondary).monospacedDigit()
+                }
+                Spacer()
+                Button(intent: StopSession()) { Text("Stop") }.tint(.red)
+            }
+            .padding()
+            .activityBackgroundTint(.black.opacity(0.6))
+        } dynamicIsland: { context in
+            DynamicIsland {
+                DynamicIslandExpandedRegion(.leading) { Image(systemName: context.attributes.symbol).foregroundStyle(.yellow) }
+                DynamicIslandExpandedRegion(.trailing) {
+                    Text(timerInterval: Date.now...max(.now, context.attributes.endsAt), countsDown: true).monospacedDigit().frame(maxWidth: 56)
+                }
+                DynamicIslandExpandedRegion(.bottom) {
+                    HStack {
+                        Text("\(context.attributes.by) is following \(context.attributes.what)").font(.callout).lineLimit(2)
+                        Spacer()
+                        Button(intent: StopSession()) { Text("Stop") }.tint(.red)
+                    }
+                }
+            } compactLeading: {
+                Image(systemName: context.attributes.symbol).foregroundStyle(.yellow)
+            } compactTrailing: {
+                Text(timerInterval: Date.now...max(.now, context.attributes.endsAt), countsDown: true).monospacedDigit().frame(maxWidth: 44)
+            } minimal: {
+                Image(systemName: context.attributes.symbol).foregroundStyle(.yellow)
+            }
+        }
     }
 }
 

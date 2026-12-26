@@ -1,3 +1,4 @@
+import ActivityKit
 import AuthenticationServices
 import Observation
 import SwiftUI
@@ -41,12 +42,17 @@ final class Phone {
     @ObservationIgnored private var pilot: Pilot?
     /// Reads sessions while the phone is shown or a session runs, so an ask shows and a session's end is noticed (ADR 0006).
     @ObservationIgnored private var sessionPoll: Task<Void, Never>?
+    /// The session whose sign shows on the Lock Screen and in the Dynamic Island (ADR 0006 decision 2), so a new one gets its own.
+    @ObservationIgnored private var signFor: String?
+    /// Who asked for the session the person accepted, for its sign: the session itself does not say.
+    @ObservationIgnored private var acceptedFrom: String?
 
     private init() {
         records = Records { [weak self] method, path, body in
             guard let pilot = self?.pilot else { throw failed("Waypoint is not running") }
             return try await pilot.request(method: method, path: path, body: body)
         }
+        StopSession.stop = { await Phone.shared.stopSession() }
     }
 
     /// On the screen again.
@@ -135,11 +141,32 @@ final class Phone {
         (following, asking, progressing) = (answer?.session, answer?.ask, answer?.progress)
         // The session ended or was stopped: stop keeping location flowing, so the phone can sleep again.
         if answer?.session == nil, LocationTracking.shared.running { LocationTracking.shared.end() }
+        await showSign(for: answer?.session)
+    }
+
+    /// Shows the sign while a session runs, and takes it down when it ends. A sign is started only with the app on the screen,
+    /// as iOS asks: the person has just accepted there.
+    private func showSign(for now: Following?) async {
+        guard signFor != now?.id else { return }
+        signFor = nil
+        await Self.takeDownSigns()
+        guard let now, ActivityAuthorizationInfo().areActivitiesEnabled else { return }
+        signFor = now.id
+        let attributes = SessionActivity(
+            by: acceptedFrom.map(Agent.name(of:)) ?? "An agent", what: now.said, endsAt: .now.addingTimeInterval(TimeInterval(now.seconds)),
+            symbol: now.tool.hasPrefix("location__") ? "location.fill" : "eye.fill")
+        _ = try? Activity.request(attributes: attributes, content: .init(state: .init(), staleDate: attributes.endsAt))
+    }
+
+    /// Every sign this app shows, also one left from before the app was last stopped.
+    nonisolated private static func takeDownSigns() async {
+        for sign in Activity<SessionActivity>.activities { await sign.end(nil, dismissalPolicy: .immediate) }
     }
 
     /// The person accepts the ask waiting for them, so its session runs. A location follow starts keeping location flowing
     /// first, so the session has fixes to say from its very first poll.
     func acceptSession() async {
+        acceptedFrom = asking?.agent
         if asking?.tool.hasPrefix("location__") == true { LocationTracking.shared.begin() }
         _ = try? await pilot?.request(method: "POST", path: "/api/sessions/accept", body: nil)
         await refreshSessions()
@@ -147,8 +174,9 @@ final class Phone {
 
     /// The person ends what is being followed, or declines the ask waiting for them.
     func stopSession() async {
-        LocationTracking.shared.end()
+        // Pilot first, so the agent hears the person stopped it; tracking then ends, and a watch ending by itself would say otherwise.
         _ = try? await pilot?.request(method: "POST", path: "/api/sessions/stop", body: nil)
+        LocationTracking.shared.end()
         await refreshSessions()
     }
 
