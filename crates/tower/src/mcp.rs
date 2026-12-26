@@ -4,7 +4,7 @@
 
 use common::{
     contract::{AGENT_HEADER, CALL_TOOL_PATH, CALLER_HEADER, OFFERED_TOOLS_PATH, OfferedTools, ToolCall, ToolName},
-    link::FollowRequest,
+    link::{Down, FollowRequest},
 };
 use futures_util::future::join_all;
 use http::{HeaderMap, HeaderName};
@@ -28,7 +28,7 @@ use std::{
 
 use crate::{
     Tower,
-    devices::{Heard, Word},
+    devices::{Devices, Heard, Word},
     skill,
 };
 
@@ -368,11 +368,27 @@ impl Hub {
         let device = self.tower.devices.serving_connection(&connection).ok_or_else(|| invalid(format!("{tool} is not available")))?;
         let request =
             FollowRequest { tool: tool.clone(), arguments: pick("arguments"), seconds: seconds.min(u32::MAX as u64) as u32, agent };
+        let (agent, asked_for, id) = (request.agent.clone(), request.seconds, Devices::new_id());
+        let ask = Down::Follow { id: id.clone(), request };
+        // Kept before it is asked, so whatever the device says of it has a record to say it to.
+        let tool_followed = Some(tool.as_str());
+        self.keep(crate::kept::Asked {
+            id: &id,
+            device: &device,
+            owner,
+            agent: agent.as_deref(),
+            mode: "follow",
+            tool: tool_followed,
+            seconds: asked_for,
+            ask: &ask,
+        })
+        .await;
         // Which device failed, and how, is for the log: the caller hears only that it cannot be followed now.
-        let id = self.tower.devices.begin(&device, owner, request).await.map_err(|e| {
+        if let Err(e) = self.tower.devices.open(&device, owner, ask).await {
             tracing::warn!(tool, device, why = %e, "a device did not answer a follow");
-            invalid(format!("{tool} is not available right now"))
-        })?;
+            self.unreached(&id).await;
+            return Err(invalid(format!("{tool} is not available right now")));
+        }
         // The person is asked to accept on the device before it runs; the agent waits with `follow {session, after}` (ADR 0006).
         Ok(CallToolResult::success(vec![rmcp::model::ContentBlock::text(format!(
             "Asked the person to accept following {tool} for up to {seconds} seconds (session {id}). \
@@ -412,7 +428,7 @@ impl Hub {
         let owner = stamped.get(CALLER_HEADER).and_then(|v| v.to_str().ok()).unwrap_or("").to_owned();
         if let Some(id) = arguments.get("session").and_then(|v| v.as_str()) {
             let text = arguments.get("text").and_then(|v| v.as_str()).map(str::to_owned);
-            return Ok(self.send_word(id, &owner, text));
+            return Ok(self.send_word(id, &owner, text).await);
         }
         let agent = stamped.get(AGENT_HEADER).and_then(|v| v.to_str().ok()).map(str::to_owned);
         self.start_progress(&arguments, &owner, agent).await
@@ -432,11 +448,26 @@ impl Hub {
             .get("seconds")
             .and_then(|v| v.as_u64())
             .ok_or_else(|| invalid("seconds is required when starting a progress session"))?;
+        let (asked_for, id) = (seconds.min(u32::MAX as u64) as u32, Devices::new_id());
+        let ask = Down::Progress { id: id.clone(), seconds: asked_for, agent: agent.clone() };
+        // Kept before it is asked, so whatever the device says of it has a record to say it to.
+        self.keep(crate::kept::Asked {
+            id: &id,
+            device,
+            owner,
+            agent: agent.as_deref(),
+            mode: "progress",
+            tool: None,
+            seconds: asked_for,
+            ask: &ask,
+        })
+        .await;
         // The person is asked to accept on the device before any step shows; the agent sends steps with `progress {session, text}` (ADR 0006).
-        let id = self.tower.devices.begin_progress(device, owner, seconds.min(u32::MAX as u64) as u32, agent).await.map_err(|e| {
+        if let Err(e) = self.tower.devices.open(device, owner, ask).await {
             tracing::warn!(device, why = %e, "a device did not answer a progress ask");
-            invalid(format!("{device} is not available right now"))
-        })?;
+            self.unreached(&id).await;
+            return Err(invalid(format!("{device} is not available right now")));
+        }
         Ok(CallToolResult::success(vec![rmcp::model::ContentBlock::text(format!(
             "Asked the person on {device} to accept your progress for up to {seconds} seconds (session {id}). \
              Send a step with progress {{\"session\": \"{id}\", \"text\": \"...\"}}, or end it with progress {{\"session\": \"{id}\"}}."
@@ -445,19 +476,47 @@ impl Hub {
     }
 
     /// Sends one step of a progress session to its device, or ends it. The agent hears the session's end here, on its next step.
-    fn send_word(&self, id: &str, owner: &str, text: Option<String>) -> CallToolResponse {
+    async fn send_word(&self, id: &str, owner: &str, text: Option<String>) -> CallToolResponse {
         match self.tower.devices.word(id, owner, text.clone()) {
-            Word::Sent => CallToolResult::success(vec![rmcp::model::ContentBlock::text(if text.is_none() {
-                "The session is closed.".to_owned()
-            } else {
-                "Shown to the person.".to_owned()
-            })])
-            .into(),
+            Word::Sent if text.is_none() => {
+                if let Err(e) = crate::kept::ended(&self.tower.db, id, crate::devices::AGENT_DONE).await {
+                    tracing::error!(session = id, error = %e, "keeping a session's end");
+                }
+                CallToolResult::success(vec![rmcp::model::ContentBlock::text("The session is closed.")]).into()
+            }
+            Word::Sent => CallToolResult::success(vec![rmcp::model::ContentBlock::text("Shown to the person.")]).into(),
             Word::Ended(why) => CallToolResult::success(vec![rmcp::model::ContentBlock::text(format!("The session ended: {why}."))]).into(),
             Word::Gone => CallToolResult::error(vec![rmcp::model::ContentBlock::text("There is no such session.")]).into(),
         }
     }
 }
+
+impl Hub {
+    /// Keeps a session about to be asked for (ADR 0007 decision 6), and the end of the one it takes the place of on its device. A record
+    /// that cannot be written is logged: the session runs all the same, as it would have before Tower kept them.
+    async fn keep(&self, asked: crate::kept::Asked<'_>) {
+        let db = &self.tower.db;
+        if let Some(earlier) = self.tower.devices.open_on(asked.device)
+            && let Err(e) = crate::kept::ended(db, &earlier, crate::devices::REPLACED).await
+        {
+            tracing::error!(session = earlier, error = %e, "keeping a session's end");
+        }
+        let id = asked.id.to_owned();
+        if let Err(e) = crate::kept::asked(db, asked).await {
+            tracing::error!(session = id, error = %e, "keeping a session");
+        }
+    }
+
+    /// Ends the record of a session whose device could not be reached to ask it.
+    async fn unreached(&self, id: &str) {
+        if let Err(e) = crate::kept::ended(&self.tower.db, id, UNREACHED).await {
+            tracing::error!(session = id, error = %e, "keeping a session's end");
+        }
+    }
+}
+
+/// How a session's record ends when its device could not be reached to ask it.
+const UNREACHED: &str = "the device could not be reached";
 
 /// How long to wait for a session's next word.
 const WAIT_FOR: Duration = Duration::from_secs(30);

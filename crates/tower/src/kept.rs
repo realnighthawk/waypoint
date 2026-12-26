@@ -1,0 +1,83 @@
+//! The live sessions Tower carries, kept in its database (ADR 0007 decision 6): so a Tower that restarts still holds the sessions that were
+//! open, and as the record of them ADR 0006 decision 3 asks of Tower. What Tower keeps is what was asked and what the device said: that it
+//! accepted, and how it ended. No step or word that passed through a session is kept.
+
+use common::link::Down;
+use sqlx::{PgPool, types::Json};
+
+/// A session asked for, as it was asked.
+pub struct Asked<'a> {
+    pub id: &'a str,
+    pub device: &'a str,
+    pub owner: &'a str,
+    pub agent: Option<&'a str>,
+    pub mode: &'a str,
+    pub tool: Option<&'a str>,
+    pub seconds: u32,
+    pub ask: &'a Down,
+}
+
+pub async fn asked(db: &PgPool, a: Asked<'_>) -> sqlx::Result<()> {
+    sqlx::query(
+        "INSERT INTO sessions (id, device, owner, agent, mode, tool, seconds, ask) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+         ON CONFLICT (id) DO NOTHING",
+    )
+    .bind(a.id)
+    .bind(a.device)
+    .bind(a.owner)
+    .bind(a.agent)
+    .bind(a.mode)
+    .bind(a.tool)
+    .bind(i32::try_from(a.seconds).unwrap_or(i32::MAX))
+    .bind(Json(a.ask))
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// The device said the person accepted it: the ask is answered, and is not offered again.
+pub async fn accepted(db: &PgPool, id: &str) -> sqlx::Result<()> {
+    sqlx::query("UPDATE sessions SET accepted_at = now(), ask = NULL WHERE id = $1 AND accepted_at IS NULL AND ended_at IS NULL")
+        .bind(id)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+/// It ended, and how, as the device or the agent said. Said once: a later word of its end changes nothing.
+pub async fn ended(db: &PgPool, id: &str, how: &str) -> sqlx::Result<()> {
+    sqlx::query("UPDATE sessions SET ended_at = now(), ended = $2, ask = NULL WHERE id = $1 AND ended_at IS NULL")
+        .bind(id)
+        .bind(how)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+/// A session still open when Tower starts.
+#[derive(Debug, PartialEq)]
+pub struct Open {
+    pub id: String,
+    pub device: String,
+    pub owner: String,
+    /// The ask, if the device has not answered it yet.
+    pub ask: Option<Down>,
+}
+
+/// What a session's end says when it ran out of the time it was asked for while Tower was not running.
+pub const RAN_OUT: &str = "its time ran out while Tower restarted";
+
+/// The sessions open now. Those whose time ran out meanwhile, by the seconds they were asked for, are ended first: nothing lasts longer than
+/// it was asked for, an ask not answered included.
+pub async fn open(db: &PgPool) -> sqlx::Result<Vec<Open>> {
+    sqlx::query(
+        "UPDATE sessions SET ended_at = now(), ended = $1, ask = NULL
+         WHERE ended_at IS NULL AND coalesce(accepted_at, asked_at) + make_interval(secs => seconds) < now()",
+    )
+    .bind(RAN_OUT)
+    .execute(db)
+    .await?;
+    let rows: Vec<(String, String, String, Option<Json<Down>>)> =
+        sqlx::query_as("SELECT id, device, owner, ask FROM sessions WHERE ended_at IS NULL ORDER BY asked_at").fetch_all(db).await?;
+    Ok(rows.into_iter().map(|(id, device, owner, ask)| Open { id, device, owner, ask: ask.map(|a| a.0) }).collect())
+}
