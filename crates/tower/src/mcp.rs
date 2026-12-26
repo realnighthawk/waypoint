@@ -20,7 +20,11 @@ use rmcp::{
 };
 use tokio::sync::broadcast::error::RecvError;
 
-use std::time::Duration;
+use std::{
+    collections::HashMap,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use crate::{
     Tower,
@@ -133,8 +137,8 @@ impl Hub {
         tool
     }
 
-    /// What one device offers the caller now, keeping only the connections Tower routes to it.
-    async fn offered(&self, device: String, caller: &HeaderMap) -> Vec<Tool> {
+    /// What one device offers the caller now, keeping only the connections Tower routes to it. None: it did not answer.
+    async fn offered(&self, device: String, caller: &HeaderMap) -> Option<Vec<Tool>> {
         let mut request = http::Request::get(OFFERED_TOOLS_PATH).body(axum::body::Body::empty()).expect("a valid request");
         request.headers_mut().extend(caller.clone());
         let read = async {
@@ -145,12 +149,82 @@ impl Hub {
             serde_json::from_slice::<OfferedTools>(&bytes).map_err(internal)
         };
         match read.await {
-            Ok(offered) => self.on(&device, offered.tools),
+            Ok(offered) => Some(self.on(&device, offered.tools)),
             Err(e) => {
                 // Offline is visible: its tools leave the list, and the log says why.
                 tracing::warn!(device, error = %e.message, "a linked device did not list its tools");
-                Vec::new()
+                None
             }
+        }
+    }
+
+    /// The tools as this caller sees them: made once for each change of them, and shared by every list asked for meanwhile. Agents
+    /// all list them again when they change, at once, so the first makes the list and the others wait for it. Each device is asked
+    /// anew after a change, as before.
+    async fn tools_for(&self, caller: &HeaderMap) -> Arc<Vec<Tool>> {
+        // Whom the devices answer for: the person, and the agent their rules may treat apart.
+        let whom = [CALLER_HEADER, AGENT_HEADER].map(|h| caller.get(h).and_then(|v| v.to_str().ok()).unwrap_or("").to_owned()).join("\n");
+        let generation = self.tower.devices.tools_generation();
+        let list = self.tower.listed.list(&whom, generation);
+        let (tools, whole) = list.get_or_init(|| self.make(caller)).await.clone();
+        // Kept only if every device answered and nothing changed while it was made: either way the next one is made anew.
+        if !whole || self.tower.devices.tools_generation() != generation {
+            self.tower.listed.forget(&whom, &list);
+        }
+        tools
+    }
+
+    /// The tools as this caller sees them now, from every device; and whether every linked device answered.
+    async fn make(&self, caller: &HeaderMap) -> (Arc<Vec<Tool>>, bool) {
+        // Following and progress are tools of the server's own, not of a device: they work on any device that links.
+        let mut tools: Vec<Tool> = vec![self.follow_tool(), self.progress_tool()];
+        let answered = join_all(self.tower.devices.linked().into_iter().map(|d| self.offered(d, caller))).await;
+        let whole = answered.iter().all(Option::is_some);
+        tools.extend(answered.into_iter().flatten().flatten());
+        // A sleeping device is listed as it last was, and woken only to be used.
+        let agent = caller.get(AGENT_HEADER).and_then(|v| v.to_str().ok());
+        tools.extend(self.tower.devices.offered_asleep(agent).into_iter().flat_map(|(device, tools)| self.on(&device, tools)));
+        tools.sort_by(|a, b| a.name.cmp(&b.name));
+        (Arc::new(tools), whole)
+    }
+}
+
+/// The tools each caller sees, made or being made, for the latest change of them (`Devices::notify`) and for a minute at most: a
+/// minute in case a device ever changed its tools without saying so, which an agent would have seen when it next listed them.
+#[derive(Default)]
+pub struct Listed(std::sync::Mutex<HashMap<String, Kept>>);
+
+/// One caller's list: the change it is for, when it was begun, and the list, once made, with whether every device answered.
+struct Kept {
+    generation: u64,
+    begun: Instant,
+    list: Made,
+}
+
+type Made = Arc<tokio::sync::OnceCell<(Arc<Vec<Tool>>, bool)>>;
+
+const LISTED_FOR: Duration = Duration::from_secs(60);
+
+impl Listed {
+    /// The list for this caller and change: the one made or being made, or a new one to make. Lists for older changes go.
+    fn list(&self, whom: &str, generation: u64) -> Made {
+        let mut kept = self.0.lock().unwrap();
+        kept.retain(|_, k| k.generation == generation);
+        match kept.get(whom) {
+            Some(k) if k.begun.elapsed() < LISTED_FOR => k.list.clone(),
+            _ => {
+                let list = Made::default();
+                kept.insert(whom.to_owned(), Kept { generation, begun: Instant::now(), list: list.clone() });
+                list
+            }
+        }
+    }
+
+    /// Lets go of a list that is not to be given again, unless another has taken its place.
+    fn forget(&self, whom: &str, list: &Made) {
+        let mut kept = self.0.lock().unwrap();
+        if kept.get(whom).is_some_and(|k| Arc::ptr_eq(&k.list, list)) {
+            kept.remove(whom);
         }
     }
 }
@@ -226,16 +300,8 @@ impl ServerHandler for Hub {
         _: Option<PaginatedRequestParams>,
         context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
-        let devices = self.tower.devices.linked();
-        let caller = caller(&context);
-        // Following and progress are tools of the server's own, not of a device: they work on any device that links.
-        let mut tools: Vec<Tool> = vec![self.follow_tool(), self.progress_tool()];
-        tools.extend(join_all(devices.into_iter().map(|d| self.offered(d, &caller))).await.into_iter().flatten());
-        // A sleeping device is listed as it last was, and woken only to be used.
-        let agent = caller.get(AGENT_HEADER).and_then(|v| v.to_str().ok());
-        tools.extend(self.tower.devices.offered_asleep(agent).into_iter().flat_map(|(device, tools)| self.on(&device, tools)));
-        tools.sort_by(|a, b| a.name.cmp(&b.name));
-        Ok(ListToolsResult::with_all_items(tools))
+        let tools = self.tools_for(&caller(&context)).await;
+        Ok(ListToolsResult::with_all_items((*tools).clone()))
     }
 
     async fn call_tool(&self, request: CallToolRequestParams, context: RequestContext<RoleServer>) -> Result<CallToolResponse, ErrorData> {
@@ -398,4 +464,40 @@ const WAIT_FOR: Duration = Duration::from_secs(30);
 
 fn invalid(why: impl Into<String>) -> ErrorData {
     ErrorData::invalid_params(why.into(), None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn list(name: &str) -> Arc<Vec<Tool>> {
+        Arc::new(vec![Tool::new(name.to_owned(), "", serde_json::Map::new())])
+    }
+
+    #[tokio::test]
+    async fn a_list_is_made_once_for_a_change_and_shared_until_the_next() {
+        let listed = Listed::default();
+        let made = std::sync::atomic::AtomicUsize::new(0);
+        let make = || async {
+            made.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            (list("a"), true)
+        };
+        // Asked for at once, for the same change: made once, the others wait for it.
+        let (one, two) = (listed.list("alice", 1), listed.list("alice", 1));
+        let (a, b) = tokio::join!(one.get_or_init(make), two.get_or_init(make));
+        assert!(Arc::ptr_eq(&a.0, &b.0));
+        assert_eq!(made.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(Arc::ptr_eq(&listed.list("alice", 1), &one), "kept for its change");
+        assert!(!Arc::ptr_eq(&listed.list("bob", 1), &one), "another caller's is their own");
+
+        // A later change: a new one, and the older lists go.
+        assert!(!Arc::ptr_eq(&listed.list("alice", 2), &one));
+        assert_eq!(listed.0.lock().unwrap().len(), 1);
+
+        // Forgotten, because a device did not answer or the tools changed while it was made: the next is made anew.
+        let three = listed.list("alice", 2);
+        listed.forget("alice", &three);
+        assert!(!Arc::ptr_eq(&listed.list("alice", 2), &three));
+    }
 }
