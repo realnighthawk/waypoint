@@ -414,7 +414,11 @@ async fn callers_are_identified_before_anything_is_routed() {
         assert!(agent.call("broker__headers", None).await.is_err());
         let described = agent.tools().await.unwrap();
         assert!(
-            described.iter().filter(|t| t.name != "follow").all(|t| t.description.as_deref().unwrap_or_default().starts_with("On pi.")),
+            described.iter().filter(|t| t.name != "follow" && t.name != "progress").all(|t| t
+                .description
+                .as_deref()
+                .unwrap_or_default()
+                .starts_with("On pi.")),
             "{described:?}"
         );
         assert!(!described.iter().any(|t| t.name == "broker__headers"), "a denied tool is not listed");
@@ -500,7 +504,7 @@ async fn an_agent_uses_every_device_through_hub_mcp() {
     let headers = HashMap::from([(HeaderName::from_static(CALLER_HEADER), HeaderValue::from_static("user_7"))]);
     let agent = Upstream::connect(&format!("{base}/hub/mcp"), headers).await.unwrap();
     let names = |tools: Vec<rmcp::model::Tool>| tools.into_iter().map(|t| t.name.to_string()).collect::<Vec<_>>();
-    assert_eq!(names(agent.tools().await.unwrap()), ["broker__change", "broker__headers", "follow"]);
+    assert_eq!(names(agent.tools().await.unwrap()), ["broker__change", "broker__headers", "follow", "progress"]);
 
     let result = agent.call("broker__headers", None).await.unwrap();
     assert_ne!(result.is_error, Some(true));
@@ -527,7 +531,7 @@ async fn an_agent_uses_every_device_through_hub_mcp() {
     let switched = reqwest::Client::new().post(format!("{base}/hub/api/tool-switches")).json(&switch).send().await.unwrap();
     assert_eq!(switched.status(), 204);
     tokio::time::timeout(Duration::from_secs(5), agent.tools_changed()).await.expect("the agent hears the change");
-    assert_eq!(names(agent.tools().await.unwrap()), ["broker__headers", "follow"]);
+    assert_eq!(names(agent.tools().await.unwrap()), ["broker__headers", "follow", "progress"]);
 }
 
 #[tokio::test]
@@ -565,6 +569,46 @@ async fn an_agent_follows_a_device_tool_as_it_changes() {
     assert!(text.contains("Ended: stopped"), "{text}");
     let (_, after) = pilot.send(Method::GET, "/api/sessions", None).await;
     assert!(after["session"].is_null(), "{after}");
+}
+
+#[tokio::test]
+async fn an_agent_reports_progress_and_the_person_sees_it() {
+    let (pilot, _tower, base, _engine, _link) = linked_broker().await;
+    let headers = HashMap::from([(HeaderName::from_static(CALLER_HEADER), HeaderValue::from_static("user_7"))]);
+    let agent = Upstream::connect(&format!("{base}/hub/mcp"), headers).await.unwrap();
+    let args = |value: Value| value.as_object().unwrap().clone();
+    let started = agent.call("progress", Some(args(json!({ "device": "pi", "seconds": 30 })))).await.unwrap();
+    assert_ne!(started.is_error, Some(true), "{started:?}");
+    let text = started.content[0].as_text().unwrap().text.clone();
+    assert!(text.contains("Asked the person"), "{text}");
+    let id = text.split("(session ").nth(1).and_then(|rest| rest.split(')').next()).expect(&text).to_owned();
+
+    // Nothing shows until the person accepts it on the device: the ask is there, and no progress is showing yet.
+    let asked = pilot.until("/api/sessions", |v| v["ask"]["mode"] == "progress").await;
+    assert!(asked["progress"].is_null(), "{asked}");
+
+    // The person accepts, and only then does the device show the progress.
+    let (status, _) = pilot.send(Method::POST, "/api/sessions/accept", None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let showing = pilot.until("/api/sessions", |v| !v["progress"].is_null()).await;
+    assert!(showing["ask"].is_null(), "{showing}");
+
+    // The agent's step is what the person reads on the device.
+    let step = agent.call("progress", Some(args(json!({ "session": id, "text": "the first step" })))).await.unwrap();
+    assert_ne!(step.is_error, Some(true), "{step:?}");
+    let shown = pilot.until("/api/sessions", |v| v["progress"]["text"] == "the first step").await;
+    assert!(shown["session"].is_null(), "{shown}");
+
+    // The agent is done, and the device stops showing it.
+    let done = agent.call("progress", Some(args(json!({ "session": id })))).await.unwrap();
+    assert_ne!(done.is_error, Some(true), "{done:?}");
+    let after = pilot.until("/api/sessions", |v| v["progress"].is_null()).await;
+    assert!(after["ask"].is_null(), "{after}");
+
+    // A step sent after that hears the session ended, rather than going nowhere.
+    let late = agent.call("progress", Some(args(json!({ "session": id, "text": "one too many" })))).await.unwrap();
+    assert_ne!(late.is_error, Some(true), "{late:?}");
+    assert!(late.content[0].as_text().unwrap().text.contains("ended"), "{late:?}");
 }
 
 /// By connecting alone, on either protocol: what every agent is told, and the skill for those that take one.
@@ -730,7 +774,7 @@ async fn an_agent_on_the_older_protocol_hears_changes_on_its_session() {
     let session = agent.clone().serve_with_lifecycle(transport, ClientLifecycleMode::Initialize).await.unwrap();
     assert_eq!(session.peer_info().unwrap().protocol_version, ProtocolVersion::V_2025_11_25);
     let tools = session.list_all_tools().await.unwrap();
-    assert_eq!(tools.len(), 3);
+    assert_eq!(tools.len(), 4);
 
     tower.devices.notify();
     tokio::time::timeout(Duration::from_secs(5), agent.heard.notified()).await.expect("the older agent hears the change");
@@ -977,7 +1021,14 @@ async fn a_sleeping_device_keeps_its_tools_and_is_woken_to_use_them() {
     // Used, it is woken once, however many ask, and answers them all.
     let person = Upstream::connect(&format!("{address}/hub/mcp"), HashMap::new()).await.unwrap();
     let tools = person.tools().await.unwrap();
-    assert!(tools.iter().filter(|t| t.name != "follow").all(|t| t.description.as_deref().unwrap().starts_with("On iphone.")), "{tools:?}");
+    assert!(
+        tools.iter().filter(|t| t.name != "follow" && t.name != "progress").all(|t| t
+            .description
+            .as_deref()
+            .unwrap()
+            .starts_with("On iphone.")),
+        "{tools:?}"
+    );
     let wakes = async {
         calls.recv().await.unwrap();
         Some(phone.link("iphone"))

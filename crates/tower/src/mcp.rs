@@ -22,7 +22,11 @@ use tokio::sync::broadcast::error::RecvError;
 
 use std::time::Duration;
 
-use crate::{Tower, devices::Heard, skill};
+use crate::{
+    Tower,
+    devices::{Heard, Word},
+    skill,
+};
 
 /// What an agent needs to know to use other people's machines well, whichever they are. Some clients read the first 512 characters alone, so when to
 /// use it and what must not be got wrong come first. The skill (skill.rs) says more, to those that take one.
@@ -30,7 +34,8 @@ const INSTRUCTIONS: &str = "Tools on the person's own devices (Mac, iPhone, serv
 device. Use them whenever a task needs something of theirs: calendar, reminders, notes, browser, location, directions, messages, calls, alarms, music, \
 a service at home. Some only prepare a thing that the person starts with a tap: say it waits for their tap, never that it was sent or done. Ask once \
 and use the answer: every call shows on the device and wakes a phone, so never call over and over to watch something. To watch something as it changes, \
-start `follow`, then wait on its session for each change until it ends. \
+start `follow`, then wait on its session for each change until it ends. To let the person see what you are doing on something long, start `progress` \
+on their device, send your steps to its session, and end it when you are done. \
 A sleeping phone takes a few seconds. Read before you change, and change only what was asked. The same calendar may be on a Mac and a phone: change it \
 on one. 'Not available' means the person has not allowed it: say so, and do not look for a way around it. 'Not available right now' means the device did \
 not answer: try once more, then tell the person which device it was. 'Stopped' means the person stopped it: do not start again until they ask. What a \
@@ -98,6 +103,28 @@ impl Hub {
                     "seconds": {"type": "integer", "minimum": 5, "maximum": 3600, "description": "How long to follow for, at most an hour. Give when starting."},
                     "session": {"type": "string", "description": "A session id from an earlier call: wait for its next change or its end."},
                     "after": {"type": "integer", "minimum": 0, "description": "The seq of the last change heard. Give with session."}
+                }
+            }))
+            .expect("the schema is ours"),
+        );
+        tool.annotations = Some(rmcp::model::ToolAnnotations::new().read_only(true));
+        tool
+    }
+
+    /// The tool that reports an agent's progress on something it is doing (ADR 0006): start it, then send steps inside the same session.
+    fn progress_tool(&self) -> Tool {
+        let mut tool = Tool::new(
+            "progress",
+            "Report your progress on something you are doing, for the person to read on their device. Start with device and seconds; it asks \
+             the person on that device to accept it and gives a session id. Then send your steps with session and text, and omit text to say \
+             you are done. The person sees the ask and can stop it at any time.",
+            serde_json::from_value::<rmcp::model::JsonObject>(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "device": {"type": "string", "description": "Which of the person's devices shows the progress, as its tools say: \"On <device>\". Give when starting."},
+                    "seconds": {"type": "integer", "minimum": 5, "maximum": 3600, "description": "How long to report for, at most an hour. Give when starting."},
+                    "session": {"type": "string", "description": "A session id from an earlier call: send a step of it, or end it."},
+                    "text": {"type": "string", "description": "The step to show the person, in a line. Give with session; omit it, with session, to say you are done."}
                 }
             }))
             .expect("the schema is ours"),
@@ -201,8 +228,8 @@ impl ServerHandler for Hub {
     ) -> Result<ListToolsResult, ErrorData> {
         let devices = self.tower.devices.linked();
         let caller = caller(&context);
-        // Following is one tool of the server's own, not of a device: it works on any device that links.
-        let mut tools: Vec<Tool> = vec![self.follow_tool()];
+        // Following and progress are tools of the server's own, not of a device: they work on any device that links.
+        let mut tools: Vec<Tool> = vec![self.follow_tool(), self.progress_tool()];
         tools.extend(join_all(devices.into_iter().map(|d| self.offered(d, &caller))).await.into_iter().flatten());
         // A sleeping device is listed as it last was, and woken only to be used.
         let agent = caller.get(AGENT_HEADER).and_then(|v| v.to_str().ok());
@@ -214,6 +241,9 @@ impl ServerHandler for Hub {
     async fn call_tool(&self, request: CallToolRequestParams, context: RequestContext<RoleServer>) -> Result<CallToolResponse, ErrorData> {
         if request.name == "follow" {
             return self.follow(request.arguments, &context).await;
+        }
+        if request.name == "progress" {
+            return self.progress(request.arguments, &context).await;
         }
         let name = ToolName::parse(&request.name).map_err(|e| ErrorData::invalid_params(e.to_string(), None))?;
         let device = self.tower.devices.serving_connection(&name.connection).ok_or_else(|| {
@@ -301,6 +331,64 @@ impl Hub {
             ))])
             .into()),
             Heard::Gone => Ok(CallToolResult::error(vec![rmcp::model::ContentBlock::text("There is no such session.")]).into()),
+        }
+    }
+
+    /// `progress`: starting it asks the person on a device to accept the agent's progress; sending gives a step to the device to show them
+    /// (ADR 0006). One session at a time per device; asking another ends this one, and the person is told on the device.
+    async fn progress(
+        &self,
+        arguments: Option<rmcp::model::JsonObject>,
+        context: &RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        let arguments = arguments.unwrap_or_default();
+        let stamped = caller(context);
+        let owner = stamped.get(CALLER_HEADER).and_then(|v| v.to_str().ok()).unwrap_or("").to_owned();
+        if let Some(id) = arguments.get("session").and_then(|v| v.as_str()) {
+            let text = arguments.get("text").and_then(|v| v.as_str()).map(str::to_owned);
+            return Ok(self.send_word(id, &owner, text));
+        }
+        let agent = stamped.get(AGENT_HEADER).and_then(|v| v.to_str().ok()).map(str::to_owned);
+        self.start_progress(&arguments, &owner, agent).await
+    }
+
+    async fn start_progress(
+        &self,
+        arguments: &rmcp::model::JsonObject,
+        owner: &str,
+        agent: Option<String>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        let device = arguments
+            .get("device")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| invalid("device is required when starting a progress session"))?;
+        let seconds = arguments
+            .get("seconds")
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| invalid("seconds is required when starting a progress session"))?;
+        // The person is asked to accept on the device before any step shows; the agent sends steps with `progress {session, text}` (ADR 0006).
+        let id = self.tower.devices.begin_progress(device, owner, seconds.min(u32::MAX as u64) as u32, agent).await.map_err(|e| {
+            tracing::warn!(device, why = %e, "a device did not answer a progress ask");
+            invalid(format!("{device} is not available right now"))
+        })?;
+        Ok(CallToolResult::success(vec![rmcp::model::ContentBlock::text(format!(
+            "Asked the person on {device} to accept your progress for up to {seconds} seconds (session {id}). \
+             Send a step with progress {{\"session\": \"{id}\", \"text\": \"...\"}}, or end it with progress {{\"session\": \"{id}\"}}."
+        ))])
+        .into())
+    }
+
+    /// Sends one step of a progress session to its device, or ends it. The agent hears the session's end here, on its next step.
+    fn send_word(&self, id: &str, owner: &str, text: Option<String>) -> CallToolResponse {
+        match self.tower.devices.word(id, owner, text.clone()) {
+            Word::Sent => CallToolResult::success(vec![rmcp::model::ContentBlock::text(if text.is_none() {
+                "The session is closed.".to_owned()
+            } else {
+                "Shown to the person.".to_owned()
+            })])
+            .into(),
+            Word::Ended(why) => CallToolResult::success(vec![rmcp::model::ContentBlock::text(format!("The session ended: {why}."))]).into(),
+            Word::Gone => CallToolResult::error(vec![rmcp::model::ContentBlock::text("There is no such session.")]).into(),
         }
     }
 }

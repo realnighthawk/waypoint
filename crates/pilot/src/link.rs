@@ -233,6 +233,15 @@ async fn talk(state: &AppState, frames: &mut Frames, sleeps: bool) -> anyhow::Re
                     let (state, say) = (state.clone(), say.clone());
                     tokio::spawn(async move { sessions::ask(state, id, request, say).await });
                 }
+                Down::Progress { id, seconds, agent } => {
+                    // One at a time: it waits beside the link for the person to accept, then shows the agent's steps as they arrive.
+                    let (state, say) = (state.clone(), say.clone());
+                    tokio::spawn(async move { sessions::progress(state, id, seconds, agent, say).await });
+                }
+                Down::Words { id, text } => {
+                    // A step of a progress session: shown if that session is showing now, dropped otherwise.
+                    sessions::word(state, &id, text).await;
+                }
                 Down::Refused { reason, .. } => bail!("Tower dropped the link: {reason}"),
                 other => bail!("Tower sent {other:?} out of turn"),
             },
