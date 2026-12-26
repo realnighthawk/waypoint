@@ -488,14 +488,19 @@ pub async fn run(state: AppState, id: String, request: FollowRequest, say: Say) 
     let links = state.links.clone();
     let db = state.db.clone();
     let running = state.sessions.clone();
+    // A source that knows its own changes says them; any other is read again and again (ADR 0006).
+    let watched = links.watch(&tool.connection, &tool.tool, arguments.as_ref()).map(|w| Arc::new(Mutex::new(w)));
     // Read what is followed again on every change of it, and say it when it changed.
     let read = move || -> BoxFuture<'static, Result<String, String>> {
-        let (links, db, tool, arguments) = (links.clone(), db.clone(), tool.clone(), arguments.clone());
+        let (links, db, tool, arguments, watched) = (links.clone(), db.clone(), tool.clone(), arguments.clone(), watched.clone());
         Box::pin(async move {
             // Whether it is switched on is asked of the device each time: a switch changes what may be followed.
             let on = tools::enabled(&db, &tool.connection, &tool.tool).await.map_err(|e| e.to_string())?;
             if !on.unwrap_or(false) {
                 return Err(format!("{tool} is not available"));
+            }
+            if let Some(watched) = watched {
+                return watched.lock().await.recv().await.unwrap_or_else(|| Err(format!("{tool} stopped saying what changed")));
             }
             let last = String::new();
             loop {

@@ -102,6 +102,13 @@ impl Links {
         }
     }
 
+    /// A tool's answers as they change, if its connection can say them (`Session::watch`).
+    pub fn watch(&self, name: &str, tool: &str, arguments: Option<&JsonObject>) -> Option<crate::adapter::Watch> {
+        let shared = self.links.lock().unwrap().get(name).map(|l| l.shared.clone())?;
+        let session = shared.session.read().unwrap().clone()?;
+        session.watch(tool, arguments)
+    }
+
     /// What a call is about, if its connection says.
     pub fn about(&self, name: &str, tool: &str, arguments: Option<&JsonObject>) -> Option<String> {
         let shared = self.links.lock().unwrap().get(name).map(|l| l.shared.clone())?;

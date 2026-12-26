@@ -7,7 +7,7 @@ use adapter_mcp::McpAdapter;
 use anyhow::{Context, anyhow};
 use async_trait::async_trait;
 use pilot::{
-    adapter::{Adapter, AdapterError, Session},
+    adapter::{Adapter, AdapterError, Session, Watch},
     connections::Target,
 };
 use rmcp::model::{CallToolResult, ContentBlock, JsonObject, Tool};
@@ -41,6 +41,34 @@ pub trait Capability: Send + Sync {
     fn about(&self, tool: String, arguments: String) -> Result<Option<String>, CapabilityError>;
     /// Runs one, with a JSON object of arguments. The answer goes to the agent as text.
     async fn call(&self, tool: String, arguments: String) -> Result<String, CapabilityError>;
+    /// Says a tool's answer to `changes` each time it changes, while it is followed (ADR 0006), if this capability knows its own
+    /// changes; then true. False: it does not, and the follow calls the tool over and over instead. Stop once `changes` says
+    /// nobody follows any more.
+    fn watch(&self, tool: String, arguments: String, changes: Arc<Changes>) -> Result<bool, CapabilityError>;
+}
+
+/// Where a capability says the changes of a tool it watches.
+#[derive(uniffi::Object)]
+pub struct Changes {
+    said: tokio::sync::mpsc::UnboundedSender<Result<String, String>>,
+}
+
+#[uniffi::export]
+impl Changes {
+    /// The tool's answer now, as `call` would give it. False once nobody follows it: stop watching.
+    pub fn said(&self, answer: String) -> bool {
+        self.said.send(Ok(answer)).is_ok()
+    }
+
+    /// Why it cannot go on, which ends the follow. False if nobody followed it any more.
+    pub fn failed(&self, reason: String) -> bool {
+        self.said.send(Err(reason)).is_ok()
+    }
+
+    /// Whether anybody still follows it.
+    pub fn followed(&self) -> bool {
+        !self.said.is_closed()
+    }
 }
 
 /// The app's capabilities by name, and MCP servers for every other address.
@@ -60,6 +88,10 @@ impl Adapter for Capabilities {
 
 struct Open(Arc<dyn Capability>);
 
+fn as_json(arguments: Option<&JsonObject>) -> String {
+    arguments.map_or_else(|| "{}".to_owned(), |a| serde_json::Value::from(a.clone()).to_string())
+}
+
 #[async_trait]
 impl Session for Open {
     async fn tools(&self) -> Result<Vec<Tool>, AdapterError> {
@@ -68,8 +100,13 @@ impl Session for Open {
     }
 
     fn about(&self, tool: &str, arguments: Option<&JsonObject>) -> Option<String> {
-        let arguments = arguments.map_or_else(|| "{}".to_owned(), |a| serde_json::Value::from(a.clone()).to_string());
-        self.0.about(tool.to_owned(), arguments).ok().flatten()
+        self.0.about(tool.to_owned(), as_json(arguments)).ok().flatten()
+    }
+
+    fn watch(&self, tool: &str, arguments: Option<&JsonObject>) -> Option<Watch> {
+        let (said, watch) = tokio::sync::mpsc::unbounded_channel();
+        // Refused or not known to it: it is read over and over instead, as before.
+        self.0.watch(tool.to_owned(), as_json(arguments), Arc::new(Changes { said })).unwrap_or(false).then_some(watch)
     }
 
     async fn call(&self, tool: &str, arguments: Option<JsonObject>, _: Option<&str>) -> Result<CallToolResult, AdapterError> {

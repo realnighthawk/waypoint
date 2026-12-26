@@ -23,7 +23,7 @@ use tokio::runtime::Runtime;
 use tower::ServiceExt;
 
 use capability::{Capabilities, SCHEME};
-pub use capability::{Capability, CapabilityError};
+pub use capability::{Capability, CapabilityError, Changes};
 
 uniffi::setup_scaffolding!();
 

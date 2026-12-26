@@ -22,6 +22,9 @@ pub enum AdapterError {
     Failed(#[from] anyhow::Error),
 }
 
+/// What a watched tool says as it changes: each answer, or why it cannot go on (`Session::watch`).
+pub type Watch = tokio::sync::mpsc::UnboundedReceiver<Result<String, String>>;
+
 #[async_trait]
 pub trait Adapter: Send + Sync + 'static {
     /// Opens a connection. The core calls this again, with backoff, whenever a session fails.
@@ -39,6 +42,13 @@ pub trait Session: Send + Sync + 'static {
 
     /// What a call is about, for the person's log: the button it presses, say. Never what the person or the agent wrote.
     fn about(&self, _tool: &str, _arguments: Option<&JsonObject>) -> Option<String> {
+        None
+    }
+
+    /// Says a tool's answer each time it changes, if this session can tell: a source that knows its own changes is not read again
+    /// and again while it is followed (ADR 0006). None: it cannot, and a follow reads the tool over and over instead. Each item is
+    /// the answer as the tool would give it now, or why it cannot go on; watching ends when the receiver is dropped.
+    fn watch(&self, _tool: &str, _arguments: Option<&JsonObject>) -> Option<Watch> {
         None
     }
 

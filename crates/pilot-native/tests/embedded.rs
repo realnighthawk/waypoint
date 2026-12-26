@@ -10,7 +10,7 @@ use std::{
 };
 
 use axum::{Router, body::Body, http::Request};
-use pilot_native::{Capability, CapabilityError, InUse, LinkState, Observer, Offer, Pilot, Settings};
+use pilot_native::{Capability, CapabilityError, Changes, InUse, LinkState, Observer, Offer, Pilot, Settings};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
@@ -40,6 +40,10 @@ impl Capability for Clock {
             std::future::pending::<()>().await;
         }
         Ok(format!("{tool} {arguments}"))
+    }
+
+    fn watch(&self, _: String, _: String, _: Arc<Changes>) -> Result<bool, CapabilityError> {
+        Ok(false)
     }
 }
 

@@ -46,6 +46,9 @@ extension OnDevice {
 
     func about(tool: String, arguments: String) throws -> String? { nil }
 
+    /// Most capabilities do not know their own changes, so a follow calls them over and over instead (ADR 0006).
+    func watch(tool: String, arguments: String, changes: Changes) throws -> Bool { false }
+
     func offer(on mac: String) -> Offer { Offer(name: name, displayName: title, description: "\(summary) On \(mac).", capability: self) }
 }
 
