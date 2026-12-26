@@ -48,6 +48,10 @@ EXPOSE 8000
 ENTRYPOINT ["/usr/local/bin/pilot"]
 
 FROM runtime AS tower
+# glibc gives each worker thread a pool of its own and keeps each pool's peak. Tower's tool lists are large and come in bursts, so the
+# peaks added up past its memory limit; two pools reuse the same memory (measured: it rose without end to 256 MiB, and with two it
+# levelled off near 100 MiB).
+ENV MALLOC_ARENA_MAX=2
 COPY --from=build /out/tower /usr/local/bin/tower
 EXPOSE 8100
 ENTRYPOINT ["/usr/local/bin/tower"]
