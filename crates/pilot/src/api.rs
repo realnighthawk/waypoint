@@ -78,6 +78,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/tower", axum::routing::delete(forget_tower))
         .route("/api/rules", get(policy::list).post(policy::change))
         .route("/api/sessions", get(sessions::list))
+        .route("/api/sessions/accept", post(sessions::accept))
         .route("/api/sessions/stop", post(sessions::stop))
         .route("/api/usage", get(calls::usage))
         .route("/api/calls", get(calls::list))

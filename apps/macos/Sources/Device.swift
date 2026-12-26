@@ -31,6 +31,8 @@ final class Device {
     private(set) var inUse: [InUse] = []
     /// What this Mac is following for an agent, if anything (ADR 0006).
     private(set) var following: Following?
+    /// An agent's ask to follow something here, waiting for the person's answer, if any (ADR 0006).
+    private(set) var asking: Asking?
     /// How this Mac stands, as the person sees it.
     var shown: Status { stopped && status == .linked ? .stopped : status }
     /// The capabilities the person has allowed, by name.
@@ -68,15 +70,22 @@ final class Device {
     /// Tries Tower now, if it is not linked.
     func dial() { pilot?.dial() }
 
-    /// What this Mac is following for an agent, read again while the panel is open.
+    /// What this Mac is following for an agent, and any ask waiting for the person, read again while the panel is open.
     func refreshFollowing() async {
-        struct Answer: Decodable { let session: Following? }
-        following = (try? Wire.decoder.decode(Answer.self, from: Data(try await ask("GET", "/api/sessions").utf8)))?.session
+        struct Answer: Decodable { let session: Following?; let ask: Asking? }
+        let answer = try? Wire.decoder.decode(Answer.self, from: Data(try await ask("GET", "/api/sessions").utf8))
+        (following, asking) = (answer?.session, answer?.ask)
     }
 
-    /// The person ends what is being followed.
+    /// The person ends what is being followed, or declines the ask waiting for them.
     func stopFollowing() async {
         _ = try? await ask("POST", "/api/sessions/stop")
+        await refreshFollowing()
+    }
+
+    /// The person accepts the ask waiting for them, so its session runs.
+    func acceptFollowing() async {
+        _ = try? await ask("POST", "/api/sessions/accept")
         await refreshFollowing()
     }
 
