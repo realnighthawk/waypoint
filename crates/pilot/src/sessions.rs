@@ -427,6 +427,9 @@ async fn show(sessions: Arc<Sessions>, id: String, seconds: u32, say: Say) {
     let (words, mut steps) = mpsc::unbounded_channel();
     *sessions.progress.lock().await = Some(Progressing { id: id.clone(), seconds, text: None, words, stop });
     sessions.changed.send(()).ok();
+    // Tower holds the ask until it hears the answer, and offers it again to each link that connects; a follow's first word is
+    // that answer, and this is progress's.
+    let _ = say.send(Up::Follow { id: id.clone(), state: FollowState::Started, seq: 0, text: None });
 
     // One deadline for the whole session; the steps do not start the time over.
     let deadline = tokio::time::sleep(Duration::from_secs(u64::from(seconds)));
@@ -818,6 +821,9 @@ mod tests {
         .await
         .expect("it is shown");
         assert_eq!((shown.id.as_str(), shown.text), ("p", None));
+        // Tower hears it was accepted, so it stops offering the ask to each link that connects.
+        let started = tokio::time::timeout(Duration::from_secs(1), frames.recv()).await.unwrap().unwrap();
+        assert!(matches!(&started, Up::Follow { id, state: FollowState::Started, .. } if id == "p"), "{started:?}");
 
         // The steps arrive, and the latest is what is shown.
         word(&state, "p", Some("the first step".into())).await;
@@ -881,6 +887,9 @@ mod tests {
         .expect("it is shown");
         state.sessions.stop().await;
         showing.await.unwrap();
+        // First that it began, when accepted; then why it ended.
+        let started = tokio::time::timeout(Duration::from_secs(1), frames.recv()).await.unwrap().unwrap();
+        assert!(matches!(&started, Up::Follow { state: FollowState::Started, .. }), "{started:?}");
         let ended = tokio::time::timeout(Duration::from_secs(1), frames.recv()).await.unwrap().unwrap();
         assert!(matches!(&ended, Up::Follow { state: FollowState::Ended, text: Some(text), .. } if text == "stopped"), "{ended:?}");
         assert!(state.sessions.progressing().await.is_none());

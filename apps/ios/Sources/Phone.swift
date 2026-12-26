@@ -46,9 +46,18 @@ final class Phone {
     @ObservationIgnored private var sleepsWhenDone = false
     /// Answering an ask from its notification: Pilot is kept until it is answered, however soon the person locks the phone.
     @ObservationIgnored private var answering = false
+    /// The time iOS gives the app to keep showing an agent's progress off the screen, while it does.
+    @ObservationIgnored private var showingFor = UIBackgroundTaskIdentifier.invalid
+    private func endShowingFor() {
+        guard showingFor != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(showingFor)
+        showingFor = .invalid
+    }
     private var onScreen: Bool { UIApplication.shared.applicationState == .active }
     /// The session whose sign shows on the Lock Screen and in the Dynamic Island (ADR 0006 decision 2), so a new one gets its own.
     @ObservationIgnored private var signFor: String?
+    /// The step the sign shows, for progress.
+    @ObservationIgnored private var signStep: String?
     /// Who asked for the session the person accepted, for its sign: the session itself does not say.
     @ObservationIgnored private var acceptedFrom: String?
 
@@ -62,6 +71,7 @@ final class Phone {
 
     /// On the screen again.
     func wake() {
+        endShowingFor()
         // Turned in Control Center meanwhile, perhaps while this app stayed on the screen.
         if pilot == nil || isOn != Station.isOn {
             isOn = Station.isOn
@@ -81,6 +91,12 @@ final class Phone {
     func sleep() {
         // Kept for the session; let go of once it ends (`refreshSessions`), or the extension a call wakes waits on this one's database.
         if LocationTracking.shared.running || answering { return sleepsWhenDone = true }
+        // An agent's progress showing: kept for it too. Nothing keeps the app running for it as location does, so it has the time iOS
+        // gives an app finishing something, which a glance at the Home Screen or the Dynamic Island stays within.
+        if progressing != nil {
+            if showingFor == .invalid { showingFor = UIApplication.shared.beginBackgroundTask { [weak self] in self?.endShowingFor() } }
+            return sleepsWhenDone = true
+        }
         sleepsWhenDone = false
         sessionPoll?.cancel()
         sessionPoll = nil
@@ -149,28 +165,61 @@ final class Phone {
         (following, asking, progressing) = (answer.session, answer.ask, answer.progress)
         // The session ended or was stopped: stop keeping location flowing, so the phone can sleep again.
         if answer.session == nil, !answering, LocationTracking.shared.running { LocationTracking.shared.end() }
-        await showSign(for: answer.session)
+        await showSign(for: Self.sign(following: answer.session, progress: answer.progress, by: acceptedFrom))
         // The session it was kept for has ended with the app off the screen: let go of Pilot as leaving the screen would have.
-        if answer.session == nil, answer.ask == nil, sleepsWhenDone, !answering, !onScreen { sleep() }
+        if answer.progress == nil { endShowingFor() }
+        if answer.session == nil, answer.progress == nil, answer.ask == nil, sleepsWhenDone, !answering, !onScreen { sleep() }
     }
 
-    /// Shows the sign while a session runs, and takes it down when it ends. A sign is started only with the app on the screen,
-    /// as iOS asks: the person has just accepted there.
-    private func showSign(for now: Following?) async {
+    /// What the sign says of the session running now, a follow or an agent's progress; none if neither runs.
+    private struct Sign: Equatable {
+        let id, headline, symbol: String
+        let seconds: Int
+        let step: String?
+    }
+
+    private static func sign(following: Following?, progress: Progress?, by agent: String?) -> Sign? {
+        let by = agent.map(Agent.name(of:)) ?? "An agent"
+        if let now = following {
+            return Sign(id: now.id, headline: "\(by) is following \(now.said)", symbol: now.tool.hasPrefix("location__") ? "location.fill" : "eye.fill",
+                        seconds: now.seconds, step: nil)
+        }
+        if let now = progress {
+            return Sign(id: now.id, headline: "\(by) is reporting progress", symbol: "text.bubble.fill", seconds: now.seconds, step: now.text)
+        }
+        return nil
+    }
+
+    /// Shows the sign while a session runs, with its latest step, and takes it down when it ends. A sign is started only with the
+    /// app on the screen, as iOS asks: the person has just accepted there.
+    private func showSign(for now: Sign?) async {
+        if let now, signFor == now.id {
+            if now.step != signStep {
+                signStep = now.step
+                await Self.update(signs: now.step)
+            }
+            return
+        }
         guard signFor != now?.id else { return }
-        signFor = nil
+        (signFor, signStep) = (nil, nil)
         await Self.takeDownSigns()
         guard let now, ActivityAuthorizationInfo().areActivitiesEnabled else { return }
-        let attributes = SessionActivity(
-            by: acceptedFrom.map(Agent.name(of:)) ?? "An agent", what: now.said, endsAt: .now.addingTimeInterval(TimeInterval(now.seconds)),
-            symbol: now.tool.hasPrefix("location__") ? "location.fill" : "eye.fill")
+        let attributes = SessionActivity(headline: now.headline, endsAt: .now.addingTimeInterval(TimeInterval(now.seconds)), symbol: now.symbol)
+        let content = ActivityContent(state: SessionActivity.ContentState(step: now.step), staleDate: attributes.endsAt)
         // iOS starts one only with the app on the screen; refused, it is asked again on the next reading, until it shows.
-        if (try? Activity.request(attributes: attributes, content: .init(state: .init(), staleDate: attributes.endsAt))) != nil { signFor = now.id }
+        if (try? Activity.request(attributes: attributes, content: content)) != nil { (signFor, signStep) = (now.id, now.step) }
     }
 
     /// Every sign this app shows, also one left from before the app was last stopped.
     nonisolated private static func takeDownSigns() async {
         for sign in Activity<SessionActivity>.activities { await sign.end(nil, dismissalPolicy: .immediate) }
+    }
+
+    /// The sign showing now, with the agent's latest step.
+    nonisolated private static func update(signs step: String?) async {
+        for sign in Activity<SessionActivity>.activities {
+            await sign.update(ActivityContent(state: SessionActivity.ContentState(step: step), staleDate: sign.content.staleDate))
+        }
     }
 
     /// The person answered an ask on its notification. The app may have only just started, so its link and the ask Tower offers it
