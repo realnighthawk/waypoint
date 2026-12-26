@@ -42,6 +42,11 @@ final class Phone {
     @ObservationIgnored private var pilot: Pilot?
     /// Reads sessions while the phone is shown or a session runs, so an ask shows and a session's end is noticed (ADR 0006).
     @ObservationIgnored private var sessionPoll: Task<Void, Never>?
+    /// Off the screen while a session ran, so Pilot was kept for it: let go of it when the session ends.
+    @ObservationIgnored private var sleepsWhenDone = false
+    /// Answering an ask from its notification: Pilot is kept until it is answered, however soon the person locks the phone.
+    @ObservationIgnored private var answering = false
+    private var onScreen: Bool { UIApplication.shared.applicationState == .active }
     /// The session whose sign shows on the Lock Screen and in the Dynamic Island (ADR 0006 decision 2), so a new one gets its own.
     @ObservationIgnored private var signFor: String?
     /// Who asked for the session the person accepted, for its sign: the session itself does not say.
@@ -74,7 +79,9 @@ final class Phone {
     /// Off the screen: iOS will stop this app where it stands, so it lets go of the link and its database first — unless a
     /// session is running, which background location keeps alive and whose link must stay for it to say what it follows (ADR 0006).
     func sleep() {
-        if LocationTracking.shared.running { return }
+        // Kept for the session; let go of once it ends (`refreshSessions`), or the extension a call wakes waits on this one's database.
+        if LocationTracking.shared.running || answering { return sleepsWhenDone = true }
+        sleepsWhenDone = false
         sessionPoll?.cancel()
         sessionPoll = nil
         let task = UIApplication.shared.beginBackgroundTask()
@@ -135,13 +142,16 @@ final class Phone {
     /// What this phone is following or showing for an agent, and any ask waiting for the person, as Pilot says it (ADR 0006).
     func refreshSessions() async {
         struct Answer: Decodable { let session: Following?; let ask: Asking?; let progress: Progress? }
-        guard let pilot else { return }
-        let said = try? await pilot.request(method: "GET", path: "/api/sessions", body: nil)
-        let answer = said.flatMap { try? Wire.decoder.decode(Answer.self, from: Data($0.utf8)) }
-        (following, asking, progressing) = (answer?.session, answer?.ask, answer?.progress)
+        // Not read this time: nothing is known to have changed, so nothing is ended for it. The next reading is two seconds away.
+        guard let pilot, let said = try? await pilot.request(method: "GET", path: "/api/sessions", body: nil),
+              let answer = try? Wire.decoder.decode(Answer.self, from: Data(said.utf8))
+        else { return }
+        (following, asking, progressing) = (answer.session, answer.ask, answer.progress)
         // The session ended or was stopped: stop keeping location flowing, so the phone can sleep again.
-        if answer?.session == nil, LocationTracking.shared.running { LocationTracking.shared.end() }
-        await showSign(for: answer?.session)
+        if answer.session == nil, !answering, LocationTracking.shared.running { LocationTracking.shared.end() }
+        await showSign(for: answer.session)
+        // The session it was kept for has ended with the app off the screen: let go of Pilot as leaving the screen would have.
+        if answer.session == nil, answer.ask == nil, sleepsWhenDone, !answering, !onScreen { sleep() }
     }
 
     /// Shows the sign while a session runs, and takes it down when it ends. A sign is started only with the app on the screen,
@@ -165,15 +175,29 @@ final class Phone {
 
     /// The person answered an ask on its notification. The app may have only just started, so its link and the ask Tower offers it
     /// again may be a moment away: it waits for the ask a little, then answers it as the buttons in the app do.
-    func answer(accept: Bool) async {
+    func answer(accept: Bool, following tool: String? = nil) async {
+        answering = true
+        // iOS stops an app moments after the phone locks unless something keeps it running, and the ask may take a while to reach
+        // a cold start. Approving a follow of location begins it now, while the app is on the screen as iOS asks, which keeps the
+        // app running until the ask is here; any other answer has the few seconds iOS gives an app finishing something.
+        if accept, tool?.hasPrefix("location__") == true { LocationTracking.shared.begin() }
+        let finishing = UIApplication.shared.beginBackgroundTask()
+        defer { UIApplication.shared.endBackgroundTask(finishing) }
         if pilot == nil { start() }
         pollSessions()
-        for _ in 0..<60 where asking == nil {
+        // Started cold, linking and being offered the ask again can take a while.
+        for _ in 0..<120 where asking == nil {
             try? await Task.sleep(for: .milliseconds(250))
             await refreshSessions()
         }
-        guard asking != nil else { return } // it ended meanwhile: nothing to answer
-        if accept { await acceptSession() } else { await stopSession() }
+        if asking != nil { // else it ended meanwhile: nothing to answer
+            if accept { await acceptSession() } else { await stopSession() }
+        }
+        answering = false
+        // Begun for an ask that never came: nothing to keep location flowing for.
+        if following == nil, LocationTracking.shared.running { LocationTracking.shared.end() }
+        // Off the screen meanwhile, with no session to keep it for: let go of Pilot, as leaving the screen does.
+        if sleepsWhenDone || !onScreen, !LocationTracking.shared.running { sleep() }
     }
 
     /// The person accepts the ask waiting for them, so its session runs. A location follow starts keeping location flowing

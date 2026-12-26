@@ -13,7 +13,11 @@ final class NotificationService: UNNotificationServiceExtension, @unchecked Send
             $0 = { said in
                 content.body = said.text
                 // An ask is answered on the notification itself: Approve, or Decline.
-                if said.asks { content.categoryIdentifier = SessionAsk.category }
+                if said.asks {
+                    content.categoryIdentifier = SessionAsk.category
+                    // What it asks to follow, so Approve can begin what keeps the app running before the ask itself reaches it.
+                    content.userInfo[SessionAsk.toolKey] = said.tool
+                }
                 handler(content)
             }
         }
@@ -33,7 +37,9 @@ final class NotificationService: UNNotificationServiceExtension, @unchecked Send
 struct Said: ExpressibleByStringInterpolation, Sendable {
     let text: String
     var asks = false
-    init(text: String, asks: Bool = false) { (self.text, self.asks) = (text, asks) }
+    /// For an ask to follow: `<connection>__<tool>`.
+    var tool: String?
+    init(text: String, asks: Bool = false, tool: String? = nil) { (self.text, self.asks, self.tool) = (text, asks, tool) }
     init(stringLiteral text: String) { self.init(text: text) }
     init(stringInterpolation: DefaultStringInterpolation) { self.init(text: String(stringInterpolation: stringInterpolation)) }
 }
@@ -98,6 +104,6 @@ private enum Answer {
             let ask = (try? Wire.decoder.decode(Asked.self, from: Data(said.utf8)))?.ask
         else { return nil }
         let by = ask.agent.map(Agent.name(of:)) ?? "An agent"
-        return Said(text: ask.isProgress ? "\(by) wants to report progress on this phone." : "\(by) wants to follow this phone.", asks: true)
+        return Said(text: ask.isProgress ? "\(by) wants to report progress on this phone." : "\(by) wants to follow this phone.", asks: true, tool: ask.isProgress ? nil : ask.tool)
     }
 }

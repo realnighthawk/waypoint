@@ -51,8 +51,9 @@ final class AppDelegate: NSObject, UIApplicationDelegate, @preconcurrency UNUser
         if response.notification.request.content.categoryIdentifier == SessionAsk.category,
            [SessionAsk.approve, SessionAsk.decline].contains(response.actionIdentifier) {
             let accept = response.actionIdentifier == SessionAsk.approve
+            let tool = response.notification.request.content.userInfo[SessionAsk.toolKey] as? String
             Task {
-                await Phone.shared.answer(accept: accept)
+                await Phone.shared.answer(accept: accept, following: tool)
                 done()
             }
             return
