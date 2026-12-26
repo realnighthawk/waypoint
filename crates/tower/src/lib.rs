@@ -8,6 +8,7 @@ pub mod devices;
 pub mod events;
 pub mod hub;
 pub mod jwt;
+pub mod kept;
 pub mod key;
 pub mod kubernetes;
 pub mod link;
@@ -45,6 +46,10 @@ impl Tower {
     pub async fn remember(&self) -> sqlx::Result<()> {
         for (id, wake, declared, offers) in records::sleeping(&self.db).await? {
             self.devices.asleep(id, wake, declared, offers);
+        }
+        // And the sessions that were open (ADR 0007 decision 6).
+        for open in kept::open(&self.db).await? {
+            self.devices.restore(open);
         }
         Ok(())
     }

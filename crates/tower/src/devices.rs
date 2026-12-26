@@ -40,6 +40,11 @@ pub struct Devices {
     http: reqwest::Client,
 }
 
+/// How a session ends when its agent says it is done with it.
+pub const AGENT_DONE: &str = "the agent is done";
+/// How a session ends when another is asked for on its device: one at a time.
+pub const REPLACED: &str = "another session on the device took its place";
+
 /// A session a device is following or reporting progress on for someone. One at a time per device.
 #[derive(Clone)]
 struct Session {
@@ -287,26 +292,49 @@ impl Devices {
     /// Asks a device to follow something for a bounded time (ADR 0006), and gives the session's id. Its own words come back as `Up::Follow`.
     /// The ask waits on the device's own link, which is the only stream it reads frames from; one that sleeps is woken first, as for any request.
     pub async fn begin(&self, device: &str, owner: &str, request: FollowRequest) -> Result<String, RequestError> {
-        self.open(device, owner, move |id| Down::Follow { id, request }).await
+        let id = Self::new_id();
+        self.open(device, owner, Down::Follow { id: id.clone(), request }).await.map(|()| id)
     }
 
     /// Asks a device to show the person an agent's progress on something it is doing, for a bounded time (ADR 0006), and gives the session's id.
     /// The agent's steps go to the device as `word`; the ask and the steps wait on the device's own link, as for `begin`.
     pub async fn begin_progress(&self, device: &str, owner: &str, seconds: u32, agent: Option<String>) -> Result<String, RequestError> {
-        self.open(device, owner, move |id| Down::Progress { id, seconds, agent }).await
+        let id = Self::new_id();
+        self.open(device, owner, Down::Progress { id: id.clone(), seconds, agent }).await.map(|()| id)
     }
 
-    /// Opens one session with the ask `make` builds for its id: held before the link is woken, so an ask made while it links is not lost.
-    async fn open(&self, device: &str, owner: &str, make: impl FnOnce(String) -> Down) -> Result<String, RequestError> {
+    /// An id for a new session, unique to this Tower.
+    pub fn new_id() -> String {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|s| s.as_nanos()).unwrap_or_default();
-        let id = format!("{nanos:x}-{}", NEXT.fetch_add(1, Ordering::Relaxed));
+        format!("{nanos:x}-{}", NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+
+    /// The session open on a device now, if one is: asking for another ends it.
+    pub fn open_on(&self, device: &str) -> Option<String> {
+        self.sessions.lock().unwrap().get(device).filter(|s| s.said.ended.is_none()).map(|s| s.id.clone())
+    }
+
+    /// Holds a session again as Tower kept it, when Tower starts: its ask, if not answered, is offered to the device's next link.
+    pub fn restore(&self, open: crate::kept::Open) {
+        let session =
+            Session { id: open.id, owner: open.owner, ask: open.ask, ask_sent: false, pending: VecDeque::new(), said: Updates::default() };
+        self.sessions.lock().unwrap().insert(open.device, session);
+    }
+
+    /// Opens one session with its ask, whose id is the session's (`new_id`): held before the link is woken, so an ask made while it links is
+    /// not lost.
+    pub async fn open(&self, device: &str, owner: &str, ask: Down) -> Result<(), RequestError> {
+        let id = match &ask {
+            Down::Follow { id, .. } | Down::Progress { id, .. } => id.clone(),
+            other => unreachable!("not an ask: {other:?}"),
+        };
         self.sessions.lock().unwrap().insert(
             device.to_owned(),
             Session {
                 id: id.clone(),
                 owner: owner.to_owned(),
-                ask: Some(make(id.clone())),
+                ask: Some(ask),
                 ask_sent: false,
                 pending: VecDeque::new(),
                 said: Updates::default(),
@@ -321,7 +349,7 @@ impl Devices {
             }
             return Err(e);
         }
-        Ok(id)
+        Ok(())
     }
 
     /// Sends one step of a progress session to its device, for the person to read (ADR 0006). `text` null says the agent is done with it.
@@ -340,7 +368,7 @@ impl Devices {
         session.pending.push_back(Down::Words { id: id.to_owned(), text });
         if done {
             // The agent is done with it: remember that, so a step sent after this hears the session ended rather than going nowhere.
-            session.said.ended = Some("the agent is done".to_owned());
+            session.said.ended = Some(AGENT_DONE.to_owned());
         }
         drop(held);
         self.stir(); // its link has something to say

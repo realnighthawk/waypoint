@@ -534,6 +534,72 @@ async fn an_agent_uses_every_device_through_hub_mcp() {
     assert_eq!(names(agent.tools().await.unwrap()), ["broker__headers", "follow", "progress"]);
 }
 
+/// Tower keeps its sessions (ADR 0007 decision 6): what was asked, that the person accepted, how it ended, and nothing that passed through
+/// it; one that restarts holds those still open, and ends those whose time ran out meanwhile.
+#[tokio::test]
+async fn tower_keeps_its_sessions_and_a_tower_that_restarts_holds_them() {
+    let (pilot, tower, base, _engine, _link) = linked_broker().await;
+    let headers = HashMap::from([(HeaderName::from_static(CALLER_HEADER), HeaderValue::from_static("user_7"))]);
+    let agent = Upstream::connect(&format!("{base}/hub/mcp"), headers).await.unwrap();
+    let args = |value: Value| value.as_object().unwrap().clone();
+    let started = agent.call("follow", Some(args(json!({ "tool": "broker__headers", "seconds": 30 })))).await.unwrap();
+    let text = started.content[0].as_text().unwrap().text.clone();
+    let id = text.split("(session ").nth(1).and_then(|rest| rest.split(')').next()).expect(&text).to_owned();
+    type Row = (String, String, String, Option<String>, i32, bool, bool, Option<String>);
+    let row = async || -> Row {
+        sqlx::query_as(
+            "SELECT device, owner, mode, tool, seconds, ask IS NOT NULL, accepted_at IS NOT NULL, ended FROM sessions WHERE id = $1",
+        )
+        .bind(&id)
+        .fetch_one(&tower.db)
+        .await
+        .unwrap()
+    };
+    let asked = row().await;
+    assert_eq!(
+        asked,
+        ("pi".into(), "user_7".into(), "follow".into(), Some("broker__headers".into()), 30, true, false, None),
+        "kept as asked"
+    );
+
+    // A Tower that starts on the same database holds it, and offers the ask to the device again.
+    let again = Tower::new(tower.db.clone(), key::load(&tower.db).await.unwrap());
+    again.remember().await.unwrap();
+    assert_eq!(again.devices.open_on("pi").as_deref(), Some(id.as_str()), "held after a restart");
+
+    // Accepted, then stopped: kept as the device said, with nothing of what it said in between.
+    pilot.until("/api/sessions", |v| v["ask"]["tool"] == "broker__headers").await;
+    pilot.send(Method::POST, "/api/sessions/accept", None).await;
+    eventually("accepted is kept", async || row().await.6).await;
+    assert!(!row().await.5, "an accepted ask is not offered again");
+    pilot.send(Method::POST, "/api/sessions/stop", None).await;
+    eventually("its end is kept", async || row().await.7.as_deref() == Some("stopped")).await;
+    let columns: Vec<String> = sqlx::query_scalar("SELECT column_name::text FROM information_schema.columns WHERE table_name = 'sessions'")
+        .fetch_all(&tower.db)
+        .await
+        .unwrap();
+    assert!(!columns.iter().any(|c| c.contains("text") || c.contains("word") || c.contains("step")), "{columns:?}");
+
+    // One whose time ran out while Tower was not running is ended as it starts, and not held.
+    sqlx::query("INSERT INTO sessions (id, device, owner, mode, seconds, ask, asked_at) VALUES ('old', 'pi', 'user_7', 'progress', 30, '{}', now() - interval '1 hour')")
+        .execute(&tower.db)
+        .await
+        .unwrap();
+    let later = Tower::new(tower.db.clone(), key::load(&tower.db).await.unwrap());
+    later.remember().await.unwrap();
+    assert_eq!(later.devices.open_on("pi"), None);
+    let ended: Option<String> = sqlx::query_scalar("SELECT ended FROM sessions WHERE id = 'old'").fetch_one(&tower.db).await.unwrap();
+    assert_eq!(ended.as_deref(), Some(tower_hub::kept::RAN_OUT));
+
+    // One at a time on a device: asking another ends the record of the one it takes the place of.
+    let first = agent.call("follow", Some(args(json!({ "tool": "broker__headers", "seconds": 30 })))).await.unwrap();
+    let first = first.content[0].as_text().unwrap().text.split("(session ").nth(1).and_then(|r| r.split(')').next()).unwrap().to_owned();
+    agent.call("follow", Some(args(json!({ "tool": "broker__headers", "seconds": 30 })))).await.unwrap();
+    let replaced: Option<String> =
+        sqlx::query_scalar("SELECT ended FROM sessions WHERE id = $1").bind(&first).fetch_one(&tower.db).await.unwrap();
+    assert_eq!(replaced.as_deref(), Some(tower_hub::devices::REPLACED));
+}
+
 /// The tools an agent sees are made once for each change of them, and are made anew as soon as they change.
 #[tokio::test]
 async fn the_tools_are_listed_anew_when_they_change_and_not_otherwise() {
