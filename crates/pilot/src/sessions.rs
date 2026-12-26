@@ -52,10 +52,20 @@ pub struct Session {
     pub seconds: u32,
 }
 
+/// What an agent asked to do on a device (ADR 0006): follow something as it changes, or report progress on something it is doing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AskMode {
+    Follow,
+    Progress,
+}
+
 /// An ask waiting for the person to accept it, for the app to show (ADR 0006 decision 2).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Asking {
     pub id: String,
+    pub mode: AskMode,
+    /// For `Follow`: `<connection>__<tool>`. Empty for `Progress`.
     pub tool: String,
     /// What it was asked for, in words. Never what was typed.
     pub detail: Option<String>,
@@ -79,6 +89,8 @@ pub struct Updates {
 pub struct Sessions {
     /// The session running now, if any.
     running: Mutex<Option<Arc<Running>>>,
+    /// The progress session showing now, if any (ADR 0006).
+    progress: Mutex<Option<Progressing>>,
     /// The ask waiting for the person to accept, if any. One at a time.
     pending: Mutex<Option<Pending>>,
     /// Every session's words by its id.
@@ -96,9 +108,33 @@ struct Running {
     stop: mpsc::Sender<()>,
 }
 
+/// A progress session showing on the device now: the agent's steps arrive and are read here (ADR 0006).
+struct Progressing {
+    id: String,
+    seconds: u32,
+    /// The latest step shown, for the app to read. None until the first arrives.
+    text: Option<String>,
+    /// Routes the agent's steps to the session's task.
+    words: mpsc::UnboundedSender<Option<String>>,
+    /// Ends it; the person's Stop ends it too.
+    stop: mpsc::Sender<()>,
+}
+
+/// A progress session showing now, for the app to read (ADR 0006).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Progress {
+    pub id: String,
+    /// The latest step shown. None until the first arrives.
+    pub text: Option<String>,
+    /// How long it may run at most.
+    pub seconds: u32,
+}
+
 /// An ask held while the person decides whether to accept it (ADR 0006 decision 2).
 struct Pending {
     id: String,
+    mode: AskMode,
+    /// For `Follow`: `<connection>__<tool>`. Empty for `Progress`.
     tool: String,
     detail: Option<String>,
     seconds: u32,
@@ -111,7 +147,13 @@ struct Pending {
 impl Default for Sessions {
     fn default() -> Self {
         let (changed, _) = broadcast::channel(16);
-        Self { running: Mutex::new(None), pending: Mutex::new(None), said: Mutex::new(std::collections::HashMap::new()), changed }
+        Self {
+            running: Mutex::new(None),
+            progress: Mutex::new(None),
+            pending: Mutex::new(None),
+            said: Mutex::new(std::collections::HashMap::new()),
+            changed,
+        }
     }
 }
 
@@ -135,11 +177,17 @@ impl Sessions {
     pub async fn asking(&self) -> Option<Asking> {
         self.pending.lock().await.as_ref().map(|ask| Asking {
             id: ask.id.clone(),
+            mode: ask.mode,
             tool: ask.tool.clone(),
             detail: ask.detail.clone(),
             seconds: ask.seconds,
             agent: ask.agent.clone(),
         })
+    }
+
+    /// The progress session showing now, if any: its id and the latest step (ADR 0006).
+    pub async fn progressing(&self) -> Option<Progress> {
+        self.progress.lock().await.as_ref().map(|now| Progress { id: now.id.clone(), text: now.text.clone(), seconds: now.seconds })
     }
 
     /// What a session has said since it began, whether it runs or ended lately.
@@ -161,11 +209,14 @@ impl Sessions {
         self.running().await.map(|now| Following { id: now.id, tool: now.tool, seconds: now.seconds })
     }
 
-    /// Ends what is being followed now, or declines the ask waiting for the person.
+    /// Ends what is being followed or shown now, or declines the ask waiting for the person.
     pub async fn stop(self: &Arc<Self>) {
         let now = self.running.lock().await.take();
         if let Some(now) = now {
             let _ = now.stop.try_send(());
+        }
+        if let Some(prog) = self.progress.lock().await.take() {
+            let _ = prog.stop.try_send(());
         }
         if let Some(ask) = self.pending.lock().await.take() {
             let _ = ask.decide.send(false).await;
@@ -204,6 +255,10 @@ impl Sessions {
                 let _ = last.stop.send(()).await;
             }
             *held = Some(now.clone());
+        }
+        // One at a time: a progress session showing ends for this one.
+        if let Some(prog) = self.progress.lock().await.take() {
+            let _ = prog.stop.send(()).await;
         }
         self.said.lock().await.insert(now.id.clone(), Updates::default());
         let _ = say.send(Up::Follow { id: now.id.clone(), state: FollowState::Started, seq: 0, text: None });
@@ -289,8 +344,15 @@ pub async fn ask(state: AppState, id: String, request: FollowRequest, say: Say) 
     let sessions = state.sessions.clone();
     let detail = state.links.about(&tool.connection, &tool.tool, request.arguments.as_ref().and_then(Value::as_object));
     let (decide, mut waiting) = mpsc::channel(1);
-    *sessions.pending.lock().await =
-        Some(Pending { id: id.clone(), tool: tool.to_string(), detail, seconds: request.seconds, agent: request.agent.clone(), decide });
+    *sessions.pending.lock().await = Some(Pending {
+        id: id.clone(),
+        mode: AskMode::Follow,
+        tool: tool.to_string(),
+        detail,
+        seconds: request.seconds,
+        agent: request.agent.clone(),
+        decide,
+    });
     sessions.changed.send(()).ok();
 
     // Wait for the person's answer, up to ASK_TIMEOUT. A dropped sender means a later ask replaced this one.
@@ -313,6 +375,103 @@ pub async fn ask(state: AppState, id: String, request: FollowRequest, say: Say) 
         None => {
             let _ = say.send(Up::Follow { id, state: FollowState::Ended, seq: 0, text: Some("the person did not answer".to_owned()) });
         }
+    }
+}
+
+/// Holds one progress ask Tower sent while the person decides (ADR 0006 decision 2): the agent's steps are shown once they accept.
+/// Accepting shows them until the agent is done, the person stops it, or the time runs out; declining, or no answer within `ASK_TIMEOUT`, ends
+/// it with a reason. One ask at a time: a second replaces the first.
+pub async fn progress(state: AppState, id: String, seconds: u32, agent: Option<String>, say: Say) {
+    let seconds = seconds.clamp(MIN_SECONDS, MAX_SECONDS);
+    let sessions = state.sessions.clone();
+    let (decide, mut waiting) = mpsc::channel(1);
+    *sessions.pending.lock().await =
+        Some(Pending { id: id.clone(), mode: AskMode::Progress, tool: String::new(), detail: None, seconds, agent, decide });
+    sessions.changed.send(()).ok();
+
+    // Wait for the person's answer, up to ASK_TIMEOUT. A dropped sender means a later ask replaced this one.
+    let decision = tokio::time::timeout(ASK_TIMEOUT, waiting.recv()).await.unwrap_or(None);
+    {
+        let mut pending = sessions.pending.lock().await;
+        if pending.as_ref().is_some_and(|held| held.id == id) {
+            *pending = None;
+        }
+    }
+    sessions.changed.send(()).ok();
+
+    match decision {
+        Some(true) => show(sessions, id, seconds, say).await,
+        Some(false) => {
+            let _ = say.send(Up::Follow { id, state: FollowState::Ended, seq: 0, text: Some("the person said no".to_owned()) });
+        }
+        None => {
+            let _ = say.send(Up::Follow { id, state: FollowState::Ended, seq: 0, text: Some("the person did not answer".to_owned()) });
+        }
+    }
+}
+
+/// Shows one accepted progress session (ADR 0006): the agent's steps as they arrive, until it is done, stopped, or out of time. Steps that
+/// arrive before this is shown are not kept; the person accepted to see the agent go on, not to read what passed before them.
+async fn show(sessions: Arc<Sessions>, id: String, seconds: u32, say: Say) {
+    // One at a time: whatever is running or showing now ends for this one, and the person is told on the device.
+    if let Some(now) = sessions.running.lock().await.take() {
+        let _ = now.stop.send(()).await;
+    }
+    if let Some(prog) = sessions.progress.lock().await.take() {
+        let _ = prog.stop.send(()).await;
+    }
+    let (stop, mut stopped) = mpsc::channel(1);
+    let (words, mut steps) = mpsc::unbounded_channel();
+    *sessions.progress.lock().await = Some(Progressing { id: id.clone(), seconds, text: None, words, stop });
+    sessions.changed.send(()).ok();
+
+    // One deadline for the whole session; the steps do not start the time over.
+    let deadline = tokio::time::sleep(Duration::from_secs(u64::from(seconds)));
+    tokio::pin!(deadline);
+    let mut why = None;
+    loop {
+        // Biased: a Stop and the steps are looked for before the deadline, so neither is missed for the timer.
+        tokio::select! {
+            biased;
+            heard = stopped.recv() => {
+                // `None`: this was dropped for another, and Tower knows; `Some`: the person's Stop, and the agent hears it.
+                why = Some(match heard { Some(()) => "stopped".to_owned(), None => String::new() });
+                break;
+            }
+            step = steps.recv() => match step {
+                // The agent is done with it: nothing more to show, and Tower already knows.
+                Some(None) | None => break,
+                // The latest step is what the person reads.
+                Some(Some(text)) => {
+                    if let Some(now) = sessions.progress.lock().await.as_mut().filter(|now| now.id == id) {
+                        now.text = Some(text);
+                    }
+                    sessions.changed.send(()).ok();
+                }
+            },
+            () = &mut deadline => {
+                why = Some(format!("it ran for {seconds} seconds"));
+                break;
+            }
+        }
+    }
+    {
+        let mut held = sessions.progress.lock().await;
+        if held.as_ref().is_some_and(|now| now.id == id) {
+            *held = None;
+        }
+    }
+    sessions.changed.send(()).ok();
+    if let Some(why) = why.filter(|why| !why.is_empty()) {
+        let _ = say.send(Up::Follow { id, state: FollowState::Ended, seq: 0, text: Some(why) });
+    }
+}
+
+/// Shows the person the latest step of a progress session, as the agent sends it (ADR 0006). `text` null says the agent is done with it.
+/// Steps for a session not showing now are dropped: the person has not accepted it, or it has ended.
+pub async fn word(state: &AppState, id: &str, text: Option<String>) {
+    if let Some(now) = state.sessions.progress.lock().await.as_mut().filter(|now| now.id == id) {
+        let _ = now.words.send(text);
     }
 }
 
@@ -354,13 +513,16 @@ pub async fn run(state: AppState, id: String, request: FollowRequest, say: Say) 
     let _ = running.run(state.clone(), id, request, say, read).await;
 }
 
-/// `GET /api/sessions`: what this device is following now and what it has said of it, and any ask waiting for the person. For the app to show.
+/// `GET /api/sessions`: what this device is following or showing now and what it has said of it, and any ask waiting for the person. For the app
+/// to show.
 pub async fn list(State(state): State<AppState>) -> ApiResult<Json<Value>> {
     let running = state.sessions.running().await;
     let asking = state.sessions.asking().await;
+    let progress = state.sessions.progressing().await;
     Ok(Json(json!({
         "session": running.map(|now| json!({ "id": now.id, "tool": now.tool, "detail": now.detail, "seconds": now.seconds })),
-        "ask": asking.map(|ask| json!({ "id": ask.id, "tool": ask.tool, "detail": ask.detail, "seconds": ask.seconds, "agent": ask.agent })),
+        "ask": asking.map(|ask| json!({ "id": ask.id, "mode": ask.mode, "tool": ask.tool, "detail": ask.detail, "seconds": ask.seconds, "agent": ask.agent })),
+        "progress": progress.map(|now| json!({ "id": now.id, "text": now.text, "seconds": now.seconds })),
     })))
 }
 
@@ -612,5 +774,107 @@ mod tests {
         assert_eq!(state.sessions.asking().await.map(|ask| ask.id), Some("second".to_owned()));
         state.sessions.stop().await;
         later.await.unwrap();
+    }
+
+    /// A progress ask is shown to the person, and its steps are shown only once they accept it (ADR 0006 decision 2).
+    #[tokio::test]
+    async fn progress_shows_steps_once_the_person_accepts() {
+        let state = state().await;
+        let (say, mut frames) = mpsc::unbounded_channel();
+        let showing = tokio::spawn(progress(state.clone(), "p".into(), 300, Some("Claude".into()), say));
+
+        // The ask is shown, and nothing is showing yet.
+        let shown = tokio::time::timeout(Duration::from_secs(1), async {
+            while state.sessions.asking().await.is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            state.sessions.asking().await.unwrap()
+        })
+        .await
+        .expect("the ask is shown");
+        assert_eq!(
+            (shown.id.as_str(), shown.mode, shown.tool.as_str(), shown.agent.as_deref()),
+            ("p", AskMode::Progress, "", Some("Claude"))
+        );
+        assert!(state.sessions.progressing().await.is_none());
+        assert!(frames.try_recv().is_err(), "nothing is said before the person answers");
+
+        // Accepting shows it, with no step yet.
+        state.sessions.accept().await;
+        let shown = tokio::time::timeout(Duration::from_secs(1), async {
+            while state.sessions.progressing().await.is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            state.sessions.progressing().await.unwrap()
+        })
+        .await
+        .expect("it is shown");
+        assert_eq!((shown.id.as_str(), shown.text), ("p", None));
+
+        // The steps arrive, and the latest is what is shown.
+        word(&state, "p", Some("the first step".into())).await;
+        word(&state, "p", Some("the second step".into())).await;
+        let shown = tokio::time::timeout(Duration::from_secs(1), async {
+            while state.sessions.progressing().await.and_then(|p| p.text).as_deref() != Some("the second step") {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            state.sessions.progressing().await.unwrap()
+        })
+        .await
+        .expect("the step is shown");
+        assert_eq!(shown.text.as_deref(), Some("the second step"));
+
+        // The agent is done: it ends quietly, having said nothing Tower did not already know.
+        word(&state, "p", None).await;
+        showing.await.unwrap();
+        assert!(state.sessions.progressing().await.is_none());
+        assert!(frames.try_recv().is_err(), "the agent is done, and Tower knows: nothing more is said");
+    }
+
+    /// The person's Stop declines a progress ask: it ends saying so, and nothing was shown.
+    #[tokio::test]
+    async fn the_person_can_decline_a_progress_ask() {
+        let state = state().await;
+        let (say, mut frames) = mpsc::unbounded_channel();
+        let showing = tokio::spawn(progress(state.clone(), "p".into(), 300, None, say));
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while state.sessions.asking().await.is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the ask is shown");
+        state.sessions.stop().await;
+        showing.await.unwrap();
+        let ended = tokio::time::timeout(Duration::from_secs(1), frames.recv()).await.unwrap().unwrap();
+        assert!(
+            matches!(&ended, Up::Follow { state: FollowState::Ended, text: Some(text), .. } if text == "the person said no"),
+            "{ended:?}"
+        );
+        assert!(state.sessions.progressing().await.is_none());
+    }
+
+    /// The person's Stop ends a progress session that is showing: the agent hears it, and nothing more is shown.
+    #[tokio::test]
+    async fn the_persons_stop_ends_a_progress_session() {
+        let state = state().await;
+        let (say, mut frames) = mpsc::unbounded_channel();
+        let showing = tokio::spawn(progress(state.clone(), "p".into(), 300, None, say));
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while state.sessions.asking().await.is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            state.sessions.accept().await;
+            while state.sessions.progressing().await.is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("it is shown");
+        state.sessions.stop().await;
+        showing.await.unwrap();
+        let ended = tokio::time::timeout(Duration::from_secs(1), frames.recv()).await.unwrap().unwrap();
+        assert!(matches!(&ended, Up::Follow { state: FollowState::Ended, text: Some(text), .. } if text == "stopped"), "{ended:?}");
+        assert!(state.sessions.progressing().await.is_none());
     }
 }

@@ -226,9 +226,9 @@ impl Drop for Attached<'_> {
 /// The control stream after the welcome: what the device says, and what Tower asks of it (ADR 0006).
 async fn follow(tower: &Tower, id: &str, frames: &mut Frames) -> anyhow::Result<()> {
     frames.send(&Down::Welcome).await?;
-    // An ask made while this link was being taken is said at once.
-    if let Some((session, request)) = tower.devices.take(id) {
-        frames.send(&Down::Follow { id: session, request }).await?;
+    // Asks and steps made while this link was being taken are said at once, in order.
+    while let Some(frame) = tower.devices.take(id) {
+        frames.send(&frame).await?;
     }
     loop {
         tokio::select! {
@@ -254,10 +254,10 @@ async fn follow(tower: &Tower, id: &str, frames: &mut Frames) -> anyhow::Result<
                 }
                 Up::Hello { .. } => bail!("{id} said hello twice"),
             },
-            // An ask made after this link began goes out on this same stream: it is the only one the device reads frames from.
+            // An ask or step made after this link began goes out on this same stream: it is the only one the device reads frames from.
             () = tower.devices.asked(id) => {
-                let Some((session, request)) = tower.devices.take(id) else { continue };
-                frames.send(&Down::Follow { id: session, request }).await?;
+                let Some(frame) = tower.devices.take(id) else { continue };
+                frames.send(&frame).await?;
             }
         }
     }

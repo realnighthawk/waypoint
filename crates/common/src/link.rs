@@ -174,6 +174,12 @@ pub enum Down {
     /// the person is told on the device. The device holds the ask until the person accepts it there, then answers with `Up::Follow`,
     /// `started` first; a declined or unanswered ask ends instead.
     Follow { id: String, request: FollowRequest },
+    /// Report progress on something an agent is doing, for a bounded time (ADR 0006). Like `Follow`, the device holds the ask until the person
+    /// accepts it there; then the agent's steps arrive as `Words` and the device shows them. A declined or unanswered ask ends instead.
+    Progress { id: String, seconds: u32, agent: Option<String> },
+    /// A step of a progress session's, for the person to read on the device. `text` null says the agent is done with it: the device ends the
+    /// display. Steps that arrive before the person has accepted are shown once they do.
+    Words { id: String, text: Option<String> },
 }
 
 /// The control stream, as frames.
@@ -277,5 +283,9 @@ mod tests {
         assert_eq!(up, serde_json::json!({ "type": "declare", "connections": ["broker"], "services": [], "apps": [] }));
         let down: Down = serde_json::from_str(r#"{"type":"committed","batch":3}"#).unwrap();
         assert_eq!(down, Down::Committed { batch: 3 });
+        let progress: Down = serde_json::from_str(r#"{"type":"progress","id":"s","seconds":300,"agent":"claude"}"#).unwrap();
+        assert_eq!(progress, Down::Progress { id: "s".into(), seconds: 300, agent: Some("claude".into()) });
+        let words: Down = serde_json::from_str(r#"{"type":"words","id":"s","text":null}"#).unwrap();
+        assert_eq!(words, Down::Words { id: "s".into(), text: None });
     }
 }

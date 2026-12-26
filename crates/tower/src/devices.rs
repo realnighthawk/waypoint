@@ -5,7 +5,7 @@
 //! ponytail: one Tower replica, since links are held in this process. Lift it by having replicas share who holds which link.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     sync::{
         Mutex,
         atomic::{AtomicU64, Ordering},
@@ -14,7 +14,7 @@ use std::{
 };
 
 use axum::body::Body;
-use common::link::{self, Declaration, FollowRequest, FollowState, Offers, WAKE_TIMEOUT};
+use common::link::{self, Declaration, Down, FollowRequest, FollowState, Offers, WAKE_TIMEOUT};
 use http::{Request, Response};
 use rmcp::model::Tool;
 use tokio::sync::broadcast;
@@ -30,19 +30,19 @@ pub struct Devices {
     held: Mutex<HashMap<String, Held>>,
     /// Fires when a device links, unlinks, declares, or says something agents see changed.
     changed: broadcast::Sender<()>,
-    /// What each device is following now, and what it has last said of it (ADR 0006).
+    /// What each device is following or reporting progress on now, and what it has last said of it (ADR 0006).
     sessions: Mutex<HashMap<String, Session>>,
     http: reqwest::Client,
 }
 
-/// A session a device is following for someone. One at a time per device; what it follows is the device's own to say.
+/// A session a device is following or reporting progress on for someone. One at a time per device.
 #[derive(Clone)]
 struct Session {
     id: String,
-    /// Who asked for it, so only they may wait on it.
+    /// Who asked for it, so only they may wait on it or send to it.
     owner: String,
-    /// What Tower asked, until its link has been told.
-    asked: Option<FollowRequest>,
+    /// What its link has yet to be told: the ask to hold, then any progress steps. Sent in order, as the link takes them.
+    pending: VecDeque<Down>,
     /// What it has said since it began.
     said: Updates,
 }
@@ -56,6 +56,17 @@ pub enum Heard {
     Ended { why: String, text: String },
     /// Nothing new within the time given.
     NoChange,
+    /// There is no such session, or it is not this caller's.
+    Gone,
+}
+
+/// What happened when an agent sent a step of a progress session to its device.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Word {
+    /// The step is on its way to the device.
+    Sent,
+    /// The session ended, and why: the agent should not send more steps.
+    Ended(String),
     /// There is no such session, or it is not this caller's.
     Gone,
 }
@@ -243,14 +254,24 @@ impl Devices {
     /// Asks a device to follow something for a bounded time (ADR 0006), and gives the session's id. Its own words come back as `Up::Follow`.
     /// The ask waits on the device's own link, which is the only stream it reads frames from; one that sleeps is woken first, as for any request.
     pub async fn begin(&self, device: &str, owner: &str, request: FollowRequest) -> Result<String, RequestError> {
+        self.open(device, owner, move |id| Down::Follow { id, request }).await
+    }
+
+    /// Asks a device to show the person an agent's progress on something it is doing, for a bounded time (ADR 0006), and gives the session's id.
+    /// The agent's steps go to the device as `word`; the ask and the steps wait on the device's own link, as for `begin`.
+    pub async fn begin_progress(&self, device: &str, owner: &str, seconds: u32, agent: Option<String>) -> Result<String, RequestError> {
+        self.open(device, owner, move |id| Down::Progress { id, seconds, agent }).await
+    }
+
+    /// Opens one session with the ask `make` builds for its id: held before the link is woken, so an ask made while it links is not lost.
+    async fn open(&self, device: &str, owner: &str, make: impl FnOnce(String) -> Down) -> Result<String, RequestError> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|s| s.as_nanos()).unwrap_or_default();
         let id = format!("{nanos:x}-{}", NEXT.fetch_add(1, Ordering::Relaxed));
-        // Held before the link is woken, so an ask made while it links is not lost.
-        self.sessions
-            .lock()
-            .unwrap()
-            .insert(device.to_owned(), Session { id: id.clone(), owner: owner.to_owned(), asked: Some(request), said: Updates::default() });
+        self.sessions.lock().unwrap().insert(
+            device.to_owned(),
+            Session { id: id.clone(), owner: owner.to_owned(), pending: VecDeque::from([make(id.clone())]), said: Updates::default() },
+        );
         self.notify(); // its link has something to say
         // Waking a sleeping device is the same as for any request; the ask itself waits on its link's own stream (`take`).
         if let Err(e) = self.reach(device).await {
@@ -261,6 +282,29 @@ impl Devices {
             return Err(e);
         }
         Ok(id)
+    }
+
+    /// Sends one step of a progress session to its device, for the person to read (ADR 0006). `text` null says the agent is done with it.
+    pub fn word(&self, id: &str, owner: &str, text: Option<String>) -> Word {
+        let mut held = self.sessions.lock().unwrap();
+        let Some(session) = held.values_mut().find(|s| s.id == id) else {
+            return Word::Gone;
+        };
+        if session.owner != owner {
+            return Word::Gone;
+        }
+        if let Some(why) = &session.said.ended {
+            return Word::Ended(why.clone());
+        }
+        let done = text.is_none();
+        session.pending.push_back(Down::Words { id: id.to_owned(), text });
+        if done {
+            // The agent is done with it: remember that, so a step sent after this hears the session ended rather than going nowhere.
+            session.said.ended = Some("the agent is done".to_owned());
+        }
+        drop(held);
+        self.notify(); // its link has something to say
+        Word::Sent
     }
 
     /// Waits for the next word of a session: the one after `after`, or why it ended.
@@ -301,28 +345,25 @@ impl Devices {
         }
     }
 
-    /// Waits until a device has an ask for its link to say. The link then calls `take`.
+    /// Waits until a device has something for its link to say. The link then calls `take`.
     pub async fn asked(&self, device: &str) {
-        let mut changed = self.changed.subscribe(); // before looking, so an ask made meanwhile is not missed
+        let mut changed = self.changed.subscribe(); // before looking, so one made meanwhile is not missed
         loop {
-            if self.waiting(device).is_some() {
+            if self.waiting(device) {
                 return;
             }
             let _ = changed.recv().await;
         }
     }
 
-    /// An ask held for a device's link to say, if it has one.
-    fn waiting(&self, device: &str) -> Option<(String, FollowRequest)> {
-        self.sessions.lock().unwrap().get(device).filter(|s| s.asked.is_some()).map(|s| (s.id.clone(), s.asked.clone().expect("checked")))
+    /// Whether a device's link has something yet to be told.
+    fn waiting(&self, device: &str) -> bool {
+        self.sessions.lock().unwrap().get(device).is_some_and(|s| !s.pending.is_empty())
     }
 
-    /// What a device's link should say next, if anything: the ask it has not been told yet. Called by that link, on its own stream.
-    pub fn take(&self, device: &str) -> Option<(String, FollowRequest)> {
-        let mut held = self.sessions.lock().unwrap();
-        let session = held.get_mut(device)?;
-        let request = session.asked.take()?;
-        Some((session.id.clone(), request))
+    /// What a device's link should say next, if anything: the ask or step it has not been told yet. Called by that link, on its own stream.
+    pub fn take(&self, device: &str) -> Option<Down> {
+        self.sessions.lock().unwrap().get_mut(device)?.pending.pop_front()
     }
 
     /// What a session has said since it began, whether it runs or ended lately.
@@ -468,9 +509,8 @@ mod tests {
         assert!(devices.updates("").is_none());
         devices.attach("pi", 1, control(), false, None).unwrap();
         let id = asked.await.expect("it was asked");
-        let (said, again) = devices.take("pi").expect("its link has something to say");
-        assert_eq!(said, id);
-        assert_eq!(again.tool, "chrome__read_page");
+        let frame = devices.take("pi").expect("its link has something to say");
+        assert!(matches!(&frame, Down::Follow { id: said, request } if said == &id && request.tool == "chrome__read_page"), "{frame:?}");
         assert!(devices.take("pi").is_none(), "said once");
 
         // Another owner hears nothing of it.
@@ -493,5 +533,33 @@ mod tests {
         let other = devices.begin("pi", "alice", request).await.expect("asked again");
         assert_ne!(other, id);
         assert!(devices.updates(&id).is_none());
+    }
+
+    #[tokio::test]
+    async fn progress_steps_go_to_their_device_in_order_and_stop_when_it_ends() {
+        let devices = Devices::default();
+        devices.attach("pi", 1, control(), false, None).unwrap();
+        let id = devices.begin_progress("pi", "alice", 300, Some("claude".into())).await.expect("it was asked");
+
+        // The first thing its link hears is the ask.
+        let frame = devices.take("pi").expect("its link has something to say");
+        assert!(
+            matches!(&frame, Down::Progress { id: asked, seconds, agent } if asked == &id && *seconds == 300 && agent.as_deref() == Some("claude")),
+            "{frame:?}"
+        );
+
+        // Steps are queued in order until the link takes them.
+        assert_eq!(devices.word(&id, "alice", Some("the first step".into())), Word::Sent);
+        assert_eq!(devices.word(&id, "alice", None), Word::Sent);
+        let (first, second) = (devices.take("pi").expect("the first"), devices.take("pi").expect("the second"));
+        assert!(matches!(&first, Down::Words { id: said, text } if said == &id && text.as_deref() == Some("the first step")), "{first:?}");
+        assert!(matches!(&second, Down::Words { id: said, text } if said == &id && text.is_none()), "{second:?}");
+        assert!(devices.take("pi").is_none());
+
+        // Another's step is not sent, and neither is one after the session ended.
+        assert_eq!(devices.word(&id, "bob", Some("not yours".into())), Word::Gone);
+        devices.say(&id, FollowState::Ended, 0, Some("stopped".into()));
+        assert_eq!(devices.word(&id, "alice", Some("one too many".into())), Word::Ended("stopped".into()));
+        assert!(devices.take("pi").is_none(), "nothing more is queued");
     }
 }

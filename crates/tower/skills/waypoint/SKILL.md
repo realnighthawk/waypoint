@@ -22,6 +22,9 @@ home. Don't ask them for what a tool can tell you, and don't tell them how to do
 - **To watch something, follow it.** `follow` with a tool and `seconds` asks the person to accept it on their device and gives its session id. Then call
   `follow` with that `session` and the last `after` to wait for its first word, the next change, or the end. Nothing runs until the person accepts; they
   can stop it at any time.
+- **To report what you are doing, progress it.** On something long, `progress` with a `device` and `seconds` asks that device's person to accept it and
+  gives its session id. Send your steps to that `session` with `text`, a line at a time, and the person reads them on the device; end it with the
+  `session` and no `text` when you are done. Nothing shows until the person accepts; they can stop it at any time.
 - **"Not available"** means the person has not allowed it, or has switched it off, on that device. Say which tool you wanted and why. Don't look for a
   way around it.
 - **"Not available right now"** or **"not reachable now"** means the device or its service did not answer. Try once more, then tell the person which one.

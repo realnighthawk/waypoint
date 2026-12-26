@@ -125,9 +125,12 @@ struct Following: Decodable, Equatable {
     var said: String { detail ?? tool.replacingOccurrences(of: "__", with: ": ") }
 }
 
-/// An agent's ask to follow something on this Mac, waiting for the person to accept it (ADR 0006), as Pilot says it.
+/// An agent's ask to do something on this Mac, waiting for the person to accept it (ADR 0006), as Pilot says it.
 struct Asking: Decodable, Equatable {
     let id: String
+    /// `"follow"` or `"progress"`: what the agent asked to do.
+    let mode: String
+    /// For a follow: `<connection>__<tool>`. Empty for progress.
     let tool: String
     /// What it was asked for, in words. Never what was typed.
     let detail: String?
@@ -137,6 +140,16 @@ struct Asking: Decodable, Equatable {
     let agent: String?
 
     var said: String { detail ?? tool.replacingOccurrences(of: "__", with: ": ") }
+    var isProgress: Bool { mode == "progress" }
+}
+
+/// An agent's progress showing on this Mac now, as Pilot says it (ADR 0006).
+struct Progress: Decodable, Equatable {
+    let id: String
+    /// The latest step the agent sent. Null until the first arrives.
+    let text: String?
+    /// How long it may run at most.
+    let seconds: Int
 }
 
 extension InUse {
