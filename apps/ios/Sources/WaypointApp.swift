@@ -35,6 +35,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate, @preconcurrency UNUser
         center.setNotificationCategories([
             UNNotificationCategory(identifier: Handoff.category, actions: [], intentIdentifiers: []),
             UNNotificationCategory(identifier: Handoff.drivingCategory, actions: [], intentIdentifiers: [], options: .allowInCarPlay),
+            SessionAsk.notificationCategory,
         ])
         CFNotificationCenterAddObserver(
             CFNotificationCenterGetDarwinNotifyCenter(), nil, { _, _, _, _, _ in Task { @MainActor in Phone.shared.readWaiting() } }, Handoff.changed as CFString, nil, .deliverImmediately)
@@ -46,6 +47,16 @@ final class AppDelegate: NSObject, UIApplicationDelegate, @preconcurrency UNUser
 
     /// Only what this phone kept itself is started, by its id: what a notification carries is not taken at its word.
     func userNotificationCenter(_: UNUserNotificationCenter, didReceive response: UNNotificationResponse, withCompletionHandler done: @escaping () -> Void) {
+        // An agent's ask, answered on the notification. Approve has unlocked the phone and opened the app already.
+        if response.notification.request.content.categoryIdentifier == SessionAsk.category,
+           [SessionAsk.approve, SessionAsk.decline].contains(response.actionIdentifier) {
+            let accept = response.actionIdentifier == SessionAsk.approve
+            Task {
+                await Phone.shared.answer(accept: accept)
+                done()
+            }
+            return
+        }
         let id = (response.notification.request.content.userInfo["handoff"] as? String).flatMap(UUID.init)
         let car = response.targetScene as? CPTemplateApplicationScene
         Task {
