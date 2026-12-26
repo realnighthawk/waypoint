@@ -20,6 +20,9 @@ struct Home: View {
                 if let now = phone.following {
                     Section("Following now") { FollowingRow(following: now, phone: phone) }
                 }
+                if let now = phone.progressing {
+                    Section("Reporting now") { ProgressRow(progress: now, phone: phone) }
+                }
                 if !phone.waiting.isEmpty {
                     Section("Waiting for you") {
                         ForEach(phone.waiting) { handoff in
@@ -148,6 +151,25 @@ private struct FollowingRow: View {
                     Text(following.seconds >= 60 ? "For up to \(following.seconds / 60) min." : "For up to \(following.seconds) sec.").font(.footnote).foregroundStyle(.secondary)
                 }
             } icon: { Image(systemName: "eye").foregroundStyle(.green) }
+            Spacer()
+            Button("Stop", role: .destructive) { Task { await phone.stopSession() } }.buttonStyle(.borderless)
+        }
+    }
+}
+
+/// An agent's progress showing on this phone now: its latest step, with the person's stop (ADR 0006).
+private struct ProgressRow: View {
+    let progress: Progress
+    let phone: Phone
+
+    var body: some View {
+        HStack {
+            Label {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(progress.text ?? "Waiting for the first step…")
+                    Text(progress.seconds >= 60 ? "For up to \(progress.seconds / 60) min." : "For up to \(progress.seconds) sec.").font(.footnote).foregroundStyle(.secondary)
+                }
+            } icon: { Image(systemName: "text.bubble").foregroundStyle(.green) }
             Spacer()
             Button("Stop", role: .destructive) { Task { await phone.stopSession() } }.buttonStyle(.borderless)
         }

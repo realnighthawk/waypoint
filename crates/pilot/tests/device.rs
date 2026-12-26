@@ -693,7 +693,7 @@ async fn a_followed_source_that_says_its_changes_is_not_read_over_and_over() {
 
 #[tokio::test]
 async fn an_agent_reports_progress_and_the_person_sees_it() {
-    let (pilot, _tower, base, _engine, _link) = linked_broker().await;
+    let (pilot, tower, base, _engine, _link) = linked_broker().await;
     let headers = HashMap::from([(HeaderName::from_static(CALLER_HEADER), HeaderValue::from_static("user_7"))]);
     let agent = Upstream::connect(&format!("{base}/hub/mcp"), headers).await.unwrap();
     let args = |value: Value| value.as_object().unwrap().clone();
@@ -718,6 +718,13 @@ async fn an_agent_reports_progress_and_the_person_sees_it() {
     assert_ne!(step.is_error, Some(true), "{step:?}");
     let shown = pilot.until("/api/sessions", |v| v["progress"]["text"] == "the first step").await;
     assert!(shown["session"].is_null(), "{shown}");
+
+    // Tower heard it was accepted: a link that connects now, as a phone's does whenever it wakes, is not asked again.
+    tower.devices.reoffer("pi");
+    tower.devices.notify();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let (_, again) = pilot.send(Method::GET, "/api/sessions", None).await;
+    assert!(again["ask"].is_null() && again["progress"]["text"] == "the first step", "asked again: {again}");
 
     // The agent is done, and the device stops showing it.
     let done = agent.call("progress", Some(args(json!({ "session": id })))).await.unwrap();

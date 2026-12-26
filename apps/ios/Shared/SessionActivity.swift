@@ -29,20 +29,20 @@ enum SessionAsk {
     }
 }
 
-/// The sign that a session runs on this phone, on the Lock Screen and in the Dynamic Island (ADR 0006 decision 2). A sign, not a
-/// connection: what keeps the session going is the app's own background location.
+/// The sign that a session runs on this phone, on the Lock Screen and in the Dynamic Island (ADR 0006 decision 2): who asks and
+/// what for, the time left, and for an agent's progress its latest step. A sign, not a connection.
 struct SessionActivity: ActivityAttributes {
-    /// Who asked, in words.
-    let by: String
-    /// What is followed, in words.
-    let what: String
+    /// Who asks and what for, in words: "Claude is following location".
+    let headline: String
     /// When it ends by itself.
     let endsAt: Date
-    /// What it follows, as a symbol.
+    /// What it is, as a symbol.
     let symbol: String
 
-    /// Nothing changes while it shows: the time left is drawn from `endsAt`.
-    struct ContentState: Codable, Hashable {}
+    /// What changes while it shows: the agent's latest step, for progress. The time left is drawn from `endsAt`.
+    struct ContentState: Codable, Hashable {
+        var step: String?
+    }
 }
 
 /// The Stop on the sign. iOS runs it in the app, which ends the session as its own Stop does.

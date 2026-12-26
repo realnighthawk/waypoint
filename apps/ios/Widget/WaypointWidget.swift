@@ -18,7 +18,8 @@ struct SessionSign: Widget {
             HStack(spacing: 12) {
                 Image(systemName: context.attributes.symbol).font(.title2).foregroundStyle(.yellow)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("\(context.attributes.by) is following \(context.attributes.what)").font(.headline).lineLimit(2)
+                    Text(context.attributes.headline).font(.headline).lineLimit(2)
+                    if let step = context.state.step { Text(step).font(.subheadline).lineLimit(2) }
                     Text(timerInterval: Date.now...max(.now, context.attributes.endsAt), countsDown: true).font(.caption).foregroundStyle(.secondary).monospacedDigit()
                 }
                 Spacer()
@@ -34,7 +35,10 @@ struct SessionSign: Widget {
                 }
                 DynamicIslandExpandedRegion(.bottom) {
                     HStack {
-                        Text("\(context.attributes.by) is following \(context.attributes.what)").font(.callout).lineLimit(2)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(context.attributes.headline).font(.callout).lineLimit(1)
+                            if let step = context.state.step { Text(step).font(.caption).lineLimit(2) }
+                        }
                         Spacer()
                         Button(intent: StopSession()) { Text("Stop") }.tint(.red)
                     }
