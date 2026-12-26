@@ -172,8 +172,9 @@ async fn follow(
     let mut read_at: Option<Instant> = None;
     loop {
         if read_at.is_none_or(|at| at.elapsed() >= POLL) {
-            tools::replace(db, &shared.name, session.tools().await?).await?;
-            shared.signals.catalog.notify_one();
+            if tools::replace(db, &shared.name, session.tools().await?).await? {
+                shared.signals.catalog.notify_one();
+            }
             read_at = Some(Instant::now());
             *retry = RETRY_MIN;
         }

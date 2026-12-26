@@ -28,8 +28,11 @@ const HTTP: Duration = Duration::from_secs(10);
 
 pub struct Devices {
     held: Mutex<HashMap<String, Held>>,
-    /// Fires when a device links, unlinks, declares, or says something agents see changed.
+    /// Fires on anything a wait here may be for: a device linking or unlinking, an ask or step to send, a session's word.
     changed: broadcast::Sender<()>,
+    /// Fires only when the tools agents see may have changed: a device links, unlinks, declares, or says something changed. Agents
+    /// that hear it list the tools again, a list as long as every device's tools, so a session's words must not fire it.
+    tools: broadcast::Sender<()>,
     /// What each device is following or reporting progress on now, and what it has last said of it (ADR 0006).
     sessions: Mutex<HashMap<String, Session>>,
     http: reqwest::Client,
@@ -117,7 +120,13 @@ pub enum RequestError {
 
 impl Default for Devices {
     fn default() -> Self {
-        Self { held: Mutex::default(), changed: broadcast::channel(16).0, sessions: Mutex::default(), http: reqwest::Client::new() }
+        Self {
+            held: Mutex::default(),
+            changed: broadcast::channel(16).0,
+            tools: broadcast::channel(16).0,
+            sessions: Mutex::default(),
+            http: reqwest::Client::new(),
+        }
     }
 }
 
@@ -210,12 +219,20 @@ impl Devices {
         }
     }
 
+    /// The devices or what they offer may have changed: agents list their tools again, and whatever waits here looks again.
     pub fn notify(&self) {
-        let _ = self.changed.send(()); // nobody listening is fine
+        let _ = self.tools.send(()); // nobody listening is fine
+        self.stir();
     }
 
+    /// Something a wait here may be for happened, and the tools did not change: a session's ask, step or word.
+    fn stir(&self) {
+        let _ = self.changed.send(());
+    }
+
+    /// Hears each time the tools agents see may have changed.
     pub fn subscribe(&self) -> broadcast::Receiver<()> {
-        self.changed.subscribe()
+        self.tools.subscribe()
     }
 
     /// The device that serves a connection now.
@@ -285,7 +302,7 @@ impl Devices {
                 said: Updates::default(),
             },
         );
-        self.notify(); // its link has something to say
+        self.stir(); // its link has something to say
         // Waking a sleeping device is the same as for any request; the ask itself waits on its link's own stream (`take`).
         if let Err(e) = self.reach(device).await {
             let mut held = self.sessions.lock().unwrap();
@@ -316,7 +333,7 @@ impl Devices {
             session.said.ended = Some("the agent is done".to_owned());
         }
         drop(held);
-        self.notify(); // its link has something to say
+        self.stir(); // its link has something to say
         Word::Sent
     }
 
@@ -431,7 +448,7 @@ impl Devices {
         // The device has answered the ask — by running it or ending it — so it is not offered to any link again.
         session.ask = None;
         drop(held);
-        self.notify(); // an agent waiting for its next word hears of it
+        self.stir(); // an agent waiting for its next word hears of it
     }
 
     /// Sends a request to a device over its link, waking it first if it sleeps.

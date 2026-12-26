@@ -569,6 +569,13 @@ async fn an_agent_follows_a_device_tool_as_it_changes() {
     assert!(text.contains("Ended: stopped"), "{text}");
     let (_, after) = pilot.send(Method::GET, "/api/sessions", None).await;
     assert!(after["session"].is_null(), "{after}");
+
+    // The ask, its words and its end changed no tool, so the agent was not told to list them again: every agent would, and the
+    // list is as long as every device's tools.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), agent.tools_changed()).await.is_err(),
+        "a session's words are not a change of tools"
+    );
 }
 
 #[tokio::test]
