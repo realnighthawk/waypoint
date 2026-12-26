@@ -344,6 +344,9 @@ pub async fn ask(state: AppState, id: String, request: FollowRequest, say: Say) 
     let sessions = state.sessions.clone();
     let detail = state.links.about(&tool.connection, &tool.tool, request.arguments.as_ref().and_then(Value::as_object));
     let (decide, mut waiting) = mpsc::channel(1);
+    // shortcut: Tower re-sends an unanswered ask to every link, so if this pilot's own link flaps while an ask is
+    // waiting, the re-send replaces the live ask and ends it as if unanswered. Add an "already waiting" guard here
+    // (and in `progress`) if a device with a flaky link ever hits it.
     *sessions.pending.lock().await = Some(Pending {
         id: id.clone(),
         mode: AskMode::Follow,

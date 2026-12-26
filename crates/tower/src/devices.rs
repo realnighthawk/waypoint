@@ -41,7 +41,13 @@ struct Session {
     id: String,
     /// Who asked for it, so only they may wait on it or send to it.
     owner: String,
-    /// What its link has yet to be told: the ask to hold, then any progress steps. Sent in order, as the link takes them.
+    /// The ask to hold, until the person answers it. Kept apart from the steps because a link that does not last —
+    /// a phone's waking extension, say — must not consume it from the app that will show it: it is offered again to
+    /// each link that connects, until `say` hears the answer. None once answered.
+    ask: Option<Down>,
+    /// Whether the ask has been sent to the link connected now, so it is not offered to that link twice.
+    ask_sent: bool,
+    /// Progress steps, each told to its link once, in order.
     pending: VecDeque<Down>,
     /// What it has said since it began.
     said: Updates,
@@ -270,7 +276,14 @@ impl Devices {
         let id = format!("{nanos:x}-{}", NEXT.fetch_add(1, Ordering::Relaxed));
         self.sessions.lock().unwrap().insert(
             device.to_owned(),
-            Session { id: id.clone(), owner: owner.to_owned(), pending: VecDeque::from([make(id.clone())]), said: Updates::default() },
+            Session {
+                id: id.clone(),
+                owner: owner.to_owned(),
+                ask: Some(make(id.clone())),
+                ask_sent: false,
+                pending: VecDeque::new(),
+                said: Updates::default(),
+            },
         );
         self.notify(); // its link has something to say
         // Waking a sleeping device is the same as for any request; the ask itself waits on its link's own stream (`take`).
@@ -356,14 +369,29 @@ impl Devices {
         }
     }
 
-    /// Whether a device's link has something yet to be told.
+    /// Whether a device's link has something yet to be told: a step, or an ask not yet sent to the link connected now.
     fn waiting(&self, device: &str) -> bool {
-        self.sessions.lock().unwrap().get(device).is_some_and(|s| !s.pending.is_empty())
+        self.sessions.lock().unwrap().get(device).is_some_and(|s| !s.pending.is_empty() || (s.ask.is_some() && !s.ask_sent))
     }
 
-    /// What a device's link should say next, if anything: the ask or step it has not been told yet. Called by that link, on its own stream.
+    /// A link has connected: offer it the ask again if it stands. It may not be the link the ask was first sent to, and one
+    /// that does not last must not have consumed it; the ask stands until the person answers it.
+    pub fn reoffer(&self, device: &str) {
+        if let Some(session) = self.sessions.lock().unwrap().get_mut(device) {
+            session.ask_sent = false;
+        }
+    }
+
+    /// What a device's link should say next, if anything: the ask, if it has not been sent to this link, else the next step.
+    /// Called by that link, on its own stream.
     pub fn take(&self, device: &str) -> Option<Down> {
-        self.sessions.lock().unwrap().get_mut(device)?.pending.pop_front()
+        let mut held = self.sessions.lock().unwrap();
+        let session = held.get_mut(device)?;
+        if session.ask.as_ref().is_some_and(|_| !session.ask_sent) {
+            session.ask_sent = true;
+            return session.ask.clone();
+        }
+        session.pending.pop_front()
     }
 
     /// What a session has said since it began, whether it runs or ended lately.
@@ -400,6 +428,8 @@ impl Devices {
                 session.said.seq = seq;
             }
         }
+        // The device has answered the ask — by running it or ending it — so it is not offered to any link again.
+        session.ask = None;
         drop(held);
         self.notify(); // an agent waiting for its next word hears of it
     }
@@ -533,6 +563,32 @@ mod tests {
         let other = devices.begin("pi", "alice", request).await.expect("asked again");
         assert_ne!(other, id);
         assert!(devices.updates(&id).is_none());
+    }
+
+    #[tokio::test]
+    async fn an_ask_survives_a_link_that_does_not_answer_it() {
+        let devices = Devices::default();
+        let request = FollowRequest { tool: "location__current_location".into(), arguments: None, seconds: 120, agent: None };
+
+        // A link that does not last — a phone's waking extension — is connected, as the ask that woke it would find.
+        devices.attach("pi", 1, control(), false, None).unwrap();
+        let id = devices.begin("pi", "alice", request).await.expect("it was asked");
+        // That link is offered the ask and takes it, then drops without answering.
+        assert!(matches!(devices.take("pi"), Some(Down::Follow { id: said, .. }) if said == id), "the first link is offered it");
+        devices.detach("pi", 1);
+
+        // The app's link connects. The ask stands until the person answers it, so it is offered again: this is the fix that
+        // lets a locked phone's ask reach the app the extension could not answer for.
+        devices.attach("pi", 2, control(), false, None).unwrap();
+        devices.reoffer("pi");
+        assert!(matches!(devices.take("pi"), Some(Down::Follow { id: said, .. }) if said == id), "offered again to the next link");
+
+        // Answered, it is offered to no link again.
+        devices.say(&id, FollowState::Started, 0, None);
+        devices.detach("pi", 2);
+        devices.attach("pi", 3, control(), false, None).unwrap();
+        devices.reoffer("pi");
+        assert!(devices.take("pi").is_none(), "answered, so nothing more to say");
     }
 
     #[tokio::test]
