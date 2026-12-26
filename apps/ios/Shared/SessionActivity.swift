@@ -9,6 +9,8 @@ import UserNotifications
 enum SessionAsk {
     static let category = "org.nighthawklabs.waypoint.session-ask"
     static let approve = "approve", decline = "decline"
+    /// Where the notification says what an ask to follow is for.
+    static let toolKey = "session-tool"
 
     static var notificationCategory: UNNotificationCategory {
         UNNotificationCategory(identifier: category, actions: [
