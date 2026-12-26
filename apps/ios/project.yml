@@ -75,6 +75,8 @@ targets:
         NSContactsUsageDescription: &people So the agents you allow can look up someone’s number or address by name.
         NSLocationWhenInUseUsageDescription: &use So the agents you allow can ask where this phone is.
         NSLocationAlwaysAndWhenInUseUsageDescription: &always So the agents you allow can ask where this phone is, also while it is locked. You see each time they do.
+        # A session the person accepted may follow location while the phone is locked: iOS keeps the app alive to deliver those.
+        UIBackgroundModes: [location]
   WaypointNotify:
     type: app-extension
     templates: [Pilot]

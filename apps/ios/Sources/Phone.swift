@@ -22,6 +22,12 @@ final class Phone {
     private(set) var waiting = Handoff.waiting
     /// Alarms agents set, which are in no other list.
     private(set) var alarms: [AlarmsCapability.Kept] = []
+    /// What this phone is following for an agent, if anything (ADR 0006).
+    private(set) var following: Following?
+    /// An agent's ask to do something here, waiting for the person's answer, if any (ADR 0006).
+    private(set) var asking: Asking?
+    /// An agent's progress showing on this phone now, if any (ADR 0006).
+    private(set) var progressing: Progress?
     /// A message to look over and send.
     var composing: Handoff?
     /// Why the last one could not be started.
@@ -33,6 +39,8 @@ final class Phone {
     var needsSignIn: Bool { link == .signedOut }
 
     @ObservationIgnored private var pilot: Pilot?
+    /// Reads sessions while the phone is shown or a session runs, so an ask shows and a session's end is noticed (ADR 0006).
+    @ObservationIgnored private var sessionPoll: Task<Void, Never>?
 
     private init() {
         records = Records { [weak self] method, path, body in
@@ -50,14 +58,19 @@ final class Phone {
         }
         refreshPermissions()
         readWaiting()
+        pollSessions()
         Task {
             await readNotificationPermission()
             await records.refresh()
         }
     }
 
-    /// Off the screen: iOS will stop this app where it stands, so it lets go of the link and its database first.
+    /// Off the screen: iOS will stop this app where it stands, so it lets go of the link and its database first — unless a
+    /// session is running, which background location keeps alive and whose link must stay for it to say what it follows (ADR 0006).
     func sleep() {
+        if LocationTracking.shared.running { return }
+        sessionPoll?.cancel()
+        sessionPoll = nil
         let task = UIApplication.shared.beginBackgroundTask()
         (pilot, inUse) = (nil, [])
         Task {
@@ -100,6 +113,43 @@ final class Phone {
         (Station.isOn, isOn) = (on, on)
         Station.redraw()
         start()
+    }
+
+    /// Reads sessions every couple of seconds while they may change, so an ask shows and a session's end is noticed.
+    private func pollSessions() {
+        guard sessionPoll == nil else { return }
+        sessionPoll = Task { [weak self] in
+            while !Task.isCancelled {
+                await self?.refreshSessions()
+                try? await Task.sleep(for: .seconds(2))
+            }
+        }
+    }
+
+    /// What this phone is following or showing for an agent, and any ask waiting for the person, as Pilot says it (ADR 0006).
+    func refreshSessions() async {
+        struct Answer: Decodable { let session: Following?; let ask: Asking?; let progress: Progress? }
+        guard let pilot else { return }
+        let said = try? await pilot.request(method: "GET", path: "/api/sessions", body: nil)
+        let answer = said.flatMap { try? Wire.decoder.decode(Answer.self, from: Data($0.utf8)) }
+        (following, asking, progressing) = (answer?.session, answer?.ask, answer?.progress)
+        // The session ended or was stopped: stop keeping location flowing, so the phone can sleep again.
+        if answer?.session == nil, LocationTracking.shared.running { LocationTracking.shared.end() }
+    }
+
+    /// The person accepts the ask waiting for them, so its session runs. A location follow starts keeping location flowing
+    /// first, so the session has fixes to say from its very first poll.
+    func acceptSession() async {
+        if asking?.tool.hasPrefix("location__") == true { LocationTracking.shared.begin() }
+        _ = try? await pilot?.request(method: "POST", path: "/api/sessions/accept", body: nil)
+        await refreshSessions()
+    }
+
+    /// The person ends what is being followed, or declines the ask waiting for them.
+    func stopSession() async {
+        LocationTracking.shared.end()
+        _ = try? await pilot?.request(method: "POST", path: "/api/sessions/stop", body: nil)
+        await refreshSessions()
     }
 
     func readWaiting() {

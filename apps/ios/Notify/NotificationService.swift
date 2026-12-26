@@ -45,6 +45,8 @@ private enum Answer {
             let seen = box.now.withLock { $0 }
             if seen.link == .signedOut { Station.isSignedIn = false; Station.redraw(); return "You’re signed out. Open Waypoint to sign in again." }
             guard let linkedAt = seen.linkedAt, !seen.busy else { continue }
+            // Woken for a session the person must accept, not a call to answer here (ADR 0006): say so, and let the app run it.
+            if let ask = await Self.sessionAsk(pilot) { return ask }
             if !Station.isOn, clock.now - linkedAt > .seconds(1) { return "Waypoint is off. Nothing was used." }
             if clock.now - max(linkedAt, seen.lastUse ?? linkedAt) > (seen.lastUse == nil ? forTheFirst : forAnother) { break }
         }
@@ -66,5 +68,17 @@ private enum Answer {
     private static func calls(_ pilot: Pilot) async -> [Call] {
         guard let answer = try? await pilot.request(method: "GET", path: "/api/calls?limit=20", body: nil) else { return [] }
         return (try? Wire.decoder.decode(Listed.self, from: Data(answer.utf8)))?.items ?? []
+    }
+
+    /// The ask waiting for the person, if this phone was woken for a session (ADR 0006) rather than a call. The phone writes
+    /// who asks, as ADR 0005 means: the notification Apple and the router sent named nothing.
+    private struct SessionAsk: Decodable { let ask: Asking? }
+    private static func sessionAsk(_ pilot: Pilot) async -> String? {
+        guard let said = try? await pilot.request(method: "GET", path: "/api/sessions", body: nil),
+            let ask = (try? Wire.decoder.decode(SessionAsk.self, from: Data(said.utf8)))?.ask
+        else { return nil }
+        let by = ask.agent.map(Agent.name(of:)) ?? "An agent"
+        return ask.isProgress ? "\(by) wants to report progress on this phone. Open Waypoint to allow it."
+            : "\(by) wants to follow this phone. Open Waypoint to allow it."
     }
 }

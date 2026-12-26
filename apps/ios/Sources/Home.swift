@@ -14,6 +14,12 @@ struct Home: View {
                         .listRowBackground(Color.clear)
                         .listRowInsets(EdgeInsets())
                 }
+                if let ask = phone.asking {
+                    Section("An agent is asking") { AskRow(ask: ask, phone: phone) }
+                }
+                if let now = phone.following {
+                    Section("Following now") { FollowingRow(following: now, phone: phone) }
+                }
                 if !phone.waiting.isEmpty {
                     Section("Waiting for you") {
                         ForEach(phone.waiting) { handoff in
@@ -102,6 +108,49 @@ private struct PowerSwitch: View {
         .padding(.vertical, 32)
         .animation(.smooth, value: phone.isOn)
         .animation(.smooth, value: standing.title)
+    }
+}
+
+/// An agent's ask to follow or report here, waiting for the person (ADR 0006 decision 2): who asks, what for, how long.
+private struct AskRow: View {
+    let ask: Asking
+    let phone: Phone
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Label {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(ask.isProgress ? "\(by) wants to report progress" : "\(by) wants to follow \(ask.said)")
+                    Text(ask.seconds >= 60 ? "For up to \(ask.seconds / 60) min." : "For up to \(ask.seconds) sec.").font(.footnote).foregroundStyle(.secondary)
+                }
+            } icon: { Image(systemName: ask.isProgress ? "text.bubble" : ask.tool.hasPrefix("location__") ? "location" : "eye") }
+            HStack {
+                Button("Accept") { Task { await phone.acceptSession() } }.buttonStyle(.borderedProminent).tint(.amber)
+                Button("Decline", role: .destructive) { Task { await phone.stopSession() } }
+            }
+        }
+        .padding(.vertical, 4)
+    }
+
+    private var by: String { ask.agent.map(Agent.name(of:)) ?? "An agent" }
+}
+
+/// What this phone is following for an agent now, with the person's stop (ADR 0006 decision 2).
+private struct FollowingRow: View {
+    let following: Following
+    let phone: Phone
+
+    var body: some View {
+        HStack {
+            Label {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Following \(following.said)")
+                    Text(following.seconds >= 60 ? "For up to \(following.seconds / 60) min." : "For up to \(following.seconds) sec.").font(.footnote).foregroundStyle(.secondary)
+                }
+            } icon: { Image(systemName: "eye").foregroundStyle(.green) }
+            Spacer()
+            Button("Stop", role: .destructive) { Task { await phone.stopSession() } }.buttonStyle(.borderless)
+        }
     }
 }
 
