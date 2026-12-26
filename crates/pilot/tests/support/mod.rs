@@ -66,6 +66,11 @@ fn uuid_like() -> String {
 
 impl Pilot {
     pub async fn start() -> Self {
+        Self::with(|sign_in| Arc::new(McpAdapter::new(sign_in, Duration::from_secs(900)))).await
+    }
+
+    /// With an adapter of the test's own, for what the MCP adapter cannot show.
+    pub async fn with(adapter: impl FnOnce(Arc<SignIn>) -> Arc<dyn pilot::adapter::Adapter>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let db = store::open(&dir.path().join("pilot.db")).await.unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -73,7 +78,7 @@ impl Pilot {
         let sealer = Sealer::from_base64(KEY).unwrap();
         let sign_in = Arc::new(SignIn::new(db.clone(), sealer.clone(), Some(base.clone())));
         let options = Options {
-            adapter: Arc::new(McpAdapter::new(sign_in.clone(), Duration::from_secs(900))),
+            adapter: adapter(sign_in.clone()),
             events_poll: Duration::from_millis(50),
             icons: Arc::new(object_store::memory::InMemory::new()),
         };

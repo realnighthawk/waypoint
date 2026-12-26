@@ -578,6 +578,94 @@ async fn an_agent_follows_a_device_tool_as_it_changes() {
     );
 }
 
+/// Where the test says what a watched source would.
+type Pushes = Arc<Mutex<Option<tokio::sync::mpsc::UnboundedSender<Result<String, String>>>>>;
+
+/// A source that says its own changes: what it says is what a follow hears, and the tool is not read again and again meanwhile.
+struct Pushing {
+    pushes: Pushes,
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl pilot::adapter::Adapter for Pushing {
+    async fn open(
+        &self,
+        _: &str,
+        _: &pilot::connections::Target,
+    ) -> Result<Arc<dyn pilot::adapter::Session>, pilot::adapter::AdapterError> {
+        Ok(Arc::new(Pushing { pushes: self.pushes.clone(), calls: self.calls.clone() }))
+    }
+}
+
+#[async_trait::async_trait]
+impl pilot::adapter::Session for Pushing {
+    async fn tools(&self) -> Result<Vec<rmcp::model::Tool>, pilot::adapter::AdapterError> {
+        Ok(vec![serde_json::from_value(json!({ "name": "where", "inputSchema": { "type": "object" } })).unwrap()])
+    }
+
+    async fn call(
+        &self,
+        _: &str,
+        _: Option<rmcp::model::JsonObject>,
+        _: Option<&str>,
+    ) -> Result<rmcp::model::CallToolResult, pilot::adapter::AdapterError> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(rmcp::model::CallToolResult::success(vec![rmcp::model::ContentBlock::text("asked")]))
+    }
+
+    fn watch(&self, _: &str, _: Option<&rmcp::model::JsonObject>) -> Option<pilot::adapter::Watch> {
+        let (said, watch) = tokio::sync::mpsc::unbounded_channel();
+        *self.pushes.lock().unwrap() = Some(said);
+        Some(watch)
+    }
+}
+
+#[tokio::test]
+async fn a_followed_source_that_says_its_changes_is_not_read_over_and_over() {
+    let (pushes, calls) = (Arc::new(Mutex::new(None)), Arc::new(std::sync::atomic::AtomicUsize::new(0)));
+    let source = Pushing { pushes: pushes.clone(), calls: calls.clone() };
+    let pilot = Pilot::with(|_| Arc::new(source)).await;
+    let at = free_port().await;
+    let tower = start_tower(at).await;
+    let _link = link(&pilot, "phone", at);
+    connect(&pilot, "place", "http://place.invalid").await;
+    eventually("Tower routes place", async || tower.devices.serving_connection("place").is_some()).await;
+
+    let headers = HashMap::from([(HeaderName::from_static(CALLER_HEADER), HeaderValue::from_static("user_7"))]);
+    let agent = Upstream::connect(&format!("http://{at}/hub/mcp"), headers).await.unwrap();
+    let args = |value: Value| value.as_object().unwrap().clone();
+    let started = agent.call("follow", Some(args(json!({ "tool": "place__where", "seconds": 30 })))).await.unwrap();
+    let text = started.content[0].as_text().unwrap().text.clone();
+    let id = text.split("(session ").nth(1).and_then(|rest| rest.split(')').next()).expect(&text).to_owned();
+    pilot.until("/api/sessions", |v| v["ask"]["tool"] == "place__where").await;
+    pilot.send(Method::POST, "/api/sessions/accept", None).await;
+    pilot.until("/api/sessions", |v| v["session"]["tool"] == "place__where").await;
+    let said = || pushes.lock().unwrap().clone().expect("it is watched");
+
+    // Each change the source says is heard once, in order; saying the same again is no change.
+    let next = async |after: u64| {
+        let heard = agent.call("follow", Some(args(json!({ "session": id, "after": after })))).await.unwrap();
+        heard.content[0].as_text().unwrap().text.clone()
+    };
+    said().send(Ok("home".into())).unwrap();
+    let first = next(0).await;
+    assert!(first.starts_with("home") && first.contains("after 1"), "{first}");
+    said().send(Ok("home".into())).unwrap();
+    said().send(Ok("work".into())).unwrap();
+    let second = next(1).await;
+    assert!(second.starts_with("work") && second.contains("after 2"), "{second}");
+
+    // Nothing was read meanwhile: the source said it all.
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0, "a watched tool is not called");
+
+    // The source says why it cannot go on, and the follow ends with that.
+    said().send(Err("the place is not known any more".into())).unwrap();
+    let ended = next(2).await;
+    assert!(ended.contains("Ended: the place is not known any more"), "{ended}");
+}
+
 #[tokio::test]
 async fn an_agent_reports_progress_and_the_person_sees_it() {
     let (pilot, _tower, base, _engine, _link) = linked_broker().await;

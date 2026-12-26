@@ -93,6 +93,7 @@ private final class AsTheAppSaw: Capability {
     }
     func about(tool: String, arguments: String) throws -> String? { try one.about(tool: tool, arguments: arguments) }
     func call(tool: String, arguments: String) async throws -> String { try await one.call(tool: tool, arguments: arguments) }
+    func watch(tool: String, arguments: String, changes: Changes) throws -> Bool { try one.watch(tool: tool, arguments: arguments, changes: changes) }
     func offer(on phone: String) -> Offer { Offer(name: one.name, displayName: one.title, description: one.offer(on: phone).description, capability: self) }
 }
 
