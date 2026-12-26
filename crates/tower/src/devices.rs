@@ -315,6 +315,18 @@ impl Devices {
         self.sessions.lock().unwrap().get(device).filter(|s| s.said.ended.is_none()).map(|s| s.id.clone())
     }
 
+    /// Ends a session its device did not say ended, as Tower's record has it ended: its ask goes, and whoever waits on it hears why.
+    pub fn end(&self, id: &str, why: &str) {
+        let mut held = self.sessions.lock().unwrap();
+        let Some(session) = held.values_mut().find(|s| s.id == id) else { return };
+        if session.said.ended.is_none() {
+            session.said.ended = Some(why.to_owned());
+        }
+        session.ask = None;
+        drop(held);
+        self.stir();
+    }
+
     /// Holds a session again as Tower kept it, when Tower starts: its ask, if not answered, is offered to the device's next link.
     pub fn restore(&self, open: crate::kept::Open) {
         let session =
@@ -478,10 +490,13 @@ impl Devices {
                 session.said.text = text.unwrap_or_default();
                 session.said.seq = seq;
             }
-            FollowState::Ended => {
+            // Its first end is the one: a device says it again on each link, in case a dropped one lost it, and the agent or the time
+            // may have ended it before.
+            FollowState::Ended if session.said.ended.is_none() => {
                 session.said.ended = Some(text.unwrap_or_default());
                 session.said.seq = seq;
             }
+            FollowState::Ended => {}
         }
         // The device has answered the ask — by running it or ending it — so it is not offered to any link again.
         session.ask = None;
@@ -647,6 +662,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_sessions_first_end_is_the_one_kept() {
+        let devices = Devices::default();
+        devices.attach("pi", 1, control(), false, None).unwrap();
+        let id = devices.begin_progress("pi", "alice", 30, None).await.unwrap();
+        devices.say(&id, FollowState::Ended, 0, Some("stopped".into()));
+        // A device says its end again on each link, and the time may end it too: neither changes how it ended.
+        devices.say(&id, FollowState::Ended, 0, Some("stopped".into()));
+        devices.say(&id, FollowState::Ended, 0, Some("something else".into()));
+        devices.end(&id, crate::kept::RAN_OUT);
+        assert_eq!(
+            devices.followed(&id, "alice", 0, Duration::from_millis(5)).await,
+            Heard::Ended { why: "stopped".into(), text: String::new() }
+        );
+    }
+
+    #[tokio::test]
     async fn progress_steps_go_to_their_device_in_order_and_stop_when_it_ends() {
         let devices = Devices::default();
         devices.attach("pi", 1, control(), false, None).unwrap();
@@ -667,10 +698,11 @@ mod tests {
         assert!(matches!(&second, Down::Words { id: said, text } if said == &id && text.is_none()), "{second:?}");
         assert!(devices.take("pi").is_none());
 
-        // Another's step is not sent, and neither is one after the session ended.
+        // Another's step is not sent, and neither is one after the session ended. The agent ended it first, so that is how it ended,
+        // whatever the device says after.
         assert_eq!(devices.word(&id, "bob", Some("not yours".into())), Word::Gone);
         devices.say(&id, FollowState::Ended, 0, Some("stopped".into()));
-        assert_eq!(devices.word(&id, "alice", Some("one too many".into())), Word::Ended("stopped".into()));
+        assert_eq!(devices.word(&id, "alice", Some("one too many".into())), Word::Ended(AGENT_DONE.into()));
         assert!(devices.take("pi").is_none(), "nothing more is queued");
     }
 }
