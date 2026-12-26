@@ -29,9 +29,20 @@ fn definition_hash(definition: &Value) -> String {
     Sha256::digest(definition.to_string()).iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Stores what a connection's service offers now, and marks the connection available. A switch survives a re-read.
-pub async fn replace(db: &Db, connection: &str, tools: Vec<Tool>) -> anyhow::Result<()> {
+/// Stores what a connection's service offers now, and marks the connection available. A switch survives a re-read. True if what
+/// agents see changed: a tool came, went or is defined anew, or the connection was not available. A re-read that finds the same
+/// tools is not a change, so agents are not told to list their tools again for it.
+pub async fn replace(db: &Db, connection: &str, tools: Vec<Tool>) -> anyhow::Result<bool> {
     let mut tx = db.begin().await?;
+    let was: std::collections::HashMap<String, String> = sqlx::query_as("SELECT name, definition_hash FROM tools WHERE connection = $1")
+        .bind(connection)
+        .fetch_all(&mut *tx)
+        .await?
+        .into_iter()
+        .collect();
+    let status: Option<String> =
+        sqlx::query_scalar("SELECT status FROM connections WHERE name = $1").bind(connection).fetch_optional(&mut *tx).await?;
+    let mut changed = status.as_deref() != Some(Status::Available.as_str()) || was.len() != tools.len();
     let names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
     sqlx::query("DELETE FROM tools WHERE connection = $1 AND name NOT IN (SELECT value FROM json_each($2))")
         .bind(connection)
@@ -40,6 +51,8 @@ pub async fn replace(db: &Db, connection: &str, tools: Vec<Tool>) -> anyhow::Res
         .await?;
     for tool in &tools {
         let definition = serde_json::to_value(tool)?;
+        let hash = definition_hash(&definition);
+        changed |= was.get(tool.name.as_ref()) != Some(&hash);
         sqlx::query(
             "INSERT INTO tools (connection, name, definition, definition_hash) VALUES ($1, $2, $3, $4)
              ON CONFLICT (connection, name) DO UPDATE SET definition = $3, definition_hash = $4",
@@ -47,7 +60,7 @@ pub async fn replace(db: &Db, connection: &str, tools: Vec<Tool>) -> anyhow::Res
         .bind(connection)
         .bind(tool.name.as_ref())
         .bind(&definition)
-        .bind(definition_hash(&definition))
+        .bind(hash)
         .execute(&mut *tx)
         .await?;
     }
@@ -57,7 +70,7 @@ pub async fn replace(db: &Db, connection: &str, tools: Vec<Tool>) -> anyhow::Res
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
-    Ok(())
+    Ok(changed)
 }
 
 /// Every tool agents may use now: switched on, of a connection whose service is reachable. Named as the service names them.
@@ -273,4 +286,33 @@ pub async fn switch(State(state): State<AppState>, Json(req): Json<Switch>) -> A
     tx.commit().await?;
     state.signals.catalog.notify_one();
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tool(name: &str, description: &str) -> Tool {
+        serde_json::from_value(serde_json::json!({ "name": name, "description": description, "inputSchema": { "type": "object" } }))
+            .unwrap()
+    }
+
+    /// Agents are told to list their tools again only when what they see changed: rereading the same tools is not a change.
+    #[tokio::test]
+    async fn rereading_the_same_tools_is_not_a_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::store::open(&dir.path().join("pilot.db")).await.unwrap();
+        sqlx::query("INSERT INTO connections (name, url, auth, secrets) VALUES ('broker', 'http://x', '{}', x'')")
+            .execute(&db)
+            .await
+            .unwrap();
+
+        assert!(replace(&db, "broker", vec![tool("a", "one")]).await.unwrap(), "the first read makes it available");
+        assert!(!replace(&db, "broker", vec![tool("a", "one")]).await.unwrap(), "the same tools again");
+        assert!(replace(&db, "broker", vec![tool("a", "one, defined anew")]).await.unwrap(), "a tool defined anew");
+        assert!(replace(&db, "broker", vec![tool("a", "one, defined anew"), tool("b", "two")]).await.unwrap(), "a tool added");
+        assert!(replace(&db, "broker", vec![tool("b", "two")]).await.unwrap(), "a tool gone");
+        sqlx::query("UPDATE connections SET status = 'failed' WHERE name = 'broker'").execute(&db).await.unwrap();
+        assert!(replace(&db, "broker", vec![tool("b", "two")]).await.unwrap(), "available again");
+    }
 }
