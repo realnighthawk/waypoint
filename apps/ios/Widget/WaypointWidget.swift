@@ -19,7 +19,7 @@ struct SessionSign: Widget {
                 Image(systemName: context.attributes.symbol).font(.title2).foregroundStyle(.yellow)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(context.attributes.headline).font(.headline).lineLimit(2)
-                    if let step = context.state.step { Text(step).font(.subheadline).lineLimit(2) }
+                    if let step = context.attributes.step(in: context.state) { Text(step).font(.subheadline).lineLimit(2) }
                     Text(timerInterval: Date.now...max(.now, context.attributes.endsAt), countsDown: true).font(.caption).foregroundStyle(.secondary).monospacedDigit()
                 }
                 Spacer()
@@ -37,7 +37,7 @@ struct SessionSign: Widget {
                     HStack {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(context.attributes.headline).font(.callout).lineLimit(1)
-                            if let step = context.state.step { Text(step).font(.caption).lineLimit(2) }
+                            if let step = context.attributes.step(in: context.state) { Text(step).font(.caption).lineLimit(2) }
                         }
                         Spacer()
                         Button(intent: StopSession(session: context.attributes.session)) { Text("Stop") }.tint(.red)

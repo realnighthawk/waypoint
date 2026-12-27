@@ -16,6 +16,21 @@ final class PhoneTests: XCTestCase {
         XCTAssertEqual(ActionsCapability.directions(latitude: 37.6, longitude: -122.4, by: "car").absoluteString, "https://maps.apple.com/directions?destination=37.6,-122.4&mode=driving&start=1")
     }
 
+    /// What Tower seals for a Live Activity (common::seal, in Rust) opens on the Lock Screen, as that session's alone (ADR 0007 decision 5).
+    func testASealedStepOpensWithItsSignsKeyAsItsSession() {
+        let key = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=", sealed = "OCOyrGNloqK2xIvvdC5r+91vZwb5QjggLLNn/zLN3tMI5sfaOytFz0UAHpF62ZaoqQBqvqHeJ2kvWjqI"
+        let sign = { (session: String, key: String?) in SessionActivity(session: session, key: key, headline: "", endsAt: .now, symbol: "") }
+        XCTAssertEqual(sign("18f4-7", key).step(in: .init(sealed: sealed)), "Checking the build… 3 of 5 ✓")
+        XCTAssertNil(sign("18f4-8", key).step(in: .init(sealed: sealed)), "another session's does not open")
+        XCTAssertNil(sign("18f4-7", SessionActivity.newKey()).step(in: .init(sealed: sealed)), "nor with another key")
+        XCTAssertEqual(sign("18f4-7", key).step(in: .init(step: "set by the app")), "set by the app")
+        XCTAssertEqual(sign("18f4-7", key).step(in: .init(unshown: true)), "A new step. Open Waypoint to read it.")
+        // As a push sends it.
+        let pushed = try? JSONDecoder().decode(SessionActivity.ContentState.self, from: Data(#"{"sealed":"\#(sealed)"}"#.utf8))
+        XCTAssertEqual(pushed.flatMap { sign("18f4-7", key).step(in: $0) }, "Checking the build… 3 of 5 ✓")
+        XCTAssertNotNil(try? JSONDecoder().decode(SessionActivity.ContentState.self, from: Data("{}".utf8)), "an end's")
+    }
+
     func testOnlyANumberIsDialed() {
         XCTAssertEqual(ActionsCapability.url(toCall: "+1 (408) 996-1010")?.absoluteString, "tel://+14089961010")
         for wrong in ["Priya", "*21*5551234#", "tel:911", "555;ext=1", "", "javascript:1", "me@example.com"] { XCTAssertNil(ActionsCapability.url(toCall: wrong), wrong) }

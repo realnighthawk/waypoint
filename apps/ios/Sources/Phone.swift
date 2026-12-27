@@ -204,10 +204,38 @@ final class Phone {
         (signFor, signStep) = (nil, nil)
         await Self.takeDownSigns()
         guard let now, ActivityAuthorizationInfo().areActivitiesEnabled else { return }
-        let attributes = SessionActivity(session: now.id, headline: now.headline, endsAt: .now.addingTimeInterval(TimeInterval(now.seconds)), symbol: now.symbol)
+        let attributes = SessionActivity(session: now.id, key: SessionActivity.newKey(), headline: now.headline,
+                                         endsAt: .now.addingTimeInterval(TimeInterval(now.seconds)), symbol: now.symbol)
         let content = ActivityContent(state: SessionActivity.ContentState(step: now.step), staleDate: attributes.endsAt)
-        // iOS starts one only with the app on the screen; refused, it is asked again on the next reading, until it shows.
-        if (try? Activity.request(attributes: attributes, content: content)) != nil { (signFor, signStep) = (now.id, now.step) }
+        // iOS starts one only with the app on the screen; refused, it is asked again on the next reading, until it shows. Updated by push
+        // if iOS lets it be, else by the app alone, as before.
+        guard let sign = (try? Activity.request(attributes: attributes, content: content, pushType: .token))
+            ?? (try? Activity.request(attributes: attributes, content: content)) else { return }
+        (signFor, signStep) = (now.id, now.step)
+        carry(sign)
+    }
+
+    /// Says where the sign is, so Tower posts the session's steps to it, sealed with its key, and they reach the Lock Screen while the phone
+    /// sleeps (ADR 0007 decision 2). iOS may give it another address while it shows; each is said.
+    private func carry(_ sign: Activity<SessionActivity>) {
+        guard let key = sign.attributes.key else { return }
+        let session = sign.attributes.session
+        Task { [weak self] in
+            for await token in sign.pushTokenUpdates {
+                await self?.carry(session: session, token: token.map { String(format: "%02x", $0) }.joined(), key: key)
+            }
+        }
+    }
+
+    private func carry(session: String, token: String, key: String) async {
+        let activity = #"{"token":"\#(token)","development":\#(Station.isDevelopment)}"#
+        // The front may be a moment away, as the phone has just changed networks, say: a few tries, then the app shows the steps alone.
+        for attempt in 0..<3 {
+            if attempt > 0 { try? await Task.sleep(for: .seconds(2)) }
+            guard let pilot, let address = try? await pilot.activityAddress(activity: activity) else { continue }
+            let body = String(decoding: (try? JSONEncoder().encode(["id": session, "address": address, "key": key])) ?? Data(), as: UTF8.self)
+            if (try? await pilot.request(method: "POST", path: "/api/sessions/carry", body: body)) != nil { return }
+        }
     }
 
     /// Every sign this app shows, also one left from before the app was last stopped.

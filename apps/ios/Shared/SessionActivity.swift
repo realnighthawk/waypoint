@@ -1,5 +1,6 @@
 import ActivityKit
 import AppIntents
+import CryptoKit
 import Foundation
 import UserNotifications
 
@@ -34,6 +35,9 @@ enum SessionAsk {
 struct SessionActivity: ActivityAttributes {
     /// Which session it is, so its Stop ends that one, whatever the app was doing meanwhile.
     let session: String
+    /// The key Tower seals this session's steps with, made here for it (ADR 0007 decision 5), 32 bytes, base64. Kept with the sign on this
+    /// phone alone: a push carries only the content state, and the sign and its key go together.
+    let key: String?
     /// Who asks and what for, in words: "Claude is following location".
     let headline: String
     /// When it ends by itself.
@@ -41,9 +45,28 @@ struct SessionActivity: ActivityAttributes {
     /// What it is, as a symbol.
     let symbol: String
 
-    /// What changes while it shows: the agent's latest step, for progress. The time left is drawn from `endsAt`.
+    /// What changes while it shows: the agent's latest step, for progress. The time left is drawn from `endsAt`. The app sets `step`
+    /// itself while it runs; while the phone sleeps a push sets `sealed`, the step as Tower sealed it, or `unshown` for one too long to
+    /// come in a push, which the app shows in full.
     struct ContentState: Codable, Hashable {
         var step: String?
+        var sealed: String?
+        var unshown: Bool?
+    }
+
+    static func newKey() -> String {
+        SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }.base64EncodedString()
+    }
+
+    /// The step to show: the sealed one opened with this sign's key, as this session's, else the one the app set.
+    func step(in state: ContentState) -> String? {
+        if let sealed = state.sealed, let key, let key = Data(base64Encoded: key), let sealed = Data(base64Encoded: sealed),
+           let box = try? AES.GCM.SealedBox(combined: sealed),
+           let plain = try? AES.GCM.open(box, using: SymmetricKey(data: key), authenticating: Data(session.utf8)) {
+            return String(decoding: plain, as: UTF8.self)
+        }
+        if state.unshown == true { return "A new step. Open Waypoint to read it." }
+        return state.step
     }
 }
 

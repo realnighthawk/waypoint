@@ -188,6 +188,13 @@ impl Pilot {
         self.run(async move { login.wake_address(&http, phone).await }).await
     }
 
+    /// The address that updates a Live Activity of this phone's, by its push token (JSON, as for `wake_address`): given to Pilot with the
+    /// activity's key (`POST /api/sessions/carry`), so Tower posts the session's sealed steps there while the phone sleeps.
+    pub async fn activity_address(&self, activity: String) -> Result<String, RequestError> {
+        let (login, http) = (self.login.clone(), self.state.http.clone());
+        self.run(async move { login.activity_address(&http, activity).await }).await
+    }
+
     /// Who is signed in, as their provider names them.
     pub async fn account(&self) -> Result<Option<String>, RequestError> {
         let login = self.login.clone();
