@@ -39,6 +39,30 @@ pub const LINK_PATH: &str = "/device/link";
 pub const CLIENT_PATH: &str = "/device/client.json";
 /// And where the person's browser returns after signing a device in from the Hub (ADR 0009), which gives the device what it returned with.
 pub const SIGNED_IN_PATH: &str = "/device/signed-in";
+/// Where a device that is not signed in waits to be claimed (ADR 0009): its upgrade's answer gives its code (`CODE_HEADER`), and TLS begins
+/// only once the person claims that code in the Hub. Waiting, it serves only its sign-in API, and Tower lists nothing of it.
+pub const WAIT_PATH: &str = "/device/wait";
+/// The code a waiting device is claimed by, in the answer to its upgrade.
+pub const CODE_HEADER: &str = "waypoint-code";
+/// On a wait whoever fronts Tower hands on once its person claimed it: the code, with that person's sign-in, so Tower takes it as claimed.
+pub const CLAIMED_HEADER: &str = "waypoint-claimed";
+/// How long a waiting device's code is good for; then it waits anew, with another.
+pub const CODE_FOR: Duration = Duration::from_secs(10 * 60);
+
+/// A code for a waiting device, as a person reads and types it: `KTRM-4821`, of letters and digits that can't be taken for others.
+pub fn new_code() -> String {
+    const ALPHABET: &[u8] = b"ABCDEFGHJKMNPQRSTUVWXYZ23456789";
+    let mut bytes = [0u8; 8];
+    rustls::crypto::aws_lc_rs::default_provider().secure_random.fill(&mut bytes).expect("the system's randomness");
+    let code: String = bytes.iter().map(|b| ALPHABET[*b as usize % ALPHABET.len()] as char).collect();
+    format!("{}-{}", &code[..4], &code[4..])
+}
+
+/// A code as a person typed it: upper case, with its hyphen, whatever spaces or case they gave.
+pub fn read_code(typed: &str) -> String {
+    let code: String = typed.chars().filter(char::is_ascii_alphanumeric).map(|c| c.to_ascii_uppercase()).collect();
+    if code.len() == 8 { format!("{}-{}", &code[..4], &code[4..]) } else { code }
+}
 /// Beside them, where a signed-in phone gives how to notify it, and gets the address that wakes it (`Up::Hello`).
 pub const WAKE_PATH: &str = "/device/wake";
 /// And where it gives a Live Activity's push token, and gets the address that updates it with a session's sealed steps (`Up::Carry`).
@@ -264,7 +288,19 @@ pub async fn dial(
     token: Option<&str>,
     known: Option<Fingerprint>,
 ) -> anyhow::Result<(Session<DialedStream<Box<dyn Io>>>, Fingerprint)> {
-    let url = format!("{}{LINK_PATH}", tower.trim_end_matches('/'));
+    let (_, io) = upgrade(client, &format!("{}{LINK_PATH}", tower.trim_end_matches('/')), token).await?;
+    secure(io, known).await
+}
+
+/// The link inside TLS on what a device upgraded, with Tower's key: the `known` one, if the device knows one.
+pub async fn secure(io: Box<dyn Io>, known: Option<Fingerprint>) -> anyhow::Result<(Session<DialedStream<Box<dyn Io>>>, Fingerprint)> {
+    let (stream, found) = tls::connect(io, known).await?;
+    Ok((Session::new_client(stream, config()), found))
+}
+
+/// Upgrades `url` to the link's WebSocket, with `token` if any, and gives the answer's headers and what it carries.
+pub async fn upgrade(client: &reqwest::Client, url: &str, token: Option<&str>) -> anyhow::Result<(http::HeaderMap, Box<dyn Io>)> {
+    let url = url.to_owned();
     let mut request = client
         .get(&url)
         .header(header::CONNECTION, "upgrade")
@@ -279,11 +315,10 @@ pub async fn dial(
     if answer.status() != http::StatusCode::SWITCHING_PROTOCOLS {
         return Err(NotTaken { url, status: answer.status() }.into());
     }
+    let headers = answer.headers().clone();
     let upgraded = answer.upgrade().await.context("opening the WebSocket")?;
     let socket = WebSocketStream::from_raw_socket(upgraded, Role::Client, None).await;
-    let io = over_socket(socket, Message::Binary, |m| if let Message::Binary(bytes) = m { Some(bytes) } else { None });
-    let (stream, found) = tls::connect(io, known).await?;
-    Ok((Session::new_client(stream, config()), found))
+    Ok((headers, over_socket(socket, Message::Binary, |m| if let Message::Binary(bytes) = m { Some(bytes) } else { None })))
 }
 
 /// Tower's side: the link over a connection a device upgraded.

@@ -18,6 +18,9 @@ struct SignIn: View {
                 .multilineTextAlignment(.center)
                 Text("Your agents will see it as \(phone.name), this phone’s name in Settings > General > About.")
                     .font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                if let code = phone.waitingCode {
+                    Text("Or add this phone in the Hub with the code **\(code)**.").font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                }
                 if let problem { Label(problem, systemImage: "exclamationmark.triangle").font(.callout).foregroundStyle(.orange) }
             }
             .padding(.horizontal, 24)

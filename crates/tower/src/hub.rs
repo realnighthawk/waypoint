@@ -30,6 +30,8 @@ pub fn routes() -> Router<Tower> {
         .route("/hub/events/stream", get(events_stream))
         .route("/hub/api/devices", get(devices))
         .route("/hub/api/devices/{id}", axum::routing::put(add_device).delete(forget_device))
+        .route("/hub/api/waiting", get(waiting).post(claim))
+        .route("/hub/api/waiting/{code}/{*rest}", any(waiting_sign_in))
         .route("/hub/api/tools", get(tools))
         .route("/hub/api/services", get(services))
         .route("/hub/api/connections", get(connections).post(connect))
@@ -51,6 +53,43 @@ pub fn open_routes() -> Router<Tower> {
     Router::new()
         .route("/hub/oauth/client-metadata.json", get(client_metadata))
         .route("/hub/oauth/{connection}/callback", get(oauth_callback))
+}
+
+/// `GET /hub/api/waiting`: the devices claimed and waiting to be signed in (ADR 0009).
+async fn waiting(State(tower): State<Tower>) -> Json<Value> {
+    Json(json!({ "items": tower.waiting.claimed() }))
+}
+
+#[derive(Deserialize)]
+struct Claim {
+    code: String,
+}
+
+/// `POST /hub/api/waiting`, `{"code"}`: claims the device waiting with that code, and gives it once it says who it is.
+async fn claim(State(tower): State<Tower>, Json(claim): Json<Claim>) -> Response {
+    match tower.waiting.claim(&common::link::read_code(&claim.code), std::time::Duration::from_secs(10)).await {
+        Some(claimed) => Json(claimed).into_response(),
+        None => refuse(StatusCode::NOT_FOUND, "no device waits with that code; it may have a new one by now"),
+    }
+}
+
+/// `/hub/api/waiting/{code}/sign-in[/finish]`: the Hub's calls to a claimed device's own sign-in API, carried as they came, and nothing else.
+async fn waiting_sign_in(State(tower): State<Tower>, Path((code, rest)): Path<(String, String)>, request: Request) -> Response {
+    let path = format!("/api/{rest}");
+    if !crate::waiting::SIGN_IN_PATHS.contains(&path.as_str()) {
+        return refuse(StatusCode::NOT_FOUND, "a waiting device is reached only for signing in");
+    }
+    let (parts, body) = request.into_parts();
+    let mut asked = axum::http::Request::builder().method(parts.method).uri(&path);
+    if let Some(kind) = parts.headers.get(axum::http::header::CONTENT_TYPE) {
+        asked = asked.header(axum::http::header::CONTENT_TYPE, kind);
+    }
+    let Ok(asked) = asked.body(body) else { return refuse(StatusCode::BAD_REQUEST, "that is not a request") };
+    match tower.waiting.request(&common::link::read_code(&code), asked).await {
+        None => refuse(StatusCode::NOT_FOUND, "no device is claimed with that code"),
+        Some(Err(e)) => refuse(StatusCode::BAD_GATEWAY, format!("the device did not answer: {e:#}")),
+        Some(Ok(answer)) => answer.into_response(),
+    }
 }
 
 fn refuse(status: StatusCode, message: impl Into<String>) -> Response {

@@ -75,6 +75,8 @@ pub enum Linked {
     NotTheTower,
     /// The person must sign in first (`login`).
     SignedOut,
+    /// Not signed in, and waiting to be claimed in the Hub by this code, then signed in from there (ADR 0009). It may still sign in here.
+    Waiting(String),
 }
 
 /// Holds the link to Tower at `tower` (its base URL), dialed with `client`, as `device`, serving Tower's requests with `router`, until aborted.
@@ -90,6 +92,18 @@ pub fn spawn(state: AppState, router: Router, client: reqwest::Client, device: D
                 session(&state, &router, &client, &device, &tower, &mut retry, Said { say: &say, saying: &saying, unsent: &mut unsent })
                     .await;
             let ended = ended.unwrap_err();
+            // Not signed in: it waits to be claimed in the Hub, and links once signed in, from there or here (ADR 0009).
+            if ended.is::<SignedOut>()
+                && let Some(login) = &device.login
+            {
+                match wait(&state, &client, &device, &tower, login).await {
+                    Ok(()) => {
+                        retry = RETRY_MIN;
+                        continue;
+                    }
+                    Err(e) => tracing::info!(error = %format!("{e:#}"), "waiting to be claimed ended"),
+                }
+            }
             let why = format!("{ended:#}");
             tracing::warn!(error = why, retry_in = ?retry, "link to Tower down");
             state.signals.linked.send_replace(if ended.is::<NotTheTower>() {
@@ -188,6 +202,74 @@ async fn session(
     };
     // Its sessions go on: they end when they are done, stopped or out of time, not with a link (ADR 0007 decision 3).
     ended
+}
+
+/// Waits to be claimed in the Hub and signed in from there (ADR 0009): dials `WAIT_PATH`, shows the code it is given, and once claimed, serves
+/// only its sign-in API over that link. Returns when it has been signed in, here or from the Hub, so that it links; an error when it can't
+/// wait, as at a Tower with no waiting room. A code not claimed in time is let go of, and it waits anew with another.
+async fn wait(
+    state: &AppState,
+    client: &reqwest::Client,
+    device: &Device,
+    tower: &str,
+    login: &Arc<crate::login::Login>,
+) -> anyhow::Result<()> {
+    let signing_in = crate::login::routes(login.clone(), state.signals.clone());
+    loop {
+        let known: Option<Vec<u8>> =
+            sqlx::query_scalar("SELECT fingerprint FROM towers WHERE url = $1").bind(tower).fetch_optional(&state.db).await?;
+        let known = known.map(|k| k.try_into().map_err(|_| anyhow::anyhow!("the known Tower's fingerprint is damaged"))).transpose()?;
+        let url = format!("{}{}", tower.trim_end_matches('/'), common::link::WAIT_PATH);
+        let (headers, io) =
+            tokio::time::timeout(HELLO_TIMEOUT, link::upgrade(client, &url, None)).await.context("Tower did not answer")??;
+        let code =
+            headers.get(common::link::CODE_HEADER).and_then(|v| v.to_str().ok()).context("Tower gave no code to wait by")?.to_owned();
+        tracing::info!(code, "waiting to be added in the Hub with this code");
+        state.signals.linked.send_replace(Linked::Waiting(code));
+        // Claimed, Tower answers its TLS; signed in here meanwhile, it stops waiting.
+        let secured = tokio::select! {
+            secured = link::secure(io, known) => secured,
+            () = state.signals.dial.notified() => return Ok(()),
+        };
+        let (mut link, _) = match secured {
+            Ok(secured) => secured,
+            // Another Tower answers than the one it knows: not to be waited at.
+            Err(e) if e.is::<NotTheTower>() => return Err(e),
+            // Not claimed in time: another code.
+            Err(_) => {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                continue;
+            }
+        };
+        let mut control = link.control();
+        let serve = async {
+            while let Some(stream) = link.next().await {
+                tokio::spawn(serve_request(stream?, signing_in.clone()));
+            }
+            anyhow::Ok(())
+        };
+        let hello = async {
+            let mut frames = Frames::new(control.open_stream().await?);
+            frames.send(&Up::Hello { device: device.id.clone(), kind: device.kind.clone(), key: None, wake: None }).await?;
+            match tokio::time::timeout(HELLO_TIMEOUT, frames.next()).await.context("Tower did not answer hello")?? {
+                Down::Welcome => {}
+                other => bail!("Tower answered {other:?} to a waiting device's hello"),
+            }
+            tracing::info!(device = device.id, "claimed in the Hub; waiting to be signed in");
+            // Held while it waits to be signed in: the Hub's calls come as streams, and the frames say no more.
+            std::future::pending::<anyhow::Result<()>>().await
+        };
+        tokio::pin!(serve);
+        tokio::select! {
+            ended = &mut serve => { ended?; }
+            ended = hello => { ended?; }
+            // Signed in, by the Hub through this link or here: it links as any device does, once the answer to that sign-in is out.
+            () = state.signals.dial.notified() => {
+                let _ = tokio::time::timeout(Duration::from_secs(1), serve).await;
+                return Ok(());
+            }
+        }
+    }
 }
 
 async fn serve_request(stream: StreamHandle, router: Router) {

@@ -75,7 +75,7 @@ fn open_to(who: &Principal, request: &Request) -> bool {
     }
 }
 
-async fn identify(auth: &Auth, headers: &HeaderMap) -> anyhow::Result<Principal> {
+pub(crate) async fn identify(auth: &Auth, headers: &HeaderMap) -> anyhow::Result<Principal> {
     let mut refusals = Vec::new();
     for identity in &auth.identities {
         match identity.identify(headers).await {

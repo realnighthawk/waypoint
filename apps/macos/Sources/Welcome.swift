@@ -70,6 +70,9 @@ private struct SignInStep: View {
                         .textSelection(.enabled)
                         .fixedSize(horizontal: false, vertical: true)
                 } else {
+                    if let code = device.waitingCode {
+                        Text("Or add this Mac in the Hub with the code **\(code)**.").foregroundStyle(.secondary)
+                    }
                     Button("I run my own Tower…") {
                         openSettings()
                         NSApplication.shared.activate()

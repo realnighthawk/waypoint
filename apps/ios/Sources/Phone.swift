@@ -12,6 +12,8 @@ final class Phone {
 
     private(set) var isOn = Station.isOn
     private(set) var link = LinkState.connecting
+    /// Signed out, and waiting to be added in the Hub with this code (ADR 0009); the phone may still be signed in here.
+    private(set) var waitingCode: String?
     private(set) var account: String?
     private(set) var inUse: [InUse] = []
     private(set) var allowed: Set<String> = []
@@ -135,6 +137,9 @@ final class Phone {
     }
 
     private func linkChanged(to now: LinkState) async {
+        // Waiting to be added in the Hub is being signed out, with a code to be added by: everything here takes it as signed out.
+        var now = now
+        if case .waiting(let code) = now { (waitingCode, now) = (code, .signedOut) } else if now != .connecting { waitingCode = nil }
         // Dialing again after a moment away is nothing to show.
         if now != .connecting || needsSignIn { link = now }
         account = try? await pilot?.account()
@@ -423,7 +428,7 @@ extension Phone {
         case .connecting: return ("Connecting", "")
         case .down(let reason): return ("Can’t connect", reason)
         case .notTheTower: return ("Can’t connect", "Another Tower answered than the one this phone knows.")
-        case .signedOut: return ("Signed out", "")
+        case .signedOut, .waiting: return ("Signed out", "")
         }
     }
     var isReady: Bool { isOn && link == .linked }
