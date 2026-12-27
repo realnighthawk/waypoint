@@ -18,7 +18,6 @@ futures-util.workspace = true
 reqwest.workspace = true
 http.workspace = true
 sha2.workspace = true
-aes-gcm.workspace = true
 anyhow.workspace = true
 axum.workspace = true
 casbin.workspace = true

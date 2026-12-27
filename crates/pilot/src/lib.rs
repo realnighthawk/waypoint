@@ -15,7 +15,10 @@ pub mod login;
 pub mod mcp;
 pub mod oauth;
 pub mod policy;
-pub mod secrets;
+/// Sealing, shared with Tower.
+pub mod secrets {
+    pub use common::seal::*;
+}
 pub mod services;
 pub mod sessions;
 pub mod store;

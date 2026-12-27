@@ -2,6 +2,7 @@
 //! sends each request over the link of the device that declared the name, and keeps the event log.
 
 pub mod auth;
+pub mod carry;
 pub mod clerk;
 pub mod config;
 pub mod devices;

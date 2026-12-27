@@ -210,9 +210,10 @@ async fn talk(state: &AppState, frames: &mut Frames, sleeps: bool, Said { say, s
         *unsent = Some(up);
         return Err(e);
     }
-    // And how each session that ended lately ended, again: a link that dropped may have lost it after it was sent (ADR 0007 decision 3).
-    for end in state.sessions.endings() {
-        frames.send(&end).await?;
+    // And how each session that ended lately ended, and how to carry each that runs, again: a link that dropped may have lost either after
+    // it was sent (ADR 0007 decisions 2 and 3).
+    for again in state.sessions.again() {
+        frames.send(&again).await?;
     }
     let mut declared = declaration(&state.db).await?;
     frames.send(&Up::Declare(declared.clone())).await?;

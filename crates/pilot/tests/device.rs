@@ -589,7 +589,13 @@ async fn a_session_is_stopped_by_its_id_from_a_process_that_never_ran_it() {
     .execute(&tower.db)
     .await
     .unwrap();
-    tower.devices.restore(tower_hub::kept::Open { id: "elsewhere".into(), device: "pi".into(), owner: "user_7".into(), ask: None });
+    tower.devices.restore(tower_hub::kept::Open {
+        id: "elsewhere".into(),
+        device: "pi".into(),
+        owner: "user_7".into(),
+        ask: None,
+        carry: None,
+    });
     let (_, here) = pilot.send(Method::GET, "/api/sessions", None).await;
     assert!(here["session"].is_null() && here["progress"].is_null() && here["ask"].is_null(), "this process runs nothing: {here}");
 
@@ -673,7 +679,13 @@ async fn tower_keeps_its_sessions_and_a_tower_that_restarts_holds_them() {
         .execute(&tower.db)
         .await
         .unwrap();
-    later.devices.restore(tower_hub::kept::Open { id: "stale".into(), device: "pi".into(), owner: "user_7".into(), ask: None });
+    later.devices.restore(tower_hub::kept::Open {
+        id: "stale".into(),
+        device: "pi".into(),
+        owner: "user_7".into(),
+        ask: None,
+        carry: None,
+    });
     later.end_ran_out().await.unwrap();
     let heard = later.devices.followed("stale", "user_7", 0, Duration::from_millis(50)).await;
     assert_eq!(heard, tower_hub::devices::Heard::Ended { why: tower_hub::kept::RAN_OUT.into(), text: String::new() });
@@ -889,6 +901,65 @@ async fn an_agent_reports_progress_and_the_person_sees_it() {
     let late = agent.call("progress", Some(args(json!({ "session": id, "text": "one too many" })))).await.unwrap();
     assert_ne!(late.is_error, Some(true), "{late:?}");
     assert!(late.content[0].as_text().unwrap().text.contains("ended"), "{late:?}");
+}
+
+/// While its device sleeps, a session's steps go where the device said, sealed with its key (ADR 0007 decisions 2, 4 and 5): the front
+/// sees only sealed bytes, then that it ended; Tower keeps where to, and forgets it once it ended.
+#[tokio::test]
+async fn a_sessions_steps_go_sealed_where_its_device_said() {
+    let (pilot, tower, base, _engine, _link) = linked_broker().await;
+    let (took, mut posted) = tokio::sync::mpsc::unbounded_channel::<Value>();
+    async fn take(
+        axum::extract::State(took): axum::extract::State<tokio::sync::mpsc::UnboundedSender<Value>>,
+        axum::Json(v): axum::Json<Value>,
+    ) {
+        took.send(v).ok();
+    }
+    let front = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("http://{}/device/activity/opaque", front.local_addr().unwrap());
+    tokio::spawn(
+        axum::serve(front, axum::Router::new().route("/device/activity/opaque", axum::routing::post(take)).with_state(took)).into_future(),
+    );
+
+    let headers = HashMap::from([(HeaderName::from_static(CALLER_HEADER), HeaderValue::from_static("user_7"))]);
+    let agent = Upstream::connect(&format!("{base}/hub/mcp"), headers).await.unwrap();
+    let args = |value: Value| value.as_object().unwrap().clone();
+    let started = agent.call("progress", Some(args(json!({ "device": "pi", "seconds": 60 })))).await.unwrap();
+    let text = started.content[0].as_text().unwrap().text.clone();
+    let id = text.split("(session ").nth(1).and_then(|rest| rest.split(')').next()).expect(&text).to_owned();
+    pilot.until("/api/sessions", |v| v["ask"]["mode"] == "progress").await;
+    pilot.send(Method::POST, "/api/sessions/accept", None).await;
+    pilot.until("/api/sessions", |v| !v["progress"].is_null()).await;
+    agent.call("progress", Some(args(json!({ "session": id, "text": "before it said where" })))).await.unwrap();
+
+    const KEY: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+    let bad = pilot.send(Method::POST, "/api/sessions/carry", Some(json!({ "id": id, "address": address, "key": "AAEC" }))).await.0;
+    assert_eq!(bad, StatusCode::BAD_REQUEST, "a key that is not one");
+    let said = pilot.send(Method::POST, "/api/sessions/carry", Some(json!({ "id": id, "address": address, "key": KEY }))).await.0;
+    assert_eq!(said, StatusCode::NO_CONTENT);
+
+    let sealer = pilot::secrets::Sealer::from_base64(KEY).unwrap();
+    let mut next_step = async || {
+        let post = tokio::time::timeout(Duration::from_secs(10), posted.recv()).await.expect("the front is posted to").unwrap();
+        let sealed = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, post["sealed"].as_str().expect("a step")).unwrap();
+        String::from_utf8(sealer.open(&id, &sealed).expect("it opens with the device's key, as this session's")).unwrap()
+    };
+    assert_eq!(next_step().await, "before it said where", "the latest step goes as soon as it knows where");
+    agent.call("progress", Some(args(json!({ "session": id, "text": "the second step" })))).await.unwrap();
+    assert_eq!(next_step().await, "the second step");
+    let kept = || sqlx::query_scalar::<_, Option<String>>("SELECT address FROM sessions WHERE id = $1").bind(&id).fetch_one(&tower.db);
+    assert_eq!(kept().await.unwrap().as_deref(), Some(address.as_str()), "kept for a Tower that restarts");
+    let restored = tower_hub::kept::open(&tower.db).await.unwrap().into_iter().find(|open| open.id == id).expect("open");
+    assert_eq!(
+        restored.carry,
+        Some(tower_hub::kept::Carry { address: address.clone(), key: KEY.into() }),
+        "and a Tower that restarts has it"
+    );
+
+    agent.call("progress", Some(args(json!({ "session": id })))).await.unwrap();
+    let end = tokio::time::timeout(Duration::from_secs(10), posted.recv()).await.unwrap().unwrap();
+    assert_eq!(end, json!({ "end": true }));
+    eventually("forgotten once it ended", async || kept().await.unwrap().is_none()).await;
 }
 
 /// By connecting alone, on either protocol: what every agent is told, and the skill for those that take one.

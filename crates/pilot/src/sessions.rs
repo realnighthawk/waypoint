@@ -100,6 +100,9 @@ pub struct Sessions {
     /// The sessions that ended lately, as they were said to have: said again on each link that connects (`endings`), as a link that drops
     /// may have lost the first saying. Kept as long as the session could still have run; after that Tower ends it by its time itself.
     ended: std::sync::Mutex<std::collections::HashMap<String, (Up, tokio::time::Instant)>>,
+    /// How to reach the person with each session's steps while this device sleeps, as this device said it (`carry`): said again on each
+    /// link, as an end is, until its session ends here or could no longer be running.
+    carried: std::sync::Mutex<std::collections::HashMap<String, (Up, tokio::time::Instant)>>,
     /// Where this device says what its sessions say to Tower, for as long as it runs; its link takes `saying` once and sends what comes.
     say: Say,
     saying: Arc<Mutex<mpsc::UnboundedReceiver<Up>>>,
@@ -161,6 +164,7 @@ impl Default for Sessions {
             said: Mutex::new(std::collections::HashMap::new()),
             changed,
             ended: std::sync::Mutex::default(),
+            carried: std::sync::Mutex::default(),
             say,
             saying: Arc::new(Mutex::new(saying)),
         }
@@ -265,18 +269,38 @@ impl Sessions {
         let mut ended = self.ended.lock().unwrap();
         let now = tokio::time::Instant::now();
         ended.retain(|_, (_, until)| *until > now);
-        ended.insert(id, (end.clone(), now + keep.max(KEPT)));
+        ended.insert(id.clone(), (end.clone(), now + keep.max(KEPT)));
         drop(ended);
+        self.carried.lock().unwrap().remove(&id);
         let _ = say.send(end);
     }
 
-    /// How the sessions that ended lately ended, to say again on a link that has just connected. Tower takes a session's end once, so
-    /// saying it again changes nothing there, and makes sure one a dropped link lost is heard.
-    pub fn endings(&self) -> Vec<Up> {
+    /// Says how to reach the person with a session's steps while this device sleeps (ADR 0007 decision 2): an address from whoever fronts
+    /// Tower, and a key this device made. The process saying it may not be the one running the session (iOS gives a Live Activity's new
+    /// address to whichever runs), so it is said whether or not the session runs here; Tower takes it only for one open on this device.
+    pub fn carry(&self, id: String, address: String, key: String) {
+        let up = Up::Carry { id: id.clone(), address, key };
+        if !self.ended.lock().unwrap().contains_key(&id) {
+            let now = tokio::time::Instant::now();
+            let mut carried = self.carried.lock().unwrap();
+            carried.retain(|_, (_, until)| *until > now);
+            carried.insert(id, (up.clone(), now + Duration::from_secs(MAX_SECONDS.into())));
+        }
+        let _ = self.say.send(up);
+    }
+
+    /// What to say again on a link that has just connected: how each session that ended lately ended, and how to carry each that has not.
+    /// Tower takes a session's end once and its carrying as the latest said, so saying either again changes nothing there, and makes sure
+    /// one a dropped link lost is heard.
+    pub fn again(&self) -> Vec<Up> {
         let now = tokio::time::Instant::now();
-        let mut ended = self.ended.lock().unwrap();
-        ended.retain(|_, (_, until)| *until > now);
-        ended.values().map(|(end, _)| end.clone()).collect()
+        let mut said = Vec::new();
+        for kept in [&self.ended, &self.carried] {
+            let mut kept = kept.lock().unwrap();
+            kept.retain(|_, (_, until)| *until > now);
+            said.extend(kept.values().map(|(up, _)| up.clone()));
+        }
+        said
     }
 
     /// Holds an ask for the person, unless it is one this device has already: Tower offers an ask to each link that connects until it hears
@@ -629,6 +653,23 @@ pub async fn stop(State(state): State<AppState>, body: axum::body::Bytes) -> Api
         None => state.sessions.stop().await,
     }
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// `POST /api/sessions/carry`, `{"id", "address", "key"}`: how to reach the person with that session's steps while this device sleeps
+/// (`Sessions::carry`). The key is 32 bytes, base64; whatever shows the steps keeps it to open them.
+pub async fn carry(State(state): State<AppState>, Json(carry): Json<Carry>) -> ApiResult<StatusCode> {
+    if common::seal::Sealer::from_base64(&carry.key).is_err() {
+        return Err(crate::api::ApiError::BadRequest("the key must be 32 bytes, base64".to_owned()));
+    }
+    state.sessions.carry(carry.id, carry.address, carry.key);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub struct Carry {
+    id: String,
+    address: String,
+    key: String,
 }
 
 /// Which session Stop is for; none: whatever runs or waits here now.
