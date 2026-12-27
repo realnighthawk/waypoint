@@ -359,7 +359,7 @@ async fn callers_are_identified_before_anything_is_routed() {
             (HeaderName::from_static(AGENT_HEADER), HeaderValue::from_static("another_agent")),
         ]);
         let agent = Upstream::connect(&format!("http://{at}/hub/mcp"), headers).await.unwrap();
-        agent.call("broker__headers", None).await.unwrap();
+        agent.call("pi__headers", None).await.unwrap();
         let (_, usage) = pilot.send(Method::GET, "/api/usage", None).await;
         let last = &usage["items"][0]["recent"][0];
         assert_eq!((&last["caller"], &last["agent"]), (&json!("user_a"), &json!("bot")), "{usage}");
@@ -370,7 +370,7 @@ async fn callers_are_identified_before_anything_is_routed() {
             (HeaderName::from_static(AGENT_HEADER), HeaderValue::from_static("another_agent")),
         ]);
         let person = Upstream::connect(&format!("http://{at}/hub/mcp"), headers).await.unwrap();
-        person.call("broker__headers", None).await.unwrap();
+        person.call("pi__headers", None).await.unwrap();
         let (_, usage) = pilot.send(Method::GET, "/api/usage", None).await;
         assert_eq!(usage["items"][0]["recent"][0]["agent"], Value::Null, "{usage}");
 
@@ -411,21 +411,21 @@ async fn callers_are_identified_before_anything_is_routed() {
         assert_eq!(hub("/hub/api/usage").await["items"][0]["agents"], json!(["bot"]));
         let rule = json!({ "agent": "bot", "connection": "broker", "tool": "headers", "effect": "deny", "device": "pi" });
         assert_eq!(hub("/hub/api/rules").await["items"], json!([rule]));
-        assert!(agent.call("broker__headers", None).await.is_err());
+        assert!(agent.call("pi__headers", None).await.is_err());
         let described = agent.tools().await.unwrap();
         assert!(
-            described.iter().filter(|t| t.name != "follow" && t.name != "progress").all(|t| t
-                .description
-                .as_deref()
-                .unwrap_or_default()
-                .starts_with("On pi.")),
+            // The device is in the name, and no more in the description (ADR 0008).
+            described
+                .iter()
+                .filter(|t| t.name != "follow" && t.name != "progress")
+                .all(|t| t.name.starts_with("pi__") && !t.description.as_deref().unwrap_or_default().starts_with("On ")),
             "{described:?}"
         );
-        assert!(!described.iter().any(|t| t.name == "broker__headers"), "a denied tool is not listed");
-        assert!(person.tools().await.unwrap().iter().any(|t| t.name == "broker__headers"));
-        person.call("broker__headers", None).await.unwrap();
+        assert!(!described.iter().any(|t| t.name == "pi__headers"), "a denied tool is not listed");
+        assert!(person.tools().await.unwrap().iter().any(|t| t.name == "pi__headers"));
+        person.call("pi__headers", None).await.unwrap();
         assert_eq!(send(Method::POST, "/hub/api/rules", Some("me"), deny(Value::Null)).await, 204);
-        agent.call("broker__headers", None).await.unwrap();
+        agent.call("pi__headers", None).await.unwrap();
         assert_eq!(send(Method::POST, "/hub/api/blocks", Some("me"), block(true)).await, 204);
         assert_eq!(send(Method::GET, "/hub/api/tools", Some("bot"), None).await, refused);
         assert_eq!(send(Method::GET, "/hub/api/tools", Some("me"), None).await, 200);
@@ -504,9 +504,9 @@ async fn an_agent_uses_every_device_through_hub_mcp() {
     let headers = HashMap::from([(HeaderName::from_static(CALLER_HEADER), HeaderValue::from_static("user_7"))]);
     let agent = Upstream::connect(&format!("{base}/hub/mcp"), headers).await.unwrap();
     let names = |tools: Vec<rmcp::model::Tool>| tools.into_iter().map(|t| t.name.to_string()).collect::<Vec<_>>();
-    assert_eq!(names(agent.tools().await.unwrap()), ["broker__change", "broker__headers", "follow", "progress"]);
+    assert_eq!(names(agent.tools().await.unwrap()), ["follow", "pi__change", "pi__headers", "progress"]);
 
-    let result = agent.call("broker__headers", None).await.unwrap();
+    let result = agent.call("pi__headers", None).await.unwrap();
     assert_ne!(result.is_error, Some(true));
     let (_, usage) = pilot.send(Method::GET, "/api/usage", None).await;
     assert_eq!(usage["items"][0]["callers"], json!(["user_7"]), "the caller reaches the device");
@@ -531,7 +531,7 @@ async fn an_agent_uses_every_device_through_hub_mcp() {
     let switched = reqwest::Client::new().post(format!("{base}/hub/api/tool-switches")).json(&switch).send().await.unwrap();
     assert_eq!(switched.status(), 204);
     tokio::time::timeout(Duration::from_secs(5), agent.tools_changed()).await.expect("the agent hears the change");
-    assert_eq!(names(agent.tools().await.unwrap()), ["broker__headers", "follow", "progress"]);
+    assert_eq!(names(agent.tools().await.unwrap()), ["follow", "pi__headers", "progress"]);
 }
 
 /// A session lives as long as it was accepted for, not as long as a link (ADR 0007 decision 3): an ask offered again on a new link is the
@@ -542,7 +542,7 @@ async fn a_session_outlives_its_link() {
     let headers = HashMap::from([(HeaderName::from_static(CALLER_HEADER), HeaderValue::from_static("user_7"))]);
     let agent = Upstream::connect(&format!("{base}/hub/mcp"), headers).await.unwrap();
     let args = |value: Value| value.as_object().unwrap().clone();
-    let started = agent.call("follow", Some(args(json!({ "tool": "broker__headers", "seconds": 60 })))).await.unwrap();
+    let started = agent.call("follow", Some(args(json!({ "tool": "pi__headers", "seconds": 60 })))).await.unwrap();
     let text = started.content[0].as_text().unwrap().text.clone();
     let id = text.split("(session ").nth(1).and_then(|rest| rest.split(')').next()).expect(&text).to_owned();
     pilot.until("/api/sessions", |v| v["ask"]["id"] == id.as_str()).await;
@@ -655,7 +655,7 @@ async fn tower_keeps_its_sessions_and_a_tower_that_restarts_holds_them() {
     let headers = HashMap::from([(HeaderName::from_static(CALLER_HEADER), HeaderValue::from_static("user_7"))]);
     let agent = Upstream::connect(&format!("{base}/hub/mcp"), headers).await.unwrap();
     let args = |value: Value| value.as_object().unwrap().clone();
-    let started = agent.call("follow", Some(args(json!({ "tool": "broker__headers", "seconds": 30 })))).await.unwrap();
+    let started = agent.call("follow", Some(args(json!({ "tool": "pi__headers", "seconds": 30 })))).await.unwrap();
     let text = started.content[0].as_text().unwrap().text.clone();
     let id = text.split("(session ").nth(1).and_then(|rest| rest.split(')').next()).expect(&text).to_owned();
     type Row = (String, String, String, Option<String>, i32, bool, bool, Option<String>);
@@ -669,11 +669,7 @@ async fn tower_keeps_its_sessions_and_a_tower_that_restarts_holds_them() {
         .unwrap()
     };
     let asked = row().await;
-    assert_eq!(
-        asked,
-        ("pi".into(), "user_7".into(), "follow".into(), Some("broker__headers".into()), 30, true, false, None),
-        "kept as asked"
-    );
+    assert_eq!(asked, ("pi".into(), "user_7".into(), "follow".into(), Some("pi__headers".into()), 30, true, false, None), "kept as asked");
 
     // A Tower that starts on the same database holds it, and offers the ask to the device again.
     let again = Tower::new(tower.db.clone(), key::load(&tower.db).await.unwrap());
@@ -721,9 +717,9 @@ async fn tower_keeps_its_sessions_and_a_tower_that_restarts_holds_them() {
     assert_eq!(heard, tower_hub::devices::Heard::Ended { why: tower_hub::kept::RAN_OUT.into(), text: String::new() });
 
     // One at a time on a device: asking another ends the record of the one it takes the place of.
-    let first = agent.call("follow", Some(args(json!({ "tool": "broker__headers", "seconds": 30 })))).await.unwrap();
+    let first = agent.call("follow", Some(args(json!({ "tool": "pi__headers", "seconds": 30 })))).await.unwrap();
     let first = first.content[0].as_text().unwrap().text.split("(session ").nth(1).and_then(|r| r.split(')').next()).unwrap().to_owned();
-    agent.call("follow", Some(args(json!({ "tool": "broker__headers", "seconds": 30 })))).await.unwrap();
+    agent.call("follow", Some(args(json!({ "tool": "pi__headers", "seconds": 30 })))).await.unwrap();
     let replaced: Option<String> =
         sqlx::query_scalar("SELECT ended FROM sessions WHERE id = $1").bind(&first).fetch_one(&tower.db).await.unwrap();
     assert_eq!(replaced.as_deref(), Some(tower_hub::devices::REPLACED));
@@ -736,22 +732,22 @@ async fn the_tools_are_listed_anew_when_they_change_and_not_otherwise() {
     let headers = HashMap::from([(HeaderName::from_static(CALLER_HEADER), HeaderValue::from_static("user_7"))]);
     let agent = Upstream::connect(&format!("{base}/hub/mcp"), headers).await.unwrap();
     let names = |tools: Vec<rmcp::model::Tool>| tools.into_iter().map(|t| t.name.to_string()).collect::<Vec<_>>();
-    assert_eq!(names(agent.tools().await.unwrap()), ["broker__change", "broker__headers", "follow", "progress"]);
+    assert_eq!(names(agent.tools().await.unwrap()), ["follow", "pi__change", "pi__headers", "progress"]);
 
     // Changed on the device without its saying so, it is not asked again: the list made before is what the agent gets.
     sqlx::query("UPDATE tools SET enabled = 0 WHERE connection = 'broker' AND name = 'change'").execute(&pilot.state.db).await.unwrap();
-    assert_eq!(names(agent.tools().await.unwrap()), ["broker__change", "broker__headers", "follow", "progress"], "kept until a change");
+    assert_eq!(names(agent.tools().await.unwrap()), ["follow", "pi__change", "pi__headers", "progress"], "kept until a change");
 
     // Once Tower hears of a change, the next list is made anew from the device. The agent lists them when it hears of it, as agents do.
     tower.devices.notify();
     tokio::time::timeout(Duration::from_secs(5), agent.tools_changed()).await.expect("the agent hears the change");
-    assert_eq!(names(agent.tools().await.unwrap()), ["broker__headers", "follow", "progress"], "made anew after a change");
+    assert_eq!(names(agent.tools().await.unwrap()), ["follow", "pi__headers", "progress"], "made anew after a change");
 
     // A switch on the device says so itself, and the agent's next list has it at once.
     let switch = json!({ "connection": "broker", "tools": { "change": true } });
     assert_eq!(pilot.send(Method::POST, "/api/tool-switches", Some(switch)).await.0, StatusCode::NO_CONTENT);
     tokio::time::timeout(Duration::from_secs(5), agent.tools_changed()).await.expect("the agent hears the change");
-    assert_eq!(names(agent.tools().await.unwrap()), ["broker__change", "broker__headers", "follow", "progress"], "a switch shows at once");
+    assert_eq!(names(agent.tools().await.unwrap()), ["follow", "pi__change", "pi__headers", "progress"], "a switch shows at once");
 }
 
 #[tokio::test]
@@ -760,7 +756,7 @@ async fn an_agent_follows_a_device_tool_as_it_changes() {
     let headers = HashMap::from([(HeaderName::from_static(CALLER_HEADER), HeaderValue::from_static("user_7"))]);
     let agent = Upstream::connect(&format!("{base}/hub/mcp"), headers).await.unwrap();
     let args = |value: Value| value.as_object().unwrap().clone();
-    let started = agent.call("follow", Some(args(json!({ "tool": "broker__headers", "seconds": 30 })))).await.unwrap();
+    let started = agent.call("follow", Some(args(json!({ "tool": "pi__headers", "seconds": 30 })))).await.unwrap();
     assert_ne!(started.is_error, Some(true), "{started:?}");
     let text = started.content[0].as_text().unwrap().text.clone();
     assert!(text.contains("Asked the person"), "{text}");
@@ -855,7 +851,7 @@ async fn a_followed_source_that_says_its_changes_is_not_read_over_and_over() {
     let headers = HashMap::from([(HeaderName::from_static(CALLER_HEADER), HeaderValue::from_static("user_7"))]);
     let agent = Upstream::connect(&format!("http://{at}/hub/mcp"), headers).await.unwrap();
     let args = |value: Value| value.as_object().unwrap().clone();
-    let started = agent.call("follow", Some(args(json!({ "tool": "place__where", "seconds": 30 })))).await.unwrap();
+    let started = agent.call("follow", Some(args(json!({ "tool": "phone__where", "seconds": 30 })))).await.unwrap();
     let text = started.content[0].as_text().unwrap().text.clone();
     let id = text.split("(session ").nth(1).and_then(|rest| rest.split(')').next()).expect(&text).to_owned();
     pilot.until("/api/sessions", |v| v["ask"]["tool"] == "place__where").await;
@@ -990,6 +986,32 @@ async fn a_sessions_steps_go_sealed_where_its_device_said() {
     let end = tokio::time::timeout(Duration::from_secs(10), posted.recv()).await.unwrap().unwrap();
     assert_eq!(end, json!({ "end": true }));
     eventually("forgotten once it ended", async || kept().await.unwrap().is_none()).await;
+}
+
+/// A tool is named by its device (ADR 0008): two devices with a connection of the same name each keep their tools, and a call goes to the
+/// device its name says, whichever links first or last.
+#[tokio::test]
+async fn two_devices_with_a_connection_of_the_same_name_each_keep_their_tools() {
+    let (pilot, tower, base, _engine, _link) = linked_broker().await;
+    let at: SocketAddr = base.trim_start_matches("http://").parse().unwrap();
+    let other = Pilot::start().await;
+    let (_other_engine, url) = TestEngine::serve(true).await;
+    connect(&other, "broker", &url).await;
+    let _other_link = link(&other, "home", at);
+    eventually("both are linked", async || tower.devices.linked() == ["home", "pi"]).await;
+
+    let headers = HashMap::from([(HeaderName::from_static(CALLER_HEADER), HeaderValue::from_static("user_7"))]);
+    let agent = Upstream::connect(&format!("{base}/hub/mcp"), headers).await.unwrap();
+    let mut names: Vec<String> = agent.tools().await.unwrap().into_iter().map(|t| t.name.to_string()).collect();
+    names.sort();
+    assert_eq!(names, ["follow", "home__change", "home__headers", "pi__change", "pi__headers", "progress"]);
+    agent.call("home__headers", None).await.unwrap();
+    let used = async |p: &Pilot| p.send(Method::GET, "/api/usage", None).await.1["items"].as_array().map_or(0, Vec::len);
+    assert_eq!((used(&other).await, used(&pilot).await), (1, 0), "home's went to home");
+    agent.call("pi__headers", None).await.unwrap();
+    assert_eq!(used(&pilot).await, 1, "and pi's to pi");
+    let missing = agent.call("nowhere__headers", None).await.unwrap_err().to_string();
+    assert!(missing.contains("is not available"), "{missing}");
 }
 
 /// By connecting alone, on either protocol: what every agent is told, and the skill for those that take one.
@@ -1387,13 +1409,9 @@ async fn a_sleeping_device_keeps_its_tools_and_is_woken_to_use_them() {
     };
     awake.abort();
     eventually("it sleeps", async || tower.devices.linked().is_empty()).await;
-    assert_eq!(names(tower.devices.offered_asleep(None)), ["broker__change", "broker__headers"]);
-    assert_eq!(
-        names(tower.devices.offered_asleep(Some("bot"))),
-        ["broker__change"],
-        "a denied tool is not listed because its device sleeps"
-    );
-    assert_eq!(names(tower.devices.offered_asleep(Some("new"))), ["broker__change", "broker__headers"]);
+    assert_eq!(names(tower.devices.offered_asleep(None)), ["change", "headers"]);
+    assert_eq!(names(tower.devices.offered_asleep(Some("bot"))), ["change"], "a denied tool is not listed because its device sleeps");
+    assert_eq!(names(tower.devices.offered_asleep(Some("new"))), ["change", "headers"]);
     let listed: Value = reqwest::get(format!("{address}/hub/api/tools?detail=name")).await.unwrap().json().await.unwrap();
     assert_eq!(listed["items"].as_array().unwrap().len(), 2, "{listed}");
     let devices: Value = reqwest::get(format!("{address}/hub/api/devices")).await.unwrap().json().await.unwrap();
@@ -1404,18 +1422,17 @@ async fn a_sleeping_device_keeps_its_tools_and_is_woken_to_use_them() {
     let person = Upstream::connect(&format!("{address}/hub/mcp"), HashMap::new()).await.unwrap();
     let tools = person.tools().await.unwrap();
     assert!(
-        tools.iter().filter(|t| t.name != "follow" && t.name != "progress").all(|t| t
-            .description
-            .as_deref()
-            .unwrap()
-            .starts_with("On iphone.")),
+        tools
+            .iter()
+            .filter(|t| t.name != "follow" && t.name != "progress")
+            .all(|t| t.name.starts_with("iphone__") && !t.description.as_deref().unwrap_or_default().starts_with("On ")),
         "{tools:?}"
     );
     let wakes = async {
         calls.recv().await.unwrap();
         Some(phone.link("iphone"))
     };
-    let (one, two, awake) = tokio::join!(person.call("broker__headers", None), person.call("broker__headers", None), wakes);
+    let (one, two, awake) = tokio::join!(person.call("iphone__headers", None), person.call("iphone__headers", None), wakes);
     assert!(one.is_ok() && two.is_ok(), "{one:?} {two:?}");
     assert!(calls.try_recv().is_err(), "woken twice for two calls at once");
     awake.unwrap().abort();
@@ -1427,7 +1444,7 @@ async fn a_sleeping_device_keeps_its_tools_and_is_woken_to_use_them() {
         calls.recv().await.unwrap();
         Some(phone.link("iphone"))
     };
-    let (answer, awake) = tokio::join!(person.call("broker__headers", None), lost);
+    let (answer, awake) = tokio::join!(person.call("iphone__headers", None), lost);
     assert!(answer.is_ok(), "{answer:?}");
     awake.unwrap().abort();
     eventually("it sleeps once more", async || tower.devices.linked().is_empty()).await;

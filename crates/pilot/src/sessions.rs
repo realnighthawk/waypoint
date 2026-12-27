@@ -432,11 +432,15 @@ impl Sessions {
 
 /// Holds one ask Tower sent while the person decides whether to accept it (ADR 0006 decision 2): the session does not start until they do.
 /// Accepting runs it; declining, or no answer within `ASK_TIMEOUT`, ends it with a reason. One ask at a time: a second replaces the first.
-pub async fn ask(state: AppState, id: String, request: FollowRequest, say: Say) {
-    let Ok(tool) = ToolName::parse(&request.tool) else {
+pub async fn ask(state: AppState, id: String, mut request: FollowRequest, say: Say) {
+    // Named as this device names it for Tower (ADR 0008), or as before: from here on it is `<connection>__<tool>`, as everything on this
+    // device reads it, the apps included.
+    let found = crate::tools::Names::read(&state.db).await.ok().and_then(|names| names.find(&request.tool).ok());
+    let Some(tool) = found else {
         state.sessions.say_end(&say, id, 0, "that is not a tool of this device".to_owned(), KEPT);
         return;
     };
+    request.tool = tool.to_string();
     let sessions = state.sessions.clone();
     let detail = state.links.about(&tool.connection, &tool.tool, request.arguments.as_ref().and_then(Value::as_object));
     let (decide, mut waiting) = mpsc::channel(1);

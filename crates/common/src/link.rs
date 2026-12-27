@@ -78,6 +78,17 @@ pub struct Offers {
     pub anyone: Vec<Tool>,
     /// To each agent a rule names.
     pub agents: BTreeMap<String, Vec<Tool>>,
+    /// Which tool each listed here is, `<connection>__<tool>`, by the name the device gave it (ADR 0008), for the person's view of the
+    /// device. A device from before names its tools `<connection>__<tool>` already and says none (`tool_of`).
+    #[serde(default)]
+    pub tools: BTreeMap<String, String>,
+}
+
+impl Offers {
+    /// Which tool a name listed here is.
+    pub fn tool_of(&self, name: &str) -> Option<crate::contract::ToolName> {
+        crate::contract::ToolName::parse(self.tools.get(name).map_or(name, String::as_str)).ok()
+    }
 }
 
 /// A session a device follows for someone (ADR 0006): the device streams what changes until it ends, and only one may run at a time.

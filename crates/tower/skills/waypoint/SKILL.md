@@ -5,8 +5,8 @@ description: "How to use the tools on the person's own devices through Waypoint.
 
 # Waypoint
 
-Each tool of the `waypoint` server runs on a device the person owns. Its name is `<connection>__<tool>`, and its description starts with the device:
-"On home.", "On macbook.", "On iphone.".
+Each tool of the `waypoint` server runs on a device the person owns, and its name starts with that device: `<device>__<tool>`, as in
+`iphone__current_location` or `home__daily`.
 
 ## When to use it
 

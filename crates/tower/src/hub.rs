@@ -14,10 +14,7 @@ use axum::{
     },
     routing::{any, delete, get, post},
 };
-use common::{
-    contract::{AGENT_HEADER, ToolName},
-    proxy::strip_hop_by_hop,
-};
+use common::{contract::AGENT_HEADER, proxy::strip_hop_by_hop};
 use futures_util::{Stream, future::join_all, stream};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -215,7 +212,8 @@ async fn tools(State(tower): State<Tower>, headers: HeaderMap, uri: axum::http::
     let wants = |key: &str, value: &str| uri.query().is_some_and(|q| q.split('&').any(|p| p == format!("{key}={value}")));
     let only = uri.query().and_then(|q| q.split('&').find_map(|p| p.strip_prefix("connection=")));
     for (device, tools) in tower.devices.offered_asleep(agent.and_then(|a| a.to_str().ok())) {
-        for (name, tool) in tools.into_iter().filter_map(|t| Some((ToolName::parse(&t.name).ok()?, t))) {
+        // Named by the device (ADR 0008): which tool each is, the device said with them.
+        for (name, tool) in tools.into_iter().filter_map(|t| Some((tower.devices.tool_asleep(&device, &t.name)?, t))) {
             let mut item = json!({ "connection": name.connection, "tool": name.tool, "enabled": true });
             if !wants("detail", "name") {
                 item["title"] = json!(tool.title);

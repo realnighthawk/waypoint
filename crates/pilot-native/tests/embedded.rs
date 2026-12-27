@@ -104,7 +104,8 @@ fn an_apps_capability_is_a_connection_like_any_other() {
     test.block_on(async {
         let status = |want: &'static str| move |b: &Value| b["items"][0]["status"] == want;
         until(&pilot.app, "/api/connections", status("available")).await;
-        until(&pilot.app, "/api/tools/offered", |b| b["tools"][0]["name"] == "clock__now").await;
+        // Named as the device names it for Tower (ADR 0008).
+        until(&pilot.app, "/api/tools/offered", |b| b["tools"][0]["name"] == "now").await;
 
         let (code, answer) =
             send(&pilot.app, "POST", "/api/tools/call", json!({ "name": "clock__now", "arguments": { "in": "Goa" } })).await;
