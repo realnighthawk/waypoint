@@ -49,6 +49,21 @@ journalctl -u waypoint-pilot -o cat | grep -o '"code":"[^"]*"' | tail -1
 In the Hub, add a device **With a code**, enter it, and sign it in as yourself. It links, and shows up under its name. What it may offer your
 agents is up to you, there.
 
+## In a container
+
+The same Pilot comes as an image, `ghcr.io/realnighthawk/waypoint-pilot`, for amd64 and arm64: for a machine that runs containers, a NAS
+say. Give it a volume for its data, the same three settings, and a hostname, which is its name:
+
+```sh
+openssl rand -base64 32 > pilot.key   # once; keep it
+docker run -d --name waypoint-pilot --restart unless-stopped --hostname nas -v waypoint-pilot:/data \
+  -e PILOT_TOWER_URL=https://your-tower.example -e PILOT_SECRET_KEY="$(cat pilot.key)" -e PILOT_DATABASE_PATH=/data/pilot.db \
+  ghcr.io/realnighthawk/waypoint-pilot
+docker logs waypoint-pilot 2>&1 | grep -o '"code":"[^"]*"' | tail -1
+```
+
+Run it again with the same key, kept in `pilot.key`: with another, its connections' sign-ins can't be opened. Podman takes the same command.
+
 ## Settings
 
 Besides the three in `pilot.env`:
