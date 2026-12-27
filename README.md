@@ -34,6 +34,9 @@ build it from [`apps/macos`](apps/macos). In its Settings, choose *My own Tower*
 
 An iPhone joins with an app too, which for now you [build and sideload yourself](#sideload-the-iphone-app).
 
+Any Linux machine (a Raspberry Pi, a NUC, a NAS, a VPS) joins with Pilot itself: [`deploy/linux`](deploy/linux) has the steps, and each `pilot-*`
+release the binary. Not signed in, a device shows a code, and you add it in the Hub with that.
+
 ## Sideload the iPhone app
 
 It offers the phone's location, Apple Maps, calendar, reminders, alarms of its own, contacts and Apple Health, each only once you turn it on. An agent can also prepare directions, a message, an
@@ -82,11 +85,15 @@ To update, pull, build and install again; the app keeps its settings.
 
 - [Adapters](docs/adapters/README.md): who is calling, and which device is linking
 - [ADR 0001: Tower is its own service, and devices sit behind it](docs/adr/0001-tower-is-its-own-service-and-devices-sit-behind-it.md)
-- [ADR 0002: A Raspberry Pi Pilot from one flashed image](docs/adr/0002-a-raspberry-pi-pilot-from-one-flashed-image.md)
+- [ADR 0002: A Raspberry Pi Pilot from one flashed image](docs/adr/0002-a-raspberry-pi-pilot-from-one-flashed-image.md) (superseded by 0010)
 - [ADR 0003: Identity and capabilities come in through adapters](docs/adr/0003-identity-and-capabilities-come-in-through-adapters.md)
 - [ADR 0004: A Mac is a device, through a menu bar app](docs/adr/0004-a-mac-is-a-device-through-a-menu-bar-app.md)
 - [ADR 0005: A phone sleeps, and is woken for a call](docs/adr/0005-a-phone-sleeps-and-is-woken-for-a-call.md)
 - [ADR 0006: A live session is one stream with modes](docs/adr/0006-a-live-session-is-one-stream-with-modes.md)
+- [ADR 0007: The device decides; Tower carries what it accepted](docs/adr/0007-the-device-decides-tower-carries.md)
+- [ADR 0008: A tool is named by its device](docs/adr/0008-a-tool-is-named-by-its-device.md)
+- [ADR 0009: A device joins from the Hub](docs/adr/0009-a-device-joins-from-the-hub.md)
+- [ADR 0010: A Linux device is the Pilot binary, in flavours](docs/adr/0010-a-linux-device-is-the-pilot-binary.md)
 
 ## Build
 
