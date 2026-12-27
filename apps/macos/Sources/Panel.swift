@@ -10,7 +10,12 @@ struct Panel: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             StatusHeader(status: device.shown, name: device.inUse.first?.sentence ?? device.name)
-            if device.status == .signedOut { SignInButton().controlSize(.large) } else { CapabilityList(device: device) }
+            if device.status == .signedOut {
+                SignInButton().controlSize(.large)
+                if let code = device.waitingCode { Text("Or add it in the Hub with the code **\(code)**.").font(.callout).foregroundStyle(.secondary) }
+            } else {
+                CapabilityList(device: device)
+            }
             if let ask = device.asking {
                 AskingRow(ask: ask, accept: { await device.acceptFollowing() }, decline: { await device.stopFollowing() })
             }

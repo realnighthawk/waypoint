@@ -69,7 +69,8 @@ private enum Answer {
         while clock.now - began < atMost {
             try? await Task.sleep(for: .milliseconds(100))
             let seen = box.now.withLock { $0 }
-            if seen.link == .signedOut { Station.isSignedIn = false; Station.redraw(); return "You’re signed out. Open Waypoint to sign in again." }
+            let signedOut = if case .waiting = seen.link { true } else { seen.link == .signedOut }
+            if signedOut { Station.isSignedIn = false; Station.redraw(); return "You’re signed out. Open Waypoint to sign in again." }
             guard let linkedAt = seen.linkedAt, !seen.busy else { continue }
             // Woken for a session the person must accept, not a call to answer here (ADR 0006): say so, and let the app run it.
             if let ask = await Self.sessionAsk(pilot) { return ask }

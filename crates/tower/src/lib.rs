@@ -17,6 +17,7 @@ pub mod mcp;
 pub mod peer;
 pub mod records;
 mod skill;
+pub mod waiting;
 
 use std::sync::Arc;
 
@@ -41,6 +42,8 @@ pub struct Tower {
     pub logins: Option<Arc<dyn auth::CallerIdentity>>,
     /// The tools each caller sees, as last made: made once for every change of them, not for every list asked for.
     pub listed: Arc<mcp::Listed>,
+    /// The devices waiting to be claimed and signed in from the Hub (ADR 0009).
+    pub waiting: Arc<waiting::Waiting>,
 }
 
 impl Tower {
@@ -101,6 +104,7 @@ impl Tower {
             auth: None,
             logins: None,
             listed: Arc::default(),
+            waiting: Arc::default(),
         }
     }
 }
@@ -118,5 +122,6 @@ pub fn router(tower: Tower) -> Router {
         .merge(hub::open_routes())
         .route("/healthz", get(|| async { "ok" }))
         .route(common::link::LINK_PATH, get(link::accept))
+        .route(common::link::WAIT_PATH, get(waiting::accept))
         .with_state(tower)
 }

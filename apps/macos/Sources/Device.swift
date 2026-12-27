@@ -14,6 +14,8 @@ final class Device {
     /// time Pilot starts. Renaming the Mac renames the device; Tower keeps it the same device.
     private(set) var name = Device.ownName
     private(set) var status = Status.off
+    /// Signed out, and waiting to be added in the Hub with this code (ADR 0009); the Mac may still be signed in here.
+    private(set) var waitingCode: String?
     /// Who is signed in, if Tower asks for that.
     private(set) var account: String?
     /// The person has been through the first window.
@@ -113,6 +115,7 @@ final class Device {
 
     private func linkChanged(to state: LinkState) async {
         status = Status(state)
+        if case .waiting(let code) = state { waitingCode = code } else if state != .connecting { waitingCode = nil }
         account = try? await pilot?.account()
     }
 
@@ -174,7 +177,8 @@ extension Device {
             case .linked: self = .linked
             case .down(let reason): self = .down(reason)
             case .notTheTower: self = .notTheTower
-            case .signedOut: self = .signedOut
+            // Waiting to be added in the Hub is being signed out, with a code (`waitingCode`).
+            case .signedOut, .waiting: self = .signedOut
             }
         }
 

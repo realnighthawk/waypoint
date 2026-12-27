@@ -76,6 +76,10 @@ pub enum LinkState {
     NotTheTower,
     /// Tower takes this device only once the person has signed in, through `POST /api/sign-in` and then `POST /api/sign-in/finish`.
     SignedOut,
+    /// Not signed in, and waiting to be added in the Hub with this code (ADR 0009); it may still be signed in here.
+    Waiting {
+        code: String,
+    },
 }
 
 /// A call running now.
@@ -258,6 +262,7 @@ async fn start(settings: Settings, offers: Vec<Offer>, observer: Arc<dyn Observe
                 link::Linked::NotTheTower => LinkState::NotTheTower,
                 link::Linked::SignedOut => LinkState::SignedOut,
                 link::Linked::No(reason) => LinkState::Down { reason: reason.clone() },
+                link::Linked::Waiting(code) => LinkState::Waiting { code: code.clone() },
             };
             if let Err(e) = observer.link_changed(now) {
                 tracing::warn!(error = %e, "the app did not take the link's state");

@@ -1343,7 +1343,8 @@ async fn a_device_links_from_anywhere_once_its_person_signs_in() {
 
     let (first, second) = (Mac::new(&address).await, Mac::new(&address).await);
     let running = first.link("macbook");
-    first.stands("asked to sign in", |l| *l == Linked::SignedOut).await;
+    // Not signed in, it waits to be added in the Hub as well (ADR 0009): either is being asked to sign in.
+    first.stands("asked to sign in", |l| matches!(l, Linked::SignedOut | Linked::Waiting(_))).await;
     first.sign_in().await;
     first.stands("linked", |l| *l == Linked::Yes).await;
     assert_eq!(first.login.account().await.unwrap().as_deref(), Some("me@example.com"));
@@ -1383,7 +1384,7 @@ async fn a_device_links_from_anywhere_once_its_person_signs_in() {
     // Removed, it is signed out and stays away, though its token is still good; signing in makes it new.
     let removed = reqwest::Client::new().delete(format!("{address}/hub/api/devices/air")).send().await.unwrap();
     assert_eq!(removed.status(), 204);
-    first.stands("signed out", |l| *l == Linked::SignedOut).await;
+    first.stands("signed out", |l| matches!(l, Linked::SignedOut | Linked::Waiting(_))).await;
     assert_eq!(first.login.account().await.unwrap(), None);
     let ids: Vec<String> = sqlx::query_scalar("SELECT id FROM devices").fetch_all(&db).await.unwrap();
     assert_eq!(ids, ["studio"], "a removed device is not listed again");
@@ -1404,6 +1405,56 @@ async fn signed_in_tower(db: &PgPool) -> (Tower, String) {
         .route("/.well-known/oauth-protected-resource/device/link", axum::routing::get(async move || axum::Json(resource)));
     tokio::spawn(axum::serve(listener, front.into_make_service_with_connect_info::<SocketAddr>()).into_future());
     (tower, address)
+}
+
+/// A device that is not signed in waits with a code; its person claims it in the Hub and signs it in from there, through its own sign-in
+/// API, and it links (ADR 0009). Waiting, it is reached only for signing in.
+#[tokio::test]
+async fn a_device_waits_with_a_code_and_is_signed_in_from_the_hub() {
+    use pilot::link::Linked;
+    let db = PgPool::connect(&fresh_database().await).await.unwrap();
+    MIGRATOR.run(&db).await.unwrap();
+    let (tower, address) = signed_in_tower(&db).await;
+    let headless = Mac::new(&address).await;
+    let _link = headless.link("nas");
+    headless.stands("waiting with a code", |l| matches!(l, Linked::Waiting(_))).await;
+    let Linked::Waiting(code) = headless.pilot.state.signals.linked.borrow().clone() else { unreachable!() };
+    assert!(tower.devices.linked().is_empty(), "waiting, it is no device of Tower's");
+
+    let hub = reqwest::Client::new();
+    let post = async |path: &str, body: Value| hub.post(format!("{address}{path}")).json(&body).send().await.unwrap();
+    assert_eq!(post("/hub/api/waiting", json!({ "code": "AAAA-2222" })).await.status(), StatusCode::NOT_FOUND, "no device has that code");
+    let claimed = post("/hub/api/waiting", json!({ "code": code.to_lowercase() })).await;
+    assert_eq!(claimed.status(), StatusCode::OK);
+    assert_eq!(claimed.json::<Value>().await.unwrap(), json!({ "code": code, "device": "nas" }), "claimed, as typed");
+    let listed: Value = hub.get(format!("{address}/hub/api/waiting")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(listed["items"], json!([{ "code": code, "device": "nas" }]));
+    let other = hub.get(format!("{address}/hub/api/waiting/{code}/tools")).send().await.unwrap();
+    assert_eq!(other.status(), StatusCode::NOT_FOUND, "nothing but its sign-in is reached");
+
+    let begun: Value = post(&format!("/hub/api/waiting/{code}/sign-in"), json!({ "return": "hub" })).await.json().await.unwrap();
+    let asked = reqwest::Url::parse(begun["url"].as_str().unwrap()).unwrap();
+    let get = |key: &str| asked.query_pairs().find(|(k, _)| k == key).map(|(_, v)| v.into_owned()).unwrap();
+    assert_eq!(get("redirect_uri"), format!("{address}/device/signed-in"), "back to the front, which gives it to the Hub");
+    let returned = format!("{address}/device/signed-in?code=x&state={}", get("state"));
+    let finished = post(&format!("/hub/api/waiting/{code}/sign-in/finish"), json!({ "returned": returned })).await;
+    assert_eq!(finished.status(), StatusCode::NO_CONTENT);
+    headless.stands("linked", |l| *l == Linked::Yes).await;
+    eventually("it is a device of Tower's", async || tower.devices.linked() == ["nas"]).await;
+    eventually("and waits no more", async || tower.waiting.claimed().is_empty()).await;
+
+    // A wait handed on as claimed comes with its person's sign-in, which a Tower with no auth layer takes from nobody.
+    let handed = hub
+        .get(format!("{address}/device/wait"))
+        .header("connection", "upgrade")
+        .header("upgrade", "websocket")
+        .header("sec-websocket-version", "13")
+        .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+        .header(common::link::CLAIMED_HEADER, "KTRM-4821")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(handed.status(), StatusCode::UNAUTHORIZED);
 }
 
 /// Signed out by its person (ADR 0009), a device that sleeps says so first: Tower forgets how to wake it and what it offered, shows it signed
