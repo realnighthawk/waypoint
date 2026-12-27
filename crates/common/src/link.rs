@@ -37,6 +37,8 @@ use crate::{
 pub const LINK_PATH: &str = "/device/link";
 /// Beside it, for a Tower that devices sign in to: the app as an OAuth client (a client ID metadata document), which whoever fronts Tower serves.
 pub const CLIENT_PATH: &str = "/device/client.json";
+/// And where the person's browser returns after signing a device in from the Hub (ADR 0009), which gives the device what it returned with.
+pub const SIGNED_IN_PATH: &str = "/device/signed-in";
 /// Beside them, where a signed-in phone gives how to notify it, and gets the address that wakes it (`Up::Hello`).
 pub const WAKE_PATH: &str = "/device/wake";
 /// And where it gives a Live Activity's push token, and gets the address that updates it with a session's sealed steps (`Up::Carry`).
@@ -154,6 +156,9 @@ pub enum Up {
         /// The change, in words for the agent to read; when it has ended, why it ended.
         text: Option<String>,
     },
+    /// The person is signing this device out (ADR 0009): said before it forgets its sign-in, so Tower stops listing and waking it. It is
+    /// signed out at Tower until it next links.
+    SignedOut,
     /// How to reach the person with a session's steps while this device sleeps (ADR 0007 decision 2): an address from whoever fronts
     /// Tower, and a key of the device's own. Tower seals each step with the key (`seal`, under the session's id) and posts it to the
     /// address, and posts that it ended once it does. Said once its Live Activity, or what else shows it, has an address, and again if
@@ -193,6 +198,8 @@ pub enum Down {
     },
     /// Tower has committed the batch; the device may forget it.
     Committed { batch: u64 },
+    /// Tower has taken the device's `Up::SignedOut`: it may forget its sign-in and let go of the link.
+    SignedOut,
     /// Follow something for a bounded time (ADR 0006). A session is one at a time: another asked of the same device ends this one first, and
     /// the person is told on the device. The device holds the ask until the person accepts it there, then answers with `Up::Follow`,
     /// `started` first; a declined or unanswered ask ends instead.

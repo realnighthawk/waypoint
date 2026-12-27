@@ -35,6 +35,11 @@ pub struct Signals {
     pub dial: tokio::sync::Notify,
     /// How the link to Tower stands, for an app to show.
     pub linked: tokio::sync::watch::Sender<Linked>,
+    /// The person is signing this device out: the link says so to Tower (`Up::SignedOut`), then `left`. A count, so that a link that
+    /// begins after it never says it: a sign-out while unlinked must not be said after the person signs in again.
+    pub leaving: tokio::sync::watch::Sender<u64>,
+    /// Tower has taken it (`Down::SignedOut`).
+    pub left: tokio::sync::Notify,
 }
 
 /// Forgets which Tower this device knows, on the person's word: it takes the next that answers. For a Tower that was made anew.
@@ -223,6 +228,8 @@ async fn talk(state: &AppState, frames: &mut Frames, sleeps: bool, Said { say, s
     // One batch at a time; a batch unconfirmed when the link drops goes again on the next, and Tower ignores repeats.
     let mut in_flight: Option<(u64, Vec<String>)> = None;
     let mut batches = 0;
+    // Only a sign-out asked for while this link runs is said on it.
+    let mut leaving = state.signals.leaving.subscribe();
     loop {
         if in_flight.is_none() {
             let events = events::oldest(&state.db, BATCH).await?;
@@ -233,6 +240,7 @@ async fn talk(state: &AppState, frames: &mut Frames, sleeps: bool, Said { say, s
             }
         }
         tokio::select! {
+            Ok(()) = leaving.changed() => frames.send(&Up::SignedOut).await?,
             () = state.signals.catalog.notified() => {
                 let now = declaration(&state.db).await?;
                 if now != declared {
@@ -268,6 +276,8 @@ async fn talk(state: &AppState, frames: &mut Frames, sleeps: bool, Said { say, s
                     let (state, say) = (state.clone(), say.clone());
                     tokio::spawn(async move { sessions::progress(state, id, seconds, agent, say).await });
                 }
+                // Tower took it: only now may the sign-in be forgotten and the link let go of, or what was said may never arrive.
+                Down::SignedOut => state.signals.left.notify_waiters(),
                 Down::Words { id, text } => {
                     // A step of a progress session: shown if that session is showing now, dropped otherwise.
                     sessions::word(state, &id, text).await;

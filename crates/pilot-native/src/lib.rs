@@ -74,7 +74,7 @@ pub enum LinkState {
     },
     /// Another Tower answered than the one this device knows; `DELETE /api/tower` takes it from then on.
     NotTheTower,
-    /// Tower takes this device only once the person has signed in: `sign_in`, then `finish_sign_in`.
+    /// Tower takes this device only once the person has signed in, through `POST /api/sign-in` and then `POST /api/sign-in/finish`.
     SignedOut,
 }
 
@@ -161,26 +161,6 @@ impl Pilot {
         self.run(async move { send(&app, &method, &path, body.unwrap_or_default()).await }).await
     }
 
-    /// The address to open in a browser for the person to sign in to Tower. It returns them to `sign_in_redirect`.
-    pub async fn sign_in(&self) -> Result<String, RequestError> {
-        let login = self.login.clone();
-        self.run(async move { login.start().await }).await
-    }
-
-    /// Takes the whole address the browser returned with, and links.
-    pub async fn finish_sign_in(&self, returned: String) -> Result<(), RequestError> {
-        let login = self.login.clone();
-        self.run(async move { login.finish(&returned).await }).await?;
-        self.dial();
-        Ok(())
-    }
-
-    /// Forgets the sign-in. Drop this Pilot after it: a link that is open stays until then.
-    pub async fn sign_out(&self) -> Result<(), RequestError> {
-        let login = self.login.clone();
-        self.run(async move { login.sign_out().await }).await
-    }
-
     /// The address that wakes this phone, for `Settings::wake_url`. `phone` is how to notify it, as JSON that whoever sends the app's
     /// notifications reads: its push token, say.
     pub async fn wake_address(&self, phone: String) -> Result<String, RequestError> {
@@ -193,12 +173,6 @@ impl Pilot {
     pub async fn activity_address(&self, activity: String) -> Result<String, RequestError> {
         let (login, http) = (self.login.clone(), self.state.http.clone());
         self.run(async move { login.activity_address(&http, activity).await }).await
-    }
-
-    /// Who is signed in, as their provider names them.
-    pub async fn account(&self) -> Result<Option<String>, RequestError> {
-        let login = self.login.clone();
-        self.run(async move { Ok(login.account().await?) }).await
     }
 }
 
@@ -236,7 +210,7 @@ async fn start(settings: Settings, offers: Vec<Offer>, observer: Arc<dyn Observe
     let login = Arc::new(Login::new(db.clone(), sealer.clone(), sign_in.clone(), &settings.tower_url, settings.sign_in_redirect));
     let state = AppState::new(db, sealer, sign_in, options);
     state.activity.set_stopped(settings.stopped);
-    let app = router(state.clone());
+    let app = router(state.clone()).merge(pilot::login::routes(login.clone(), state.signals.clone()));
 
     for offer in &offers {
         // Connected when first offered. After that the person may have disconnected it in the Hub, and it stays so.

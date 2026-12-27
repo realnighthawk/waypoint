@@ -1267,16 +1267,47 @@ impl Mac {
         pilot::link::spawn(self.pilot.state.clone(), self.pilot.app.clone(), http1(), device, self.address.clone())
     }
 
-    /// What the browser would do: it is sent to the provider, and returns with a code.
+    /// What the browser would do: it is sent to the provider, and returns with a code. Through the device's sign-in API (ADR 0009), as its
+    /// app and the Hub do.
     async fn sign_in(&self) {
-        let asked = reqwest::Url::parse(&self.login.start().await.unwrap()).unwrap();
-        let get = |key: &str| asked.query_pairs().find(|(k, _)| k == key).map(|(_, v)| v.into_owned()).unwrap();
-        assert_eq!((get("redirect_uri").as_str(), get("resource")), ("waypoint:/signed-in", format!("{}/device/link", self.address)));
-        assert!(self.login.finish("waypoint:/signed-in?code=x&state=another").await.is_err(), "another sign-in's answer was taken");
-        let asked = reqwest::Url::parse(&self.login.start().await.unwrap()).unwrap();
-        let state = asked.query_pairs().find(|(k, _)| k == "state").unwrap().1.into_owned();
-        self.login.finish(&format!("waypoint:/signed-in?code=x&state={state}")).await.unwrap();
-        self.pilot.state.signals.dial.notify_waiters();
+        let api = pilot::login::routes(self.login.clone(), self.pilot.state.signals.clone());
+        let call = async |method: Method, path: &str, body: Option<Value>| {
+            let request = axum::http::Request::builder().method(method).uri(path).header("content-type", "application/json");
+            let body = body.map_or_else(axum::body::Body::empty, |b| axum::body::Body::from(b.to_string()));
+            let answer = tower::ServiceExt::oneshot(api.clone(), request.body(body).unwrap()).await.unwrap();
+            let status = answer.status();
+            let bytes = axum::body::to_bytes(answer.into_body(), usize::MAX).await.unwrap();
+            (status, serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null))
+        };
+        let url = |answer: &Value| reqwest::Url::parse(answer["url"].as_str().unwrap()).unwrap();
+        let get = |asked: &reqwest::Url, key: &str| asked.query_pairs().find(|(k, _)| k == key).map(|(_, v)| v.into_owned()).unwrap();
+        assert_ne!(call(Method::GET, "/api/sign-in", None).await.1["state"], "signed-in");
+
+        // Begun from the Hub, the browser returns to the front, which gives the device what it returned with.
+        let from_hub = url(&call(Method::POST, "/api/sign-in", Some(json!({ "return": "hub" }))).await.1);
+        assert_eq!(get(&from_hub, "redirect_uri"), format!("{}/device/signed-in", self.address));
+        assert_eq!(call(Method::GET, "/api/sign-in", None).await.1["state"], "signing-in");
+
+        let asked = url(&call(Method::POST, "/api/sign-in", None).await.1);
+        assert_eq!(
+            (get(&asked, "redirect_uri").as_str(), get(&asked, "resource")),
+            ("waypoint:/signed-in", format!("{}/device/link", self.address))
+        );
+        let wrong =
+            call(Method::POST, "/api/sign-in/finish", Some(json!({ "returned": "waypoint:/signed-in?code=x&state=another" }))).await;
+        assert_eq!(wrong.0, StatusCode::BAD_REQUEST, "another sign-in's answer was taken");
+        let asked = url(&call(Method::POST, "/api/sign-in", None).await.1);
+        let returned = format!("waypoint:/signed-in?code=x&state={}", get(&asked, "state"));
+        assert_eq!(call(Method::POST, "/api/sign-in/finish", Some(json!({ "returned": returned }))).await.0, StatusCode::NO_CONTENT);
+        let stands = call(Method::GET, "/api/sign-in", None).await.1;
+        assert_eq!((stands["state"].as_str(), stands["account"].as_str()), (Some("signed-in"), Some("me@example.com")));
+    }
+
+    /// Signs out through the device's sign-in API, as its app and the Hub do.
+    async fn sign_out(&self) -> StatusCode {
+        let api = pilot::login::routes(self.login.clone(), self.pilot.state.signals.clone());
+        let request = axum::http::Request::delete("/api/sign-in").body(axum::body::Body::empty()).unwrap();
+        tower::ServiceExt::oneshot(api, request).await.unwrap().status()
     }
 
     async fn stands(&self, what: &str, check: impl Fn(&pilot::link::Linked) -> bool) {
@@ -1373,6 +1404,44 @@ async fn signed_in_tower(db: &PgPool) -> (Tower, String) {
         .route("/.well-known/oauth-protected-resource/device/link", axum::routing::get(async move || axum::Json(resource)));
     tokio::spawn(axum::serve(listener, front.into_make_service_with_connect_info::<SocketAddr>()).into_future());
     (tower, address)
+}
+
+/// Signed out by its person (ADR 0009), a device that sleeps says so first: Tower forgets how to wake it and what it offered, shows it signed
+/// out, and lists none of its tools, until it next links.
+#[tokio::test]
+async fn a_device_signed_out_is_neither_listed_nor_woken() {
+    let db = PgPool::connect(&fresh_database().await).await.unwrap();
+    MIGRATOR.run(&db).await.unwrap();
+    let (tower, address) = signed_in_tower(&db).await;
+    let mut phone = Mac::new(&address).await;
+    phone.wake = Some("http://127.0.0.1:9/wake".into());
+    let (_engine, url) = TestEngine::serve(true).await;
+    connect(&phone.pilot, "broker", &url).await;
+    phone.sign_in().await;
+    let link = phone.link("iphone");
+    eventually("it says what it offers", async || {
+        sqlx::query_scalar("SELECT offers IS NOT NULL FROM devices WHERE id = 'iphone'").fetch_optional(&db).await.unwrap() == Some(true)
+    })
+    .await;
+    let status = async || tower_hub::records::all(&db).await.unwrap().into_iter().find(|r| r.id == "iphone").map(|r| r.status);
+
+    assert_eq!(phone.sign_out().await, StatusCode::NO_CONTENT);
+    link.abort(); // as the app lets go of Pilot once signed out: at once
+    eventually("it is not held, so not woken", async || !tower.devices.knows("iphone")).await;
+    assert!(tower.devices.offered_asleep(None).is_empty(), "none of its tools are listed");
+    assert_eq!(status().await.as_deref(), Some("signed-out"));
+    let kept: (bool, bool) =
+        sqlx::query_as("SELECT wake IS NULL, offers IS NULL FROM devices WHERE id = 'iphone'").fetch_one(&db).await.unwrap();
+    assert_eq!(kept, (true, true), "how to wake it and what it offered are forgotten");
+
+    // A Tower that starts anew does not hold it either; signed in again, it links and is no longer signed out.
+    let again = Tower::new(db.clone(), key::load(&db).await.unwrap());
+    again.remember().await.unwrap();
+    assert!(!again.devices.knows("iphone"));
+    phone.sign_in().await;
+    let _link = phone.link("iphone");
+    eventually("it links again", async || tower.devices.linked() == ["iphone"]).await;
+    eventually("and is no longer signed out", async || status().await.as_deref() != Some("signed-out")).await;
 }
 
 #[tokio::test]
