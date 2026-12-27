@@ -26,3 +26,10 @@ pub async fn open(path: &Path) -> anyhow::Result<Db> {
     sqlx::migrate!().run(&db).await.context("migrating")?;
     Ok(db)
 }
+
+/// A transaction that writes, holding the write lock from its start. A deferred one that reads first fails at once with "database is
+/// locked", without waiting, once another has written meanwhile: as when a device's connections open together, or another of the device's
+/// processes (a phone's app and its extension) writes. Taken first, the lock is waited for as any other is.
+pub async fn writing(db: &Db) -> sqlx::Result<sqlx::Transaction<'static, sqlx::Sqlite>> {
+    db.begin_with("BEGIN IMMEDIATE").await
+}
