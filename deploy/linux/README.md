@@ -3,7 +3,8 @@
 Any Linux machine can be one of your devices: a Raspberry Pi, a NUC, a NAS, a VPS. It runs Pilot, which links to your Tower, and you add it in
 the Hub with the code it shows ([ADR 0010](../../docs/adr/0010-a-linux-device-is-the-pilot-binary.md), [ADR 0009](../../docs/adr/0009-a-device-joins-from-the-hub.md)).
 
-It needs a 64-bit Linux with glibc 2.36 or newer and systemd: Debian 12, Raspberry Pi OS (bookworm), Ubuntu 24.04, or newer.
+It needs a 64-bit Linux with glibc 2.36 or newer, systemd, and the system's CA certificates (`ca-certificates`, there on any standard
+install; a minimal image may lack it): Debian 12, Raspberry Pi OS (bookworm), Ubuntu 24.04, or newer.
 
 ## Install
 
