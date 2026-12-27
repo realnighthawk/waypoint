@@ -58,6 +58,8 @@ final class Phone {
     @ObservationIgnored private var signFor: String?
     /// The step the sign shows, for progress.
     @ObservationIgnored private var signStep: String?
+    /// The signs whose addresses this process says to Pilot, so each is listened to once.
+    @ObservationIgnored private var carrying: Set<String> = []
     /// Who asked for the session the person accepted, for its sign: the session itself does not say.
     @ObservationIgnored private var acceptedFrom: String?
 
@@ -117,6 +119,8 @@ final class Phone {
                 Task { @MainActor in await self?.used(calls) }
             })
         } catch { link = .down(reason: error.localizedDescription) }
+        // A sign put up by an earlier run of the app, which iOS stopped since: iOS gives its next address to this one, which says it too.
+        for sign in Activity<SessionActivity>.activities { carry(sign) }
     }
 
     private func used(_ calls: [InUse]) async {
@@ -218,7 +222,7 @@ final class Phone {
     /// Says where the sign is, so Tower posts the session's steps to it, sealed with its key, and they reach the Lock Screen while the phone
     /// sleeps (ADR 0007 decision 2). iOS may give it another address while it shows; each is said.
     private func carry(_ sign: Activity<SessionActivity>) {
-        guard let key = sign.attributes.key else { return }
+        guard let key = sign.attributes.key, carrying.insert(sign.id).inserted else { return }
         let session = sign.attributes.session
         Task { [weak self] in
             for await token in sign.pushTokenUpdates {

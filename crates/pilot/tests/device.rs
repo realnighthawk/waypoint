@@ -617,6 +617,36 @@ async fn a_session_is_stopped_by_its_id_from_a_process_that_never_ran_it() {
     .await;
 }
 
+/// Only a session's own device says what became of it: the link says which device speaks, and another's session is not its to accept or
+/// end, in Tower's record or for the agent waiting on it.
+#[tokio::test]
+async fn a_device_speaks_only_of_its_own_sessions() {
+    let (_pilot, tower, _base, _engine, _link) = linked_broker().await;
+    sqlx::query("INSERT INTO sessions (id, device, owner, mode, seconds) VALUES ('theirs', 'pi', 'user_7', 'progress', 300)")
+        .execute(&tower.db)
+        .await
+        .unwrap();
+    tower.devices.restore(tower_hub::kept::Open {
+        id: "theirs".into(),
+        device: "pi".into(),
+        owner: "user_7".into(),
+        ask: None,
+        carry: None,
+    });
+    use common::link::FollowState::{Ended, Started};
+    assert!(!tower.session_said("elsewhere", "theirs", Started, 0, None).await, "not another's to accept");
+    assert!(!tower.session_said("elsewhere", "theirs", Ended, 0, Some("stopped".into())).await, "nor to end");
+    let kept: (bool, Option<String>) =
+        sqlx::query_as("SELECT accepted_at IS NOT NULL, ended FROM sessions WHERE id = 'theirs'").fetch_one(&tower.db).await.unwrap();
+    assert_eq!(kept, (false, None), "its record is as it was");
+    assert_eq!(tower.devices.followed("theirs", "user_7", 0, Duration::from_millis(10)).await, tower_hub::devices::Heard::NoChange);
+    assert!(tower.session_said("pi", "theirs", Ended, 0, Some("stopped".into())).await, "its own device may");
+    assert_eq!(
+        tower.devices.followed("theirs", "user_7", 0, Duration::from_millis(10)).await,
+        tower_hub::devices::Heard::Ended { why: "stopped".into(), text: String::new() }
+    );
+}
+
 /// Tower keeps its sessions (ADR 0007 decision 6): what was asked, that the person accepted, how it ended, and nothing that passed through
 /// it; one that restarts holds those still open, and ends those whose time ran out meanwhile.
 #[tokio::test]
@@ -1292,9 +1322,10 @@ async fn a_device_links_from_anywhere_once_its_person_signs_in() {
     .await;
     running.abort();
     let again = first.link("air");
+    // That it holds is Tower's to say: two link tasks share this one Pilot's link state, as no app has them, and the one replaced may say
+    // it is down after the new one said it is up.
     eventually("the new link holds", async || tower.devices.linked() == ["air", "studio"]).await;
     renamed.abort();
-    first.stands("linked", |l| *l == Linked::Yes).await;
 
     // Removed, it is signed out and stays away, though its token is still good; signing in makes it new.
     let removed = reqwest::Client::new().delete(format!("{address}/hub/api/devices/air")).send().await.unwrap();
