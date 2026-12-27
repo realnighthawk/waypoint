@@ -1,5 +1,7 @@
-//! Sealing a connection's secrets at rest: AES-256-GCM under a key Pilot is given, with a fresh nonce per seal and the connection's
-//! name as associated data, so a sealed value moved to another row does not open.
+//! Sealing: AES-256-GCM under a 32-byte key, with a fresh nonce per seal and the owner's name as associated data, so a sealed value
+//! moved to another owner does not open. Pilot seals a connection's secrets at rest with it, under the connection's name; Tower seals a
+//! session's steps for its device with the key the device gave, under the session's id (ADR 0007 decision 5). The sealed form, the nonce
+//! then the ciphertext and its tag, is the one CryptoKit's `AES.GCM.SealedBox(combined:)` opens.
 
 use aes_gcm::{
     Aes256Gcm, Key, Nonce,

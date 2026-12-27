@@ -265,6 +265,14 @@ async fn follow(tower: &Tower, id: &str, frames: &mut Frames) -> anyhow::Result<
                     // Said to whoever waits on it: an agent's `follow` call, and the Hub's own view of the device.
                     tower.committed.send_replace(());
                 }
+                Up::Carry { id: session, address, key } => {
+                    // Kept with the session, so a Tower that restarts still delivers (ADR 0007 decision 6); only for a session of this device's.
+                    let carry = crate::kept::Carry { address, key };
+                    if let Err(e) = crate::kept::carried(&tower.db, id, &session, &carry).await {
+                        tracing::error!(session, error = %e, "keeping how to carry a session's steps");
+                    }
+                    tower.devices.carry(id, &session, &carry);
+                }
                 Up::Hello { .. } => bail!("{id} said hello twice"),
             },
             // An ask or step made after this link began goes out on this same stream: it is the only one the device reads frames from.

@@ -141,6 +141,16 @@ pub enum Up {
         /// The change, in words for the agent to read; when it has ended, why it ended.
         text: Option<String>,
     },
+    /// How to reach the person with a session's steps while this device sleeps (ADR 0007 decision 2): an address from whoever fronts
+    /// Tower, and a key of the device's own. Tower seals each step with the key (`seal`, under the session's id) and posts it to the
+    /// address, and posts that it ended once it does. Said once its Live Activity, or what else shows it, has an address, and again if
+    /// that changes; a device that does not sleep says nothing of the kind.
+    Carry {
+        id: String,
+        address: String,
+        /// 32 bytes, base64.
+        key: String,
+    },
 }
 
 /// How a session stands, as the device says it.

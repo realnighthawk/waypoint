@@ -61,6 +61,29 @@ struct Session {
     pending: VecDeque<Down>,
     /// What it has said since it began.
     said: Updates,
+    /// Where its steps go while its device sleeps, if the device said (ADR 0007 decision 4).
+    carrier: Option<crate::carry::Carrier>,
+    /// Its latest step, in memory only: posted when the device says where to, as a step sent before that would show nowhere.
+    last_step: Option<String>,
+}
+
+impl Session {
+    fn new(id: String, owner: String, ask: Option<Down>) -> Self {
+        Self { id, owner, ask, ask_sent: false, pending: VecDeque::new(), said: Updates::default(), carrier: None, last_step: None }
+    }
+
+    /// It ended, and why, unless it had: its first end is the one, as a device says its end again on each link, and the agent or the time
+    /// may have ended it before. Whatever shows its steps while the device sleeps hears it ended. False: it had already.
+    fn finish(&mut self, why: String) -> bool {
+        if self.said.ended.is_some() {
+            return false;
+        }
+        self.said.ended = Some(why);
+        if let Some(carrier) = self.carrier.take() {
+            carrier.end();
+        }
+        true
+    }
 }
 
 /// What a session has said that an agent asking for its next word should hear.
@@ -319,9 +342,7 @@ impl Devices {
     pub fn end(&self, id: &str, why: &str) {
         let mut held = self.sessions.lock().unwrap();
         let Some(session) = held.values_mut().find(|s| s.id == id) else { return };
-        if session.said.ended.is_none() {
-            session.said.ended = Some(why.to_owned());
-        }
+        session.finish(why.to_owned());
         session.ask = None;
         drop(held);
         self.stir();
@@ -329,8 +350,8 @@ impl Devices {
 
     /// Holds a session again as Tower kept it, when Tower starts: its ask, if not answered, is offered to the device's next link.
     pub fn restore(&self, open: crate::kept::Open) {
-        let session =
-            Session { id: open.id, owner: open.owner, ask: open.ask, ask_sent: false, pending: VecDeque::new(), said: Updates::default() };
+        let mut session = Session::new(open.id, open.owner, open.ask);
+        session.carrier = open.carry.and_then(|carry| crate::carry::Carrier::start(self.http.clone(), session.id.clone(), &carry));
         self.sessions.lock().unwrap().insert(open.device, session);
     }
 
@@ -341,17 +362,12 @@ impl Devices {
             Down::Follow { id, .. } | Down::Progress { id, .. } => id.clone(),
             other => unreachable!("not an ask: {other:?}"),
         };
-        self.sessions.lock().unwrap().insert(
-            device.to_owned(),
-            Session {
-                id: id.clone(),
-                owner: owner.to_owned(),
-                ask: Some(ask),
-                ask_sent: false,
-                pending: VecDeque::new(),
-                said: Updates::default(),
-            },
-        );
+        // One at a time: the one it takes the place of ends, for whatever showed it too.
+        if let Some(mut earlier) =
+            self.sessions.lock().unwrap().insert(device.to_owned(), Session::new(id.clone(), owner.to_owned(), Some(ask)))
+        {
+            earlier.finish(REPLACED.to_owned());
+        }
         self.stir(); // its link has something to say
         // Waking a sleeping device is the same as for any request; the ask itself waits on its link's own stream (`take`).
         if let Err(e) = self.reach(device).await {
@@ -376,11 +392,18 @@ impl Devices {
         if let Some(why) = &session.said.ended {
             return Word::Ended(why.clone());
         }
-        let done = text.is_none();
-        session.pending.push_back(Down::Words { id: id.to_owned(), text });
-        if done {
+        session.pending.push_back(Down::Words { id: id.to_owned(), text: text.clone() });
+        match text {
+            Some(step) => {
+                if let Some(carrier) = &session.carrier {
+                    carrier.step(&step);
+                }
+                session.last_step = Some(step);
+            }
             // The agent is done with it: remember that, so a step sent after this hears the session ended rather than going nowhere.
-            session.said.ended = Some(AGENT_DONE.to_owned());
+            None => {
+                session.finish(AGENT_DONE.to_owned());
+            }
         }
         drop(held);
         self.stir(); // its link has something to say
@@ -475,6 +498,21 @@ impl Devices {
         }
     }
 
+    /// Takes how a device says to reach the person with a session's steps while it sleeps (ADR 0007 decision 2): from now its steps are
+    /// posted there too, sealed, the latest one first. Only for a session open on that device; one that has ended has nothing to carry.
+    pub fn carry(&self, device: &str, id: &str, carry: &crate::kept::Carry) {
+        let mut held = self.sessions.lock().unwrap();
+        let Some(session) = held.get_mut(device).filter(|s| s.id == id && s.said.ended.is_none()) else { return };
+        let Some(carrier) = crate::carry::Carrier::start(self.http.clone(), id.to_owned(), carry) else {
+            tracing::warn!(device, session = id, "a session's key that is not one: its steps are not carried");
+            return;
+        };
+        if let Some(step) = &session.last_step {
+            carrier.step(step);
+        }
+        session.carrier = Some(carrier);
+    }
+
     /// Takes what a device says of a session: its number and word, or why it ended. Whether the word is new is for the caller to see.
     pub fn say(&self, id: &str, state: FollowState, seq: u64, text: Option<String>) {
         let mut held = self.sessions.lock().unwrap();
@@ -490,13 +528,11 @@ impl Devices {
                 session.said.text = text.unwrap_or_default();
                 session.said.seq = seq;
             }
-            // Its first end is the one: a device says it again on each link, in case a dropped one lost it, and the agent or the time
-            // may have ended it before.
-            FollowState::Ended if session.said.ended.is_none() => {
-                session.said.ended = Some(text.unwrap_or_default());
-                session.said.seq = seq;
+            FollowState::Ended => {
+                if session.finish(text.unwrap_or_default()) {
+                    session.said.seq = seq;
+                }
             }
-            FollowState::Ended => {}
         }
         // The device has answered the ask — by running it or ending it — so it is not offered to any link again.
         session.ask = None;

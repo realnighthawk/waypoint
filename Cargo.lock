@@ -743,8 +743,10 @@ dependencies = [
 name = "common"
 version = "0.1.0"
 dependencies = [
+ "aes-gcm",
  "anyhow",
  "axum",
+ "base64 0.23.1",
  "bytes",
  "common",
  "futures-util",
@@ -2606,7 +2608,6 @@ name = "pilot"
 version = "0.1.0"
 dependencies = [
  "adapter-mcp",
- "aes-gcm",
  "anyhow",
  "async-trait",
  "axum",
@@ -5121,6 +5122,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "axum",
+ "base64 0.23.1",
  "bytes",
  "common",
  "figment",
