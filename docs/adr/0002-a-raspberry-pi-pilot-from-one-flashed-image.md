@@ -1,6 +1,6 @@
 # ADR 0002 — A Raspberry Pi Pilot from one flashed image
 
-- **Status:** accepted and built, 2026-12-07 (proposed 2026-12-06)
+- **Status:** superseded by [ADR 0010](0010-a-linux-device-is-the-pilot-binary.md), 2026-12-27 (accepted and built 2026-12-07)
 - **Update, 2026-12-23:** the image is no longer built or released by CI; `deploy/pi/build.sh` still builds one by hand.
 - **Builds on:** [ADR 0001](0001-tower-is-its-own-service-and-devices-sit-behind-it.md) (a device is a self-sufficient server that dials
   one link to Tower)
