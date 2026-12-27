@@ -238,15 +238,14 @@ private struct Activity: View {
 private struct Account: View {
     let phone: Phone
     @Environment(\.dismiss) private var dismiss
-    @State private var name = ""
     @State private var problem: String?
 
     var body: some View {
         NavigationStack {
             Form {
                 Section {
-                    NameField(name: $name)
-                } header: { Text("Name of this phone") } footer: { Text(DeviceName.usable(name) ? "Your agents see it by this name." : DeviceName.rule) }
+                    Text(phone.name).textSelection(.enabled)
+                } header: { Text("Name of this phone") } footer: { Text("Your agents see it by this phone’s name, in Settings > General > About.") }
                 Section("Account") {
                     if let account = phone.account { Text(account) }
                     Button("Sign Out", role: .destructive) {
@@ -259,19 +258,11 @@ private struct Account: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Done", systemImage: "checkmark") { phone.rename(to: name); dismiss() }.disabled(!DeviceName.usable(name))
+                    Button("Done", systemImage: "checkmark") { dismiss() }
                 }
             }
-            .onAppear { name = phone.name }
         }
         .presentationDetents([.medium, .large])
-    }
-}
-
-struct NameField: View {
-    @Binding var name: String
-    var body: some View {
-        TextField("Name of this phone", text: $name, prompt: Text("iphone")).textInputAutocapitalization(.never).autocorrectionDisabled().submitLabel(.done)
     }
 }
 

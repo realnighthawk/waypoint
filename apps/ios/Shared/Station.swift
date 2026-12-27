@@ -1,5 +1,6 @@
 import Foundation
 import Synchronization
+import UIKit
 import WidgetKit
 
 /// What the app and the extension that a notification wakes both use: the person's choices, and Pilot started the same way in either.
@@ -16,9 +17,14 @@ enum Station {
         get { choices.bool(forKey: "on") }
         set { choices.set(newValue, forKey: "on") }
     }
-    static var name: String {
-        get { choices.string(forKey: "device") ?? "iphone" }
-        set { choices.set(newValue, forKey: "device") }
+    /// Its id at Tower, which names its tools (ADR 0008): this phone's own name, as Settings > General > About has it. iOS gives an app
+    /// that name only with Apple's entitlement for it, and says "iPhone" without, so it is `iphone` until then. The app reads it each time
+    /// it starts Pilot (`readName`), for the extension too, which may not.
+    static var name: String { choices.string(forKey: "own-name") ?? "iphone" }
+
+    @MainActor static func readName() {
+        choices.set(DeviceName.made(from: UIDevice.current.name) ?? "iphone", forKey: "own-name")
+        choices.removeObject(forKey: "device") // the name the person once typed: no more
     }
     /// The capabilities the person allows, by name, as the app last saw them.
     static var allowed: Set<String> {

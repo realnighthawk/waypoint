@@ -10,7 +10,9 @@ import SwiftUI
 final class Device {
     /// The address of the person's own Tower, if they run one; without it, this Mac goes by their account, at `hub`.
     var ownTower = UserDefaults.standard.string(forKey: "tower") ?? "" { didSet { UserDefaults.standard.set(ownTower, forKey: "tower") } }
-    var name = UserDefaults.standard.string(forKey: "device") ?? suggestedName { didSet { UserDefaults.standard.set(name, forKey: "device") } }
+    /// Its id at Tower, which names its tools (ADR 0008): this Mac's own name, as System Settings > General > Sharing has it, read each
+    /// time Pilot starts. Renaming the Mac renames the device; Tower keeps it the same device.
+    private(set) var name = Device.ownName
     private(set) var status = Status.off
     /// Who is signed in, if Tower asks for that.
     private(set) var account: String?
@@ -48,7 +50,8 @@ final class Device {
 
     init() {
         allowed = Set(capabilities.filter(\.allowed).map(\.name))
-        if Self.usable(tower: tower), DeviceName.usable(name) { start() }
+        UserDefaults.standard.removeObject(forKey: "device") // the name the person once typed: no more
+        if Self.usable(tower: tower) { start() }
         // Back on a network, or awake: Tower may be reachable now, and the next retry could be a minute away.
         network.pathUpdateHandler = { [weak self] path in
             guard path.status == .satisfied else { return }
@@ -94,6 +97,7 @@ final class Device {
     func start() {
         // The old one lets go of its link first, or Tower would refuse this one as already linked.
         (pilot, status, inUse, account) = (nil, .connecting, [], nil)
+        name = Self.ownName
         do {
             let folder = URL.applicationSupportDirectory.appending(path: "Waypoint", directoryHint: .isDirectory)
             let settings = Settings(dataDir: folder.path(percentEncoded: false), secretKey: try SecretKey.load(), deviceId: name, kind: "mac", towerUrl: tower, signInRedirect: "\(Self.scheme):/signed-in", wakeUrl: nil, stopped: stopped)
@@ -110,12 +114,6 @@ final class Device {
     private func linkChanged(to state: LinkState) async {
         status = Status(state)
         account = try? await pilot?.account()
-    }
-
-    func rename(to new: String) {
-        guard new != name else { return }
-        name = new
-        start()
     }
 
     /// Signs in through the person's browser. Closing it is an answer, not a problem.
@@ -235,7 +233,7 @@ extension Device {
     }
 
     /// This Mac's own name, as Tower takes one.
-    nonisolated static var suggestedName: String { DeviceName.made(from: Host.current().localizedName ?? "") ?? "mac" }
+    nonisolated static var ownName: String { DeviceName.made(from: Host.current().localizedName ?? "") ?? "mac" }
 }
 
 private final class PilotObserver: Observer {
