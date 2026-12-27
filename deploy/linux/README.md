@@ -1,0 +1,73 @@
+# Waypoint Pilot on Linux
+
+Any Linux machine can be one of your devices: a Raspberry Pi, a NUC, a NAS, a VPS. It runs Pilot, which links to your Tower, and you add it in
+the Hub with the code it shows ([ADR 0010](../../docs/adr/0010-a-linux-device-is-the-pilot-binary.md), [ADR 0009](../../docs/adr/0009-a-device-joins-from-the-hub.md)).
+
+It needs a 64-bit Linux with glibc 2.36 or newer and systemd: Debian 12, Raspberry Pi OS (bookworm), Ubuntu 24.04, or newer.
+
+## Install
+
+1. Download `waypoint-pilot-<version>-linux-<arch>.tar.gz` from the latest `pilot-*` release, for your machine (`uname -m`: `x86_64`, or
+   `aarch64`, which is `arm64`), with `SHA256SUMS`, and check it:
+
+   ```sh
+   sha256sum --check --ignore-missing SHA256SUMS
+   tar -xzf waypoint-pilot-*-linux-*.tar.gz && cd waypoint-pilot-*/
+   ```
+
+2. Put Pilot in place, with a user of its own:
+
+   ```sh
+   sudo install -m 755 pilot /usr/local/bin/pilot
+   sudo useradd --system --no-create-home --shell /usr/sbin/nologin pilot
+   sudo install -d -m 755 /etc/waypoint
+   sudo install -m 640 -g pilot pilot.env /etc/waypoint/pilot.env
+   ```
+
+3. Fill in `/etc/waypoint/pilot.env`: your Tower's address, and a key of its own:
+
+   ```sh
+   sudo sed -i "s|^PILOT_SECRET_KEY=$|PILOT_SECRET_KEY=$(openssl rand -base64 32)|" /etc/waypoint/pilot.env
+   sudoedit /etc/waypoint/pilot.env   # PILOT_TOWER_URL=
+   ```
+
+4. Start it, now and at every boot:
+
+   ```sh
+   sudo install -m 644 waypoint-pilot.service /etc/systemd/system/
+   sudo systemctl enable --now waypoint-pilot
+   ```
+
+## Add it in the Hub
+
+Not signed in yet, Pilot waits with a code, good for ten minutes, then another:
+
+```sh
+journalctl -u waypoint-pilot -o cat | grep -o '"code":"[^"]*"' | tail -1
+```
+
+In the Hub, add a device **With a code**, enter it, and sign it in as yourself. It links, and shows up under its name. What it may offer your
+agents is up to you, there.
+
+## Settings
+
+Besides the three in `pilot.env`:
+
+| Setting | What it is |
+|---|---|
+| `PILOT_DEVICE_ID` | Its name, instead of the hostname. |
+| `PILOT_SIGN_IN` | `false` for a device your Tower knows by its network instead. Unset, it signs in when Tower is reached over https. |
+| `PILOT_LISTEN` | Pilot's own API, `127.0.0.1:8000` by default. Nothing needs to reach it: Tower's requests come over the link Pilot dials. |
+| `PILOT_TOWER_PROXY` | A SOCKS5 proxy for the link alone (`socks5h://127.0.0.1:1055`). |
+| `PILOT_ICONS_DIR` | Where icons are kept, instead of beside the database. |
+
+## Update, or remove
+
+To update, put the new `pilot` in `/usr/local/bin` and `sudo systemctl restart waypoint-pilot`. To remove it, remove it in the Hub, then
+`sudo systemctl disable --now waypoint-pilot` and delete `/usr/local/bin/pilot`, `/etc/waypoint` and `/var/lib/pilot`.
+
+## Making a release
+
+`deploy/linux/release.sh <version>` builds Pilot for both architectures from this checkout, with the repository's Dockerfile and docker or
+podman (`CONTAINER=podman`), checks each binary is its architecture's, and packs each with these files, with `SHA256SUMS`, in
+`target/linux-release`. A release `pilot-<version>` carries those.

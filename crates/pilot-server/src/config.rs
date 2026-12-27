@@ -28,8 +28,12 @@ pub struct Config {
     /// `PILOT_TOWER_PROXY`: a proxy the link to Tower goes through, and nothing else: a VPN sidecar's SOCKS5 port, say
     /// (`socks5h://127.0.0.1:1055`, so that side resolves Tower's name). Unset, the link dials Tower directly.
     pub tower_proxy: Option<String>,
-    /// `PILOT_DEVICE_ID`: this device's name to Tower (`[a-z0-9-]`), unique within the tenant.
-    pub device_id: String,
+    /// `PILOT_DEVICE_ID`: this device's name to Tower (`[a-z0-9-]`), unique within the tenant. Unset, the machine's hostname, made one as
+    /// the Mac's name is (ADR 0008, ADR 0010): `NAS 2` is `nas-2`.
+    pub device_id: Option<String>,
+    /// `PILOT_SIGN_IN`: whether this device signs in to Tower as its person, waiting to be added in the Hub until it is (ADR 0009). Unset:
+    /// when Tower is reached over https, as through whoever fronts it; a device on Tower's own network (`home`) is known by it instead.
+    pub sign_in: Option<bool>,
     /// `PILOT_EVENTS_POLL_MILLIS`: how often an engine that raises notices is asked for them.
     #[serde(default = "default_events_poll_millis")]
     pub events_poll_millis: u64,
@@ -79,6 +83,24 @@ impl Config {
         Ok(Figment::from(Env::prefixed("PILOT_")).extract()?)
     }
 
+    /// This device's id: `PILOT_DEVICE_ID`, or the machine's hostname made one.
+    pub fn device_id(&self) -> anyhow::Result<String> {
+        if let Some(id) = &self.device_id {
+            return Ok(id.clone());
+        }
+        let host = ["/proc/sys/kernel/hostname", "/etc/hostname"]
+            .iter()
+            .find_map(|f| std::fs::read_to_string(f).ok())
+            .or_else(|| std::env::var("HOSTNAME").ok())
+            .context("no hostname to name this device by: set PILOT_DEVICE_ID")?;
+        device_name(&host).with_context(|| format!("the hostname {:?} makes no device name: set PILOT_DEVICE_ID", host.trim()))
+    }
+
+    /// Whether this device signs in to Tower (`PILOT_SIGN_IN`).
+    pub fn signs_in(&self) -> bool {
+        self.sign_in.unwrap_or_else(|| self.tower_url.starts_with("https://"))
+    }
+
     /// The client the link dials Tower with.
     pub fn tower_client(&self) -> reqwest::Result<reqwest::Client> {
         let client = reqwest::Client::builder().http1_only();
@@ -103,7 +125,12 @@ impl Config {
         let s3 = !self.icons_endpoint.is_empty() || !self.icons_bucket.is_empty();
         match (&self.icons_dir, s3) {
             (Some(_), true) => bail!("PILOT_ICONS_DIR and PILOT_ICONS_ENDPOINT/BUCKET both set: icons live in one store"),
-            (None, false) => bail!("no icon store: set PILOT_ICONS_DIR, or PILOT_ICONS_ENDPOINT and PILOT_ICONS_BUCKET"),
+            // Neither: beside the database, as a device of its own keeps them.
+            (None, false) => {
+                let dir = self.database_path.parent().unwrap_or(std::path::Path::new(".")).join("icons");
+                std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+                Ok(Arc::new(object_store::local::LocalFileSystem::new_with_prefix(dir)?))
+            }
             (Some(dir), false) => {
                 std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
                 Ok(Arc::new(object_store::local::LocalFileSystem::new_with_prefix(dir)?))
@@ -123,9 +150,44 @@ impl Config {
     }
 }
 
+/// A device name from the name a person gave their machine, as the apps make one: `Ana's NAS` is `anas-nas`. None if nothing of it can be used.
+pub fn device_name(name: &str) -> Option<String> {
+    let plain: String = name.trim().chars().filter(|c| *c != '\'' && *c != '\u{2019}').collect::<String>().to_lowercase();
+    let words: Vec<&str> = plain.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    let joined: String = words.join("-").chars().take(40).collect();
+    let joined = joined.trim_matches('-').to_owned();
+    (!joined.is_empty() && common::contract::check_connection_name(&joined).is_ok()).then_some(joined)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_hostname_makes_a_device_name_as_the_apps_make_one() {
+        assert_eq!(device_name("raspberrypi\n").as_deref(), Some("raspberrypi"));
+        assert_eq!(device_name("NAS 2").as_deref(), Some("nas-2"));
+        assert_eq!(device_name("Ana\u{2019}s Box.local").as_deref(), Some("anas-box-local"));
+        assert_eq!(device_name("--"), None);
+    }
+
+    #[test]
+    #[allow(clippy::result_large_err)] // figment::Error, Jail's own error type
+    fn a_device_signs_in_where_tower_is_reached_over_https_unless_told() {
+        figment::Jail::expect_with(|jail| {
+            for (k, v) in [("PILOT_DATABASE_PATH", "pilot.db"), ("PILOT_SECRET_KEY", "k"), ("PILOT_TOWER_URL", "http://tower:8100")] {
+                jail.set_env(k, v);
+            }
+            assert!(!Config::from_env().unwrap().signs_in(), "on Tower's own network, as home");
+            jail.set_env("PILOT_TOWER_URL", "https://api.example.net");
+            assert!(Config::from_env().unwrap().signs_in(), "through whoever fronts it");
+            jail.set_env("PILOT_SIGN_IN", "false");
+            assert!(!Config::from_env().unwrap().signs_in());
+            jail.set_env("PILOT_DEVICE_ID", "my-box");
+            assert_eq!(Config::from_env().unwrap().device_id().unwrap(), "my-box");
+            Ok(())
+        });
+    }
 
     #[test]
     #[allow(clippy::result_large_err)] // figment::Error, Jail's own error type
@@ -136,7 +198,9 @@ mod tests {
             {
                 jail.set_env(k, v);
             }
-            assert!(Config::from_env().unwrap().icons().is_err(), "no store");
+            // None named: beside the database, as a device of its own keeps them.
+            assert!(Config::from_env().unwrap().icons().is_ok(), "beside the database");
+            assert!(jail.directory().join("icons").is_dir());
             jail.set_env("PILOT_ICONS_DIR", jail.directory().join("icons").display());
             assert!(Config::from_env().unwrap().icons().is_ok(), "a folder");
             assert!(jail.directory().join("icons").is_dir());

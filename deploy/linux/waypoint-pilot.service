@@ -1,0 +1,22 @@
+[Unit]
+Description=Waypoint Pilot
+Documentation=https://github.com/realnighthawk/waypoint/tree/main/deploy/linux
+ConditionPathExists=/etc/waypoint/pilot.env
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=pilot
+EnvironmentFile=/etc/waypoint/pilot.env
+ExecStart=/usr/local/bin/pilot
+# /var/lib/pilot: its database, and the icons beside it.
+StateDirectory=pilot
+Restart=always
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

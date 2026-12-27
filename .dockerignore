@@ -4,3 +4,4 @@ deploy/
 .git/
 .github/
 *.md
+apps/
