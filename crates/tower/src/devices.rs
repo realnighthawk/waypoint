@@ -312,6 +312,16 @@ impl Devices {
         all
     }
 
+    /// Which tool of a sleeping device's a name is, by the name the device gave it, for the person's view of the device.
+    pub fn tool_asleep(&self, device: &str, name: &str) -> Option<common::contract::ToolName> {
+        self.held.lock().unwrap().get(device).and_then(|h| h.offers.tool_of(name))
+    }
+
+    /// Whether Tower holds this device, linked or asleep: what a tool's name says to route to.
+    pub fn knows(&self, device: &str) -> bool {
+        self.held.lock().unwrap().contains_key(device)
+    }
+
     /// Asks a device to follow something for a bounded time (ADR 0006), and gives the session's id. Its own words come back as `Up::Follow`.
     /// The ask waits on the device's own link, which is the only stream it reads frames from; one that sleeps is woken first, as for any request.
     pub async fn begin(&self, device: &str, owner: &str, request: FollowRequest) -> Result<String, RequestError> {

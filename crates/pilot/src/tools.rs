@@ -1,14 +1,14 @@
 //! The tools each connection offers (scope rows 2 and 4): stored as the service last described them, listed at the detail a client asks
 //! for, and switched off or on by the person.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use axum::{
     Json,
     extract::{Query, State},
     http::{HeaderMap, StatusCode},
 };
-use common::contract::{AGENT_HEADER, CALLER_HEADER, OfferedTools, ToolCall, ToolName};
+use common::contract::{AGENT_HEADER, CALLER_HEADER, OfferedTools, TOOL_SEPARATOR, ToolCall, ToolName, ToolNameError};
 use common::link::Offers;
 use rmcp::model::{CallToolResult, JsonObject, Tool};
 use serde::Deserialize;
@@ -110,29 +110,106 @@ async fn allowed(state: &AppState, agent: Option<&str>, asleep: bool) -> anyhow:
     Ok(allowed)
 }
 
+/// The names this device gives its tools, for agents reaching it through Tower (ADR 0008 decision 3): a tool keeps the name its service gave
+/// it, unless another of this device's tools would have the same name; then each of those is `<connection>__<tool>`. Made from every tool
+/// the device has, offered now or not, so a tool's name does not change with what is switched on or reachable.
+pub struct Names {
+    of: HashMap<(String, String), String>,
+    by: HashMap<String, ToolName>,
+}
+
+impl Names {
+    pub async fn read(db: &Db) -> sqlx::Result<Self> {
+        let tools: Vec<(String, String)> =
+            sqlx::query_as("SELECT connection, name FROM tools ORDER BY connection, name").fetch_all(db).await?;
+        Ok(Self::of_tools(tools))
+    }
+
+    fn of_tools(tools: Vec<(String, String)>) -> Self {
+        let mut qualified: HashSet<(String, String)> = HashSet::new();
+        // Each round qualifies a tool whose name another has; a qualified name is unique, so it ends with every name unique.
+        loop {
+            let mut given: HashMap<String, Vec<&(String, String)>> = HashMap::new();
+            for tool in &tools {
+                let name = if qualified.contains(tool) { format!("{}{TOOL_SEPARATOR}{}", tool.0, tool.1) } else { tool.1.clone() };
+                given.entry(name).or_default().push(tool);
+            }
+            let shared: Vec<(String, String)> = given
+                .values()
+                .filter(|alike| alike.len() > 1)
+                .flatten()
+                .filter(|t| !qualified.contains(**t))
+                .map(|t| (*t).clone())
+                .collect();
+            if shared.is_empty() {
+                let mut names = Self { of: HashMap::new(), by: HashMap::new() };
+                for (name, alike) in given {
+                    let (connection, tool) = alike[0].clone();
+                    if let Ok(parsed) = ToolName::new(&connection, &tool) {
+                        names.by.insert(name.clone(), parsed);
+                        names.of.insert((connection, tool), name);
+                    }
+                }
+                return names;
+            }
+            qualified.extend(shared);
+        }
+    }
+
+    /// The name this device gives a tool of one of its connections.
+    pub fn name(&self, connection: &str, tool: &str) -> Option<&str> {
+        self.of.get(&(connection.to_owned(), tool.to_owned())).map(String::as_str)
+    }
+
+    /// Which tool a name is: one this device gave, or `<connection>__<tool>`, as its own endpoint names them and as an agent or Tower from
+    /// before ADR 0008 does.
+    pub fn find(&self, name: &str) -> Result<ToolName, ToolNameError> {
+        self.by.get(name).cloned().map_or_else(|| ToolName::parse(name), Ok)
+    }
+}
+
+/// How tools are named for whoever lists them.
+#[derive(Clone, Copy)]
+pub enum Naming {
+    /// As agents see them through Tower: `Names`.
+    Device,
+    /// `<connection>__<tool>`, as this device's own MCP endpoint names them.
+    Connection,
+}
+
 /// What this device offers whom, for Tower to list while it sleeps.
 pub async fn offers(state: &AppState) -> anyhow::Result<Offers> {
     let named: Vec<String> = sqlx::query_scalar("SELECT DISTINCT agent FROM rules WHERE agent <> '*'").fetch_all(&state.db).await?;
     let mut agents = BTreeMap::new();
     for agent in named {
-        let tools = offered_to(state, Some(&agent), true).await?;
+        let tools = offered_to(state, Some(&agent), true, Naming::Device).await?;
         agents.insert(agent, tools);
     }
     // No agent has an empty id, so only the rules for any agent apply to it.
-    Ok(Offers { person: offered_to(state, None, true).await?, anyone: offered_to(state, Some(""), true).await?, agents })
+    let (person, anyone) = (offered_to(state, None, true, Naming::Device).await?, offered_to(state, Some(""), true, Naming::Device).await?);
+    // Which connection each is of, for those listed only: a tool switched off or refused is not named to Tower.
+    let names = Names::read(&state.db).await?;
+    let listed = person.iter().chain(&anyone).chain(agents.values().flatten());
+    let tools = listed.filter_map(|t| Some((t.name.to_string(), names.find(&t.name).ok()?.to_string()))).collect();
+    Ok(Offers { person, anyone, agents, tools })
 }
 
-/// The tools the agent in `headers` may use, named `<connection>__<tool>`.
-pub async fn offered_named(state: &AppState, headers: &HeaderMap) -> anyhow::Result<Vec<Tool>> {
-    offered_to(state, named(headers, AGENT_HEADER), false).await
+/// The tools the agent in `headers` may use, named as `naming` says.
+pub async fn offered_named(state: &AppState, headers: &HeaderMap, naming: Naming) -> anyhow::Result<Vec<Tool>> {
+    offered_to(state, named(headers, AGENT_HEADER), false, naming).await
 }
 
-async fn offered_to(state: &AppState, agent: Option<&str>, asleep: bool) -> anyhow::Result<Vec<Tool>> {
+async fn offered_to(state: &AppState, agent: Option<&str>, asleep: bool, naming: Naming) -> anyhow::Result<Vec<Tool>> {
+    let names = Names::read(&state.db).await?;
     Ok(allowed(state, agent, asleep)
         .await?
         .into_iter()
         .filter_map(|(connection, mut tool)| {
-            tool.name = ToolName::new(connection, tool.name.to_string()).ok()?.to_string().into();
+            tool.name = match naming {
+                Naming::Device => names.name(&connection, &tool.name)?.to_owned(),
+                Naming::Connection => ToolName::new(connection, tool.name.to_string()).ok()?.to_string(),
+            }
+            .into();
             Some(tool)
         })
         .collect())
@@ -161,7 +238,8 @@ fn unavailable(name: &ToolName) -> CallFailure {
 /// Runs one tool, if it exists and is switched on, for the caller and agent Tower named in the request's `headers`, and logs the call.
 pub async fn call(state: &AppState, name: &str, arguments: Option<JsonObject>, headers: &HeaderMap) -> Result<CallToolResult, CallFailure> {
     let (caller, agent) = (named(headers, CALLER_HEADER), named(headers, AGENT_HEADER));
-    let name = ToolName::parse(name).map_err(|e| CallFailure::Invalid(e.to_string()))?;
+    let names = Names::read(&state.db).await.map_err(|e| CallFailure::Failed(e.to_string()))?;
+    let name = names.find(name).map_err(|e| CallFailure::Invalid(e.to_string()))?;
     match enabled(&state.db, &name.connection, &name.tool).await.map_err(|e| CallFailure::Failed(e.to_string()))? {
         Some(true) => {}
         // Whether it is switched off, refused by a rule or not there at all is the person's to know, not the agent's.
@@ -198,7 +276,7 @@ pub async fn call(state: &AppState, name: &str, arguments: Option<JsonObject>, h
 
 /// `GET /api/tools/offered`: what Tower lists for this device to the agent it names.
 pub async fn offered_route(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Json<OfferedTools>> {
-    Ok(Json(OfferedTools { tools: offered_named(&state, &headers).await? }))
+    Ok(Json(OfferedTools { tools: offered_named(&state, &headers, Naming::Device).await? }))
 }
 
 /// `POST /api/tools/call`: one tool, outside any MCP session, for Tower. The caller and the agent come in its headers.
@@ -333,6 +411,35 @@ mod tests {
                 done.unwrap().expect("each connection's tools are kept");
             }
         }
+    }
+
+    /// A device names its tools for Tower uniquely (ADR 0008 decision 3): a tool keeps its service's name, and only where two would share
+    /// one is each `<connection>__<tool>`; a name is taken back in either form.
+    #[test]
+    fn a_device_names_its_tools_uniquely_and_takes_back_either_form() {
+        let tools = |all: &[(&str, &str)]| all.iter().map(|(c, t)| (c.to_string(), t.to_string())).collect::<Vec<_>>();
+        let names = Names::of_tools(tools(&[
+            ("health", "daily"),
+            ("archive", "history_list"),
+            ("retro", "history_list"),
+            ("life", "goal__create"),
+        ]));
+        assert_eq!(names.name("health", "daily"), Some("daily"));
+        assert_eq!(names.name("archive", "history_list"), Some("archive__history_list"), "two share it: neither is lost");
+        assert_eq!(names.name("retro", "history_list"), Some("retro__history_list"));
+        assert_eq!(names.name("life", "goal__create"), Some("goal__create"), "a service's own name may hold the separator");
+        let found = |name: &str| names.find(name).map(|t| (t.connection, t.tool)).ok();
+        assert_eq!(found("daily"), Some(("health".into(), "daily".into())));
+        assert_eq!(found("retro__history_list"), Some(("retro".into(), "history_list".into())));
+        assert_eq!(found("goal__create"), Some(("life".into(), "goal__create".into())));
+        assert_eq!(found("health__daily"), Some(("health".into(), "daily".into())), "as named before, and by this device's own endpoint");
+        assert_eq!(found("history_list"), None, "shared, so not given alone");
+
+        // A name given alone that reads as another tool's qualified name is qualified too: every name stays one tool's.
+        let names = Names::of_tools(tools(&[("a", "x"), ("b", "x"), ("c", "a__x")]));
+        let given: HashSet<&str> = ["a", "b", "c"].iter().zip(["x", "x", "a__x"]).filter_map(|(c, t)| names.name(c, t)).collect();
+        assert_eq!(given.len(), 3, "{given:?}");
+        assert_eq!(names.name("c", "a__x"), Some("c__a__x"));
     }
 
     /// Agents are told to list their tools again only when what they see changed: rereading the same tools is not a change.

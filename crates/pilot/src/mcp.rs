@@ -42,7 +42,9 @@ impl ServerHandler for Catalog {
         _: Option<PaginatedRequestParams>,
         context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
-        Ok(ListToolsResult::with_all_items(tools::offered_named(&self.state, &headers(&context)).await.map_err(internal)?))
+        Ok(ListToolsResult::with_all_items(
+            tools::offered_named(&self.state, &headers(&context), tools::Naming::Connection).await.map_err(internal)?,
+        ))
     }
 
     async fn call_tool(&self, request: CallToolRequestParams, context: RequestContext<RoleServer>) -> Result<CallToolResponse, ErrorData> {
