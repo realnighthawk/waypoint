@@ -245,6 +245,12 @@ async fn follow(tower: &Tower, id: &str, frames: &mut Frames) -> anyhow::Result<
                     tower.devices.offered(id, offers);
                 }
                 Up::Changed => tower.devices.notify(),
+                Up::SignedOut => {
+                    tracing::info!(device = id, "the person signed the device out");
+                    records::signed_out(&tower.db, id).await?;
+                    tower.devices.signed_out(id);
+                    frames.send(&Down::SignedOut).await?;
+                }
                 Up::Events { batch, events } => {
                     events::commit(&tower.db, id, &events).await?;
                     tower.committed.send_replace(());

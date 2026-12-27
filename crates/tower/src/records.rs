@@ -33,7 +33,7 @@ pub fn kind_of(id: &str) -> &'static str {
 pub async fn seen(db: &PgPool, id: &str, kind: Option<&str>) -> sqlx::Result<()> {
     sqlx::query(
         "INSERT INTO devices (id, kind, last_seen) VALUES ($1, $2, now())
-         ON CONFLICT (id) DO UPDATE SET last_seen = now(), waits_until = NULL, kind = coalesce($3, devices.kind)",
+         ON CONFLICT (id) DO UPDATE SET last_seen = now(), waits_until = NULL, signed_out_at = NULL, kind = coalesce($3, devices.kind)",
     )
     .bind(id)
     .bind(kind.unwrap_or_else(|| kind_of(id)))
@@ -48,6 +48,15 @@ pub async fn wakes(db: &PgPool, id: &str, wake: Option<&str>) -> sqlx::Result<()
     sqlx::query("UPDATE devices SET wake = $2, declared = CASE WHEN $2 IS NULL THEN NULL ELSE declared END, offers = CASE WHEN $2 IS NULL THEN NULL ELSE offers END WHERE id = $1")
         .bind(id)
         .bind(wake)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+/// The person signed the device out (`Up::SignedOut`): it is shown so until it next links, and nothing of it is woken or listed meanwhile.
+pub async fn signed_out(db: &PgPool, id: &str) -> sqlx::Result<()> {
+    sqlx::query("UPDATE devices SET signed_out_at = now(), wake = NULL, declared = NULL, offers = NULL WHERE id = $1")
+        .bind(id)
         .execute(db)
         .await?;
     Ok(())
@@ -152,7 +161,8 @@ pub async fn forget(db: &PgPool, id: &str) -> sqlx::Result<bool> {
 pub async fn all(db: &PgPool) -> sqlx::Result<Vec<Record>> {
     sqlx::query_as(
         "SELECT id, kind,
-                CASE WHEN last_seen IS NOT NULL THEN 'offline' WHEN waits_until > now() THEN 'waiting' ELSE 'expired' END AS status,
+                CASE WHEN signed_out_at IS NOT NULL THEN 'signed-out' WHEN last_seen IS NOT NULL THEN 'offline'
+                     WHEN waits_until > now() THEN 'waiting' ELSE 'expired' END AS status,
                 extract(epoch FROM last_seen)::bigint AS last_seen,
                 extract(epoch FROM waits_until)::bigint AS waits_until
          FROM devices ORDER BY id",

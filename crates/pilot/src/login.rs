@@ -6,8 +6,14 @@ use std::sync::Arc;
 
 use anyhow::Context;
 use async_trait::async_trait;
+use axum::{
+    Json, Router,
+    extract::State,
+    http::StatusCode,
+    routing::{get, post},
+};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use common::link::{ACTIVITY_PATH, CLIENT_PATH, LINK_PATH, WAKE_PATH};
+use common::link::{ACTIVITY_PATH, CLIENT_PATH, LINK_PATH, SIGNED_IN_PATH, WAKE_PATH};
 use rmcp::transport::{
     AuthError, AuthorizationRequest, AuthorizationSession, CredentialStore, StoredCredentials,
     auth::{OAuthClientConfig, OAuthTokenResponse},
@@ -16,6 +22,8 @@ use serde_json::Value;
 use tokio::sync::Mutex;
 
 use crate::{
+    api::{ApiError, ApiResult},
+    link::Signals,
     oauth::{NotSignedIn, SignIn, store_error},
     secrets::Sealer,
     store::Db,
@@ -48,10 +56,14 @@ impl Login {
         Tokens { db: self.db.clone(), sealer: self.sealer.clone(), tower: self.tower.clone() }
     }
 
-    /// Where to send the person to sign in.
-    pub async fn start(&self) -> anyhow::Result<String> {
+    /// Where to send the person to sign in, and where the browser returns them: to the app, or to the Hub that began it (ADR 0009).
+    pub async fn start(&self, back: Back) -> anyhow::Result<String> {
         let (manager, _) = self.sign_in.provider(&self.resource(), self.tokens()).await.context("finding where to sign in")?;
-        let mut request = AuthorizationRequest::new(&self.redirect)
+        let redirect = match back {
+            Back::App => self.redirect.clone(),
+            Back::Hub => format!("{}{SIGNED_IN_PATH}", self.tower),
+        };
+        let mut request = AuthorizationRequest::new(&redirect)
             .with_client_name(CLIENT_NAME)
             .with_application_type("native")
             .with_initial_scope_selection();
@@ -122,6 +134,19 @@ impl Login {
         Ok(found.bind(&self.tower).fetch_optional(&self.db).await?.flatten())
     }
 
+    /// How this device's sign-in stands, as the apps and the Hub show it.
+    pub async fn stands(&self) -> anyhow::Result<Stands> {
+        let signed_in = self.tokens().load().await?.is_some();
+        let state = if signed_in {
+            "signed-in"
+        } else if self.pending.lock().await.is_some() {
+            "signing-in"
+        } else {
+            "signed-out"
+        };
+        Ok(Stands { state, account: if signed_in { self.account().await? } else { None } })
+    }
+
     /// Forgets the tokens. A link that is open stays until it is dropped.
     pub async fn sign_out(&self) -> anyhow::Result<()> {
         Ok(self.tokens().clear().await?)
@@ -132,6 +157,76 @@ impl Login {
         sqlx::query("DELETE FROM tower_sign_ins WHERE url = $1").bind(&self.tower).execute(&self.db).await?;
         Ok(())
     }
+}
+
+/// Where the browser returns the person after they sign in.
+#[derive(Debug, Clone, Copy, Default, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Back {
+    /// To the app on this device, at its own scheme.
+    #[default]
+    App,
+    /// To the Hub, which signs this device in from elsewhere (ADR 0009).
+    Hub,
+}
+
+/// How a device's sign-in stands.
+#[derive(Debug, serde::Serialize)]
+pub struct Stands {
+    /// `signed-out`, `signing-in` or `signed-in`.
+    pub state: &'static str,
+    /// Who, once signed in, as their provider names them.
+    pub account: Option<String>,
+}
+
+/// Signing in is this device's API (ADR 0009), the same for its app and for the Hub through Tower: `GET /api/sign-in` says how it stands,
+/// `POST /api/sign-in` (`{"return": "hub"}` from the Hub) gives the address to open, `POST /api/sign-in/finish` takes what the browser
+/// returned with and dials Tower, and `DELETE /api/sign-in` signs out. Mounted by a flavour that signs in.
+pub fn routes(login: Arc<Login>, signals: Arc<Signals>) -> Router {
+    Router::new()
+        .route("/api/sign-in", get(stands).post(begin).delete(sign_out))
+        .route("/api/sign-in/finish", post(finish))
+        .with_state((login, signals))
+}
+
+type Signing = State<(Arc<Login>, Arc<Signals>)>;
+
+async fn stands(State((login, _)): Signing) -> ApiResult<Json<Stands>> {
+    Ok(Json(login.stands().await?))
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+struct Begin {
+    #[serde(default, rename = "return")]
+    back: Back,
+}
+
+async fn begin(State((login, _)): Signing, body: axum::body::Bytes) -> ApiResult<Json<Value>> {
+    let begin: Begin =
+        if body.is_empty() { Begin::default() } else { serde_json::from_slice(&body).map_err(|e| ApiError::BadRequest(e.to_string()))? };
+    Ok(Json(serde_json::json!({ "url": login.start(begin.back).await? })))
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct Returned {
+    returned: String,
+}
+
+async fn finish(State((login, signals)): Signing, Json(back): Json<Returned>) -> ApiResult<StatusCode> {
+    login.finish(&back.returned).await.map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
+    signals.dial.notify_waiters();
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn sign_out(State((login, signals)): Signing) -> ApiResult<StatusCode> {
+    // Tower is told first, over the link while it is open, so it stops listing and waking this device; unlinked, nothing is said.
+    let left = signals.left.notified();
+    tokio::pin!(left);
+    left.as_mut().enable();
+    signals.leaving.send_modify(|asked| *asked += 1);
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(3), left).await;
+    login.sign_out().await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// The address in the ID token. Not verified: it came from the provider itself, and is only shown.

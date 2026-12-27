@@ -227,6 +227,20 @@ impl Devices {
         self.notify();
     }
 
+    /// Its person signed it out: it is no more woken, and once its link ends it is not held, nor anything it offered listed. Its link may
+    /// have ended already, as the device lets go of it at once: then it is let go of now.
+    pub fn signed_out(&self, id: &str) {
+        let mut held = self.held.lock().unwrap();
+        if let Some(entry) = held.get_mut(id) {
+            (entry.wake, entry.offers) = (None, Offers::default());
+            if entry.link.is_none() {
+                held.remove(id);
+            }
+        }
+        drop(held);
+        self.notify();
+    }
+
     pub fn detach(&self, id: &str, link: u64) {
         let mut held = self.held.lock().unwrap();
         let Some(entry) = held.get_mut(id).filter(|h| h.link.as_ref().is_some_and(|l| l.id == link)) else { return };
