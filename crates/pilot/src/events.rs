@@ -13,7 +13,7 @@ pub async fn drain(db: &Db, connection: &str, session: &dyn Session) -> anyhow::
         return Ok(0);
     }
 
-    let mut tx = db.begin().await?;
+    let mut tx = crate::store::writing(db).await?;
     for event in &events {
         sqlx::query(
             "INSERT INTO events_outbox (event_id, source, event_key, detail, notice) VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING",

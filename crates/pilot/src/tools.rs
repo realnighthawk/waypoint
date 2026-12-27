@@ -33,7 +33,7 @@ fn definition_hash(definition: &Value) -> String {
 /// agents see changed: a tool came, went or is defined anew, or the connection was not available. A re-read that finds the same
 /// tools is not a change, so agents are not told to list their tools again for it.
 pub async fn replace(db: &Db, connection: &str, tools: Vec<Tool>) -> anyhow::Result<bool> {
-    let mut tx = db.begin().await?;
+    let mut tx = crate::store::writing(db).await?;
     let was: std::collections::HashMap<String, String> = sqlx::query_as("SELECT name, definition_hash FROM tools WHERE connection = $1")
         .bind(connection)
         .fetch_all(&mut *tx)
@@ -283,7 +283,7 @@ pub struct Switch {
 }
 
 pub async fn switch(State(state): State<AppState>, Json(req): Json<Switch>) -> ApiResult<StatusCode> {
-    let mut tx = state.db.begin().await?;
+    let mut tx = crate::store::writing(&state.db).await?;
     for (tool, enabled) in &req.tools {
         let found = sqlx::query("UPDATE tools SET enabled = $3 WHERE connection = $1 AND name = $2")
             .bind(&req.connection)
@@ -308,6 +308,31 @@ mod tests {
     fn tool(name: &str, description: &str) -> Tool {
         serde_json::from_value(serde_json::json!({ "name": name, "description": description, "inputSchema": { "type": "object" } }))
             .unwrap()
+    }
+
+    /// A device opens its connections together, each reading its tools at once, as a phone does on each link: none is refused because
+    /// another wrote first ("database is locked"), which left it failed and its tools off the list.
+    #[tokio::test]
+    async fn connections_that_open_together_all_keep_their_tools() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::store::open(&dir.path().join("pilot.db")).await.unwrap();
+        let names: Vec<String> = (0..8).map(|i| format!("c{i}")).collect();
+        for name in &names {
+            sqlx::query("INSERT INTO connections (name, url, auth, secrets) VALUES ($1, 'http://x', '{}', x'')")
+                .bind(name)
+                .execute(&db)
+                .await
+                .unwrap();
+        }
+        for round in 0..10 {
+            let all = names.iter().map(|name| {
+                let (db, name) = (db.clone(), name.clone());
+                tokio::spawn(async move { replace(&db, &name, vec![tool("t", &format!("round {round}"))]).await })
+            });
+            for done in futures_util::future::join_all(all).await {
+                done.unwrap().expect("each connection's tools are kept");
+            }
+        }
     }
 
     /// Agents are told to list their tools again only when what they see changed: rereading the same tools is not a change.
