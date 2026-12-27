@@ -100,6 +100,9 @@ pub struct Sessions {
     /// The sessions that ended lately, as they were said to have: said again on each link that connects (`endings`), as a link that drops
     /// may have lost the first saying. Kept as long as the session could still have run; after that Tower ends it by its time itself.
     ended: std::sync::Mutex<std::collections::HashMap<String, (Up, tokio::time::Instant)>>,
+    /// Where this device says what its sessions say to Tower, for as long as it runs; its link takes `saying` once and sends what comes.
+    say: Say,
+    saying: Arc<Mutex<mpsc::UnboundedReceiver<Up>>>,
 }
 
 struct Running {
@@ -150,6 +153,7 @@ struct Pending {
 impl Default for Sessions {
     fn default() -> Self {
         let (changed, _) = broadcast::channel(16);
+        let (say, saying) = mpsc::unbounded_channel();
         Self {
             running: Mutex::new(None),
             progress: Mutex::new(None),
@@ -157,6 +161,8 @@ impl Default for Sessions {
             said: Mutex::new(std::collections::HashMap::new()),
             changed,
             ended: std::sync::Mutex::default(),
+            say,
+            saying: Arc::new(Mutex::new(saying)),
         }
     }
 }
@@ -225,6 +231,31 @@ impl Sessions {
         if let Some(ask) = self.pending.lock().await.take() {
             let _ = ask.decide.send(false).await;
         }
+        self.changed.send(()).ok();
+    }
+
+    /// Where this device's sessions say what they say to Tower.
+    pub fn say(&self) -> Say {
+        self.say.clone()
+    }
+
+    /// What they say, for the link to send. Shared by every link task of this device, locked only to take the next: should two ever run
+    /// at once, each word still goes out once, on one of them.
+    pub fn saying(&self) -> Arc<Mutex<mpsc::UnboundedReceiver<Up>>> {
+        self.saying.clone()
+    }
+
+    /// The person stops a session by its id, from whichever of this device's processes they used (ADR 0007 decision 3): this one may never
+    /// have run it, having started after it began, as an app does that iOS stopped. If it runs here it stops as Stop stops it; if not,
+    /// Tower is told it was stopped, now or when this device next links.
+    pub async fn stop_one(self: &Arc<Self>, id: &str) {
+        let here = self.running.lock().await.as_ref().is_some_and(|now| now.id == id)
+            || self.progress.lock().await.as_ref().is_some_and(|now| now.id == id)
+            || self.pending.lock().await.as_ref().is_some_and(|ask| ask.id == id);
+        if here {
+            return self.stop().await;
+        }
+        self.say_end(&self.say, id.to_owned(), 0, "stopped".to_owned(), KEPT);
         self.changed.send(()).ok();
     }
 
@@ -584,10 +615,26 @@ pub async fn accept(State(state): State<AppState>) -> ApiResult<StatusCode> {
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// `POST /api/sessions/stop`: the person ends what is being followed, or declines the ask waiting for them.
-pub async fn stop(State(state): State<AppState>) -> ApiResult<StatusCode> {
-    state.sessions.stop().await;
+/// `POST /api/sessions/stop`, optionally `{"id": …}`: the person ends what is being followed or shown, or declines the ask waiting for
+/// them; with an id, that session, whether or not this process runs it.
+pub async fn stop(State(state): State<AppState>, body: axum::body::Bytes) -> ApiResult<StatusCode> {
+    // No body, as the apps' own Stop sends: whatever runs or waits here. A body names the session.
+    let which: Option<Which> = if body.is_empty() {
+        None
+    } else {
+        Some(serde_json::from_slice(&body).map_err(|e| crate::api::ApiError::BadRequest(format!("which session to stop: {e}")))?)
+    };
+    match which.and_then(|w| w.id) {
+        Some(id) => state.sessions.stop_one(&id).await,
+        None => state.sessions.stop().await,
+    }
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Which session Stop is for; none: whatever runs or waits here now.
+#[derive(Debug, serde::Deserialize)]
+pub struct Which {
+    id: Option<String>,
 }
 
 #[cfg(test)]

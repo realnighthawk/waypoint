@@ -578,6 +578,39 @@ async fn a_session_outlives_its_link() {
     assert!(ended.contains("Ended: stopped"), "{ended}");
 }
 
+/// Stop works from whichever of a device's processes the person used (ADR 0007 decision 3): one that never ran the session, as an app does
+/// that iOS stopped and started again for the Lock Screen's Stop, still ends it at Tower, by its id.
+#[tokio::test]
+async fn a_session_is_stopped_by_its_id_from_a_process_that_never_ran_it() {
+    let (pilot, tower, _base, _engine, _link) = linked_broker().await;
+    sqlx::query(
+        "INSERT INTO sessions (id, device, owner, mode, seconds, accepted_at) VALUES ('elsewhere', 'pi', 'user_7', 'progress', 300, now())",
+    )
+    .execute(&tower.db)
+    .await
+    .unwrap();
+    tower.devices.restore(tower_hub::kept::Open { id: "elsewhere".into(), device: "pi".into(), owner: "user_7".into(), ask: None });
+    let (_, here) = pilot.send(Method::GET, "/api/sessions", None).await;
+    assert!(here["session"].is_null() && here["progress"].is_null() && here["ask"].is_null(), "this process runs nothing: {here}");
+
+    let (status, _) = pilot.send(Method::POST, "/api/sessions/stop", Some(json!({ "id": "elsewhere" }))).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    eventually("Tower hears it was stopped", async || {
+        tower.devices.followed("elsewhere", "user_7", 0, Duration::from_millis(10)).await
+            == tower_hub::devices::Heard::Ended { why: "stopped".into(), text: String::new() }
+    })
+    .await;
+    eventually("and keeps it so", async || {
+        sqlx::query_scalar::<_, Option<String>>("SELECT ended FROM sessions WHERE id = 'elsewhere'")
+            .fetch_one(&tower.db)
+            .await
+            .unwrap()
+            .as_deref()
+            == Some("stopped")
+    })
+    .await;
+}
+
 /// Tower keeps its sessions (ADR 0007 decision 6): what was asked, that the person accepted, how it ended, and nothing that passed through
 /// it; one that restarts holds those still open, and ends those whose time ran out meanwhile.
 #[tokio::test]

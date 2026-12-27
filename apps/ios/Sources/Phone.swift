@@ -66,7 +66,7 @@ final class Phone {
             guard let pilot = self?.pilot else { throw failed("Waypoint is not running") }
             return try await pilot.request(method: method, path: path, body: body)
         }
-        StopSession.stop = { await Phone.shared.stopSession() }
+        StopSession.stop = { session in await Phone.shared.stopSession(session) }
     }
 
     /// On the screen again.
@@ -204,7 +204,7 @@ final class Phone {
         (signFor, signStep) = (nil, nil)
         await Self.takeDownSigns()
         guard let now, ActivityAuthorizationInfo().areActivitiesEnabled else { return }
-        let attributes = SessionActivity(headline: now.headline, endsAt: .now.addingTimeInterval(TimeInterval(now.seconds)), symbol: now.symbol)
+        let attributes = SessionActivity(session: now.id, headline: now.headline, endsAt: .now.addingTimeInterval(TimeInterval(now.seconds)), symbol: now.symbol)
         let content = ActivityContent(state: SessionActivity.ContentState(step: now.step), staleDate: attributes.endsAt)
         // iOS starts one only with the app on the screen; refused, it is asked again on the next reading, until it shows.
         if (try? Activity.request(attributes: attributes, content: content)) != nil { (signFor, signStep) = (now.id, now.step) }
@@ -213,6 +213,13 @@ final class Phone {
     /// Every sign this app shows, also one left from before the app was last stopped.
     nonisolated private static func takeDownSigns() async {
         for sign in Activity<SessionActivity>.activities { await sign.end(nil, dismissalPolicy: .immediate) }
+    }
+
+    /// The sign of one session, by its id, whichever process put it up.
+    nonisolated private static func takeDownSign(of session: String) async {
+        for sign in Activity<SessionActivity>.activities where sign.attributes.session == session {
+            await sign.end(nil, dismissalPolicy: .immediate)
+        }
     }
 
     /// The sign showing now, with the agent's latest step.
@@ -264,6 +271,28 @@ final class Phone {
         _ = try? await pilot?.request(method: "POST", path: "/api/sessions/stop", body: nil)
         LocationTracking.shared.end()
         await refreshSessions()
+    }
+
+    /// The person stops one session by its id, from its Live Activity (ADR 0007 decision 3). iOS may have started the app only for
+    /// this, so Pilot is started if it is not running: it tells Tower now, or when it next links, whether or not it ran the session.
+    func stopSession(_ id: String) async {
+        let finishing = UIApplication.shared.beginBackgroundTask()
+        defer { UIApplication.shared.endBackgroundTask(finishing) }
+        if pilot == nil { start() }
+        let body = String(decoding: (try? JSONEncoder().encode(["id": id])) ?? Data(), as: UTF8.self)
+        _ = try? await pilot?.request(method: "POST", path: "/api/sessions/stop", body: body)
+        // Its sign goes at once: a process started only for this never showed it, so it would not take it down by itself.
+        await Self.takeDownSign(of: id)
+        if signFor == id { (signFor, signStep) = (nil, nil) }
+        LocationTracking.shared.end()
+        await refreshSessions()
+        // Started only for this, off the screen: long enough for Pilot to link and say it, then let go as leaving the screen does.
+        if !onScreen, following == nil, progressing == nil {
+            for _ in 0..<40 where link != .linked { try? await Task.sleep(for: .milliseconds(250)) }
+            try? await Task.sleep(for: .seconds(1))
+            sleepsWhenDone = true
+            sleep()
+        }
     }
 
     func readWaiting() {
