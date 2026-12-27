@@ -39,6 +39,8 @@ pub const LINK_PATH: &str = "/device/link";
 pub const CLIENT_PATH: &str = "/device/client.json";
 /// Beside them, where a signed-in phone gives how to notify it, and gets the address that wakes it (`Up::Hello`).
 pub const WAKE_PATH: &str = "/device/wake";
+/// And where it gives a Live Activity's push token, and gets the address that updates it with a session's sealed steps (`Up::Carry`).
+pub const ACTIVITY_PATH: &str = "/device/activity";
 /// The WebSocket's subprotocol: the link inside TLS (`tls`), in binary messages.
 pub const PROTOCOL: &str = "waypoint-link-tls";
 /// The link without TLS, straight on an `Upgrade` of this name, as `PROTOCOL` once was too. Tower still takes both from a device on an older

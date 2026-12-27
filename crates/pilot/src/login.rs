@@ -7,7 +7,7 @@ use std::sync::Arc;
 use anyhow::Context;
 use async_trait::async_trait;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use common::link::{CLIENT_PATH, LINK_PATH, WAKE_PATH};
+use common::link::{ACTIVITY_PATH, CLIENT_PATH, LINK_PATH, WAKE_PATH};
 use rmcp::transport::{
     AuthError, AuthorizationRequest, AuthorizationSession, CredentialStore, StoredCredentials,
     auth::{OAuthClientConfig, OAuthTokenResponse},
@@ -91,12 +91,22 @@ impl Login {
     /// The address that wakes this phone, for Tower to post to, from whoever fronts Tower and sends the app's notifications. `phone` is how to
     /// notify it, in their terms (JSON).
     pub async fn wake_address(&self, http: &reqwest::Client, phone: String) -> anyhow::Result<String> {
+        self.address(http, WAKE_PATH, phone).await
+    }
+
+    /// The address that updates one of this phone's Live Activities, for Tower to post a session's sealed steps to (ADR 0007 decision 4),
+    /// from the same front. `activity` is its push token, in their terms (JSON).
+    pub async fn activity_address(&self, http: &reqwest::Client, activity: String) -> anyhow::Result<String> {
+        self.address(http, ACTIVITY_PATH, activity).await
+    }
+
+    async fn address(&self, http: &reqwest::Client, path: &str, phone: String) -> anyhow::Result<String> {
         #[derive(serde::Deserialize)]
         struct Given {
             url: String,
         }
         let token = self.token().await?.context("sign in first")?;
-        let request = http.post(format!("{}{WAKE_PATH}", self.tower)).bearer_auth(token).header("content-type", "application/json");
+        let request = http.post(format!("{}{path}", self.tower)).bearer_auth(token).header("content-type", "application/json");
         let answer = request.body(phone).send().await?.error_for_status()?;
         Ok(serde_json::from_slice::<Given>(&answer.bytes().await?)?.url)
     }
