@@ -30,7 +30,7 @@ RUN xx-cargo build --release --bin pilot --bin tower \
     && cp target/$(xx-cargo --print-target-triple)/release/pilot target/$(xx-cargo --print-target-triple)/release/tower /out/ \
     && xx-verify /out/pilot /out/tower
 
-# Pilot's binary alone, for a device that runs it outside a container (the Raspberry Pi image, deploy/pi):
+# Pilot's binary alone, for a device that runs it outside a container (a Linux device, deploy/linux, ADR 0010):
 # `--target pilot-binary --output type=local,dest=<dir>`. Linked against Debian 12's glibc, so it runs on it and anything newer.
 FROM scratch AS pilot-binary
 COPY --from=build /out/pilot /pilot

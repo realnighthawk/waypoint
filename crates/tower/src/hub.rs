@@ -217,8 +217,9 @@ async fn add_device(State(tower): State<Tower>, Path(id): Path<String>, Json(new
     if let Err(e) = common::contract::check_connection_name(&id) {
         return refuse(StatusCode::BAD_REQUEST, format!("device id: {e}"));
     }
-    if !matches!(new.kind.as_str(), "pi" | "cloud") || !(1..=7 * 24 * 3600).contains(&new.wait_secs) {
-        return refuse(StatusCode::BAD_REQUEST, "kind is pi or cloud, and wait_secs at most a week");
+    // A cloud device, made in the workspace, is listed as waiting until it links; any other joins from the Hub with its code (ADR 0009).
+    if new.kind != "cloud" || !(1..=7 * 24 * 3600).contains(&new.wait_secs) {
+        return refuse(StatusCode::BAD_REQUEST, "kind is cloud, and wait_secs at most a week");
     }
     match records::add(&tower.db, &id, &new.kind, new.wait_secs).await {
         Ok(true) => StatusCode::CREATED.into_response(),

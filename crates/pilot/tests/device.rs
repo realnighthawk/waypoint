@@ -1117,14 +1117,16 @@ async fn apps_and_management_reach_the_device_through_the_hub() {
     assert_eq!((&pi["connections"], &pi["services"], &pi["apps"]), (&json!(["broker"]), &json!(["broker"]), &json!(["broker"])));
     assert!(pi["last_seen"].is_i64(), "a linked device is recorded");
 
-    // A device added from a client waits until it links; it is listed, and can be forgotten.
-    let waiting = json!({ "kind": "pi", "wait_secs": 3600 });
-    assert_eq!(http.put(format!("{base}/hub/api/devices/pi-new")).json(&waiting).send().await.unwrap().status(), 201);
-    assert_eq!(http.put(format!("{base}/hub/api/devices/pi-new")).json(&waiting).send().await.unwrap().status(), 409);
+    // A cloud device made in the workspace waits until it links; it is listed, and can be forgotten. Any other joins with its code.
+    let waiting = json!({ "kind": "cloud", "wait_secs": 3600 });
+    assert_eq!(http.put(format!("{base}/hub/api/devices/office")).json(&waiting).send().await.unwrap().status(), 201);
+    assert_eq!(http.put(format!("{base}/hub/api/devices/office")).json(&waiting).send().await.unwrap().status(), 409);
+    let image = json!({ "kind": "pi", "wait_secs": 3600 });
+    assert_eq!(http.put(format!("{base}/hub/api/devices/pi-new")).json(&image).send().await.unwrap().status(), 400, "no more Pi images");
     let devices: Value = http.get(format!("{base}/hub/api/devices")).send().await.unwrap().json().await.unwrap();
-    let new = devices["items"].as_array().unwrap().iter().find(|d| d["id"] == "pi-new").expect("listed");
-    assert_eq!((new["status"].as_str(), new["kind"].as_str(), &new["connections"]), (Some("waiting"), Some("pi"), &json!([])));
-    assert_eq!(http.delete(format!("{base}/hub/api/devices/pi-new")).send().await.unwrap().status(), 204);
+    let new = devices["items"].as_array().unwrap().iter().find(|d| d["id"] == "office").expect("listed");
+    assert_eq!((new["status"].as_str(), new["kind"].as_str(), &new["connections"]), (Some("waiting"), Some("cloud"), &json!([])));
+    assert_eq!(http.delete(format!("{base}/hub/api/devices/office")).send().await.unwrap().status(), 204);
     assert_eq!(http.delete(format!("{base}/hub/api/devices/home")).send().await.unwrap().status(), 400);
 
     // Switched off through the hub, a connection offers nothing until it is on again.
