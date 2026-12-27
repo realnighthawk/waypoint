@@ -29,7 +29,6 @@ private struct SignInStep: View {
     let device: Device
     @Environment(\.openSettings) private var openSettings
     @Environment(\.webAuthenticationSession) private var browser
-    @State private var name = ""
     @State private var signingIn: Task<Void, Never>?
     @State private var problem: String?
 
@@ -46,17 +45,11 @@ private struct SignInStep: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             .multilineTextAlignment(.center)
-            VStack(alignment: .leading, spacing: 8) {
-                Text("Name of this Mac").font(.callout.weight(.medium))
-                TextField("Name of this Mac", text: $name, prompt: Text(Device.suggestedName))
-                    .textFieldStyle(.roundedBorder)
-                    .controlSize(.large)
-                    .labelsHidden()
-                    .disabled(signingIn != nil)
-                Text(DeviceName.usable(name) ? "Your agents see it by this name." : DeviceName.rule)
-                    .font(.callout)
-                    .foregroundStyle(DeviceName.usable(name) ? Color.secondary : .orange)
-            }
+            Text("Your agents will see it as \(device.name), this Mac’s name in System Settings > General > Sharing.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
             VStack(spacing: 12) {
                 Button(action: signIn) {
                     Text("Sign In").foregroundStyle(.white).frame(maxWidth: .infinity)
@@ -64,7 +57,7 @@ private struct SignInStep: View {
                 .buttonStyle(.glassProminent)
                 .controlSize(.extraLarge)
                 .keyboardShortcut(.defaultAction)
-                .disabled(signingIn != nil || !DeviceName.usable(name))
+                .disabled(signingIn != nil)
                 if signingIn != nil {
                     HStack(spacing: 8) {
                         ProgressView().controlSize(.small)
@@ -90,14 +83,12 @@ private struct SignInStep: View {
         .padding(.horizontal, 48)
         .padding(.top, 24)
         .padding(.bottom, 24)
-        .onAppear { name = device.name }
     }
 
     private func signIn() {
         problem = nil
         signingIn = Task {
             defer { signingIn = nil }
-            device.rename(to: name)
             do { try await device.signIn(in: browser) } catch { problem = error.localizedDescription }
         }
     }

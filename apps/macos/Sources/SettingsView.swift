@@ -1,10 +1,9 @@
 import SwiftUI
 
-/// Whose this Mac is to Tower, what it is called, and which Tower. The name and the Tower are used only once applied, so a half-typed address is
-/// never dialed.
+/// Whose this Mac is to Tower, what it is called, and which Tower. The Tower is used only once applied, so a half-typed address is never dialed.
+/// The name is the Mac's own, and changes with it.
 struct SettingsView: View {
     let device: Device
-    @State private var name = ""
     @State private var ownTower = false
     @State private var tower = ""
     @State private var login = OpensAtLogin()
@@ -12,8 +11,8 @@ struct SettingsView: View {
 
     /// What would be applied: no address is the account's.
     private var address: String { ownTower ? tower.trimmingCharacters(in: .whitespaces) : "" }
-    private var changed: Bool { address != device.ownTower || name != device.name }
-    private var usable: Bool { DeviceName.usable(name) && (!ownTower || Device.usable(tower: address)) }
+    private var changed: Bool { address != device.ownTower }
+    private var usable: Bool { !ownTower || Device.usable(tower: address) }
 
     var body: some View {
         Form {
@@ -32,8 +31,12 @@ struct SettingsView: View {
                 }
             }
             Section("This Mac") {
-                TextField("Name", text: $name, prompt: Text(Device.suggestedName))
-                if !DeviceName.usable(name) { Text(DeviceName.rule).font(.callout).foregroundStyle(.orange) }
+                LabeledContent {
+                    Text(device.name).textSelection(.enabled)
+                } label: {
+                    Text("Name")
+                    Text("Your agents see it by this Mac’s name, in System Settings > General > Sharing.")
+                }
                 Toggle("Open at login", isOn: $login.isOn)
                 if let problem = login.problem { Text(problem).font(.callout).foregroundStyle(.red) }
             }
@@ -69,7 +72,6 @@ struct SettingsView: View {
                 Spacer()
                 Button("Apply") {
                     device.ownTower = address
-                    device.name = name
                     device.start()
                 }
                 .buttonStyle(.glassProminent)
@@ -80,7 +82,7 @@ struct SettingsView: View {
         }
         .frame(width: 460)
         .fixedSize(horizontal: false, vertical: true)
-        .onAppear { (name, tower, ownTower) = (device.name, device.ownTower, Device.hub == nil || !device.ownTower.isEmpty) }
+        .onAppear { (tower, ownTower) = (device.ownTower, Device.hub == nil || !device.ownTower.isEmpty) }
     }
 
     private func attempt(_ work: @escaping () async throws -> Void) {

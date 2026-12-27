@@ -112,6 +112,8 @@ final class Phone {
 
     private func start() {
         (pilot, inUse) = (nil, []) // the old one lets go first
+        Station.readName()
+        name = Station.name
         do {
             pilot = try Station.start(Listener { [weak self] link in
                 Task { @MainActor in await self?.linkChanged(to: link) }
@@ -359,12 +361,6 @@ final class Phone {
     func dismiss(_ id: UUID) {
         Handoff.done(id)
         readWaiting()
-    }
-
-    func rename(to new: String) {
-        guard new != name else { return }
-        (Station.name, name) = (new, new)
-        start()
     }
 
     /// Gets the address that wakes this phone, and tells Tower. It changes when iOS gives the app a new push token, or the hub a new key.
