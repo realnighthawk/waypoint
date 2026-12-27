@@ -21,6 +21,7 @@ mod skill;
 use std::sync::Arc;
 
 use axum::{Router, middleware, routing::get};
+use common::link::FollowState;
 use sqlx::PgPool;
 use tokio::sync::watch;
 
@@ -43,7 +44,6 @@ pub struct Tower {
 }
 
 impl Tower {
-    /// Holds the devices that can be woken, as they were when Tower last ran.
     /// Ends the sessions whose time ran out and whose device did not say so, as `kept::ran_out` finds them. Run now and then.
     pub async fn end_ran_out(&self) -> sqlx::Result<()> {
         for id in kept::ran_out(&self.db).await? {
@@ -52,6 +52,34 @@ impl Tower {
         Ok(())
     }
 
+    /// Takes what a device said of a session over its link (`Up::Follow`): that the person accepted it, a change, or how it ended. Only of
+    /// a session on that device: the link says which device speaks, and another's session is not its to accept or end. False: it was not.
+    pub async fn session_said(&self, device: &str, session: &str, state: FollowState, seq: u64, text: Option<String>) -> bool {
+        if !self.devices.holds(device, session) {
+            // One another took the place of, which a device says the end of again on each link, is simply over; another device's is not
+            // this one's to speak of.
+            if self.devices.holder(session).is_some() {
+                tracing::warn!(device, session, "a device spoke of another device's session");
+            }
+            return false;
+        }
+        // The device's own word of it, kept (ADR 0007 decision 6): that the person accepted it, or how it ended. A session's first word
+        // is that it began, for a follow and for progress alike; its changes are not kept.
+        let kept = match state {
+            FollowState::Started => kept::accepted(&self.db, session).await,
+            FollowState::Ended => kept::ended(&self.db, session, text.as_deref().unwrap_or("")).await,
+            FollowState::Changed => Ok(()),
+        };
+        if let Err(e) = kept {
+            tracing::error!(session, error = %e, "keeping what a device said of a session");
+        }
+        self.devices.say(session, state, seq, text);
+        // Said to whoever waits on it: an agent's `follow` call, and the Hub's own view of the device.
+        self.committed.send_replace(());
+        true
+    }
+
+    /// Holds the devices that can be woken, as they were when Tower last ran.
     pub async fn remember(&self) -> sqlx::Result<()> {
         for (id, wake, declared, offers) in records::sleeping(&self.db).await? {
             self.devices.asleep(id, wake, declared, offers);

@@ -498,6 +498,16 @@ impl Devices {
         }
     }
 
+    /// Whether a session is the one on that device, open or ended lately: only its device may say what became of it.
+    pub fn holds(&self, device: &str, id: &str) -> bool {
+        self.sessions.lock().unwrap().get(device).is_some_and(|s| s.id == id)
+    }
+
+    /// The device a session is on, if Tower holds it.
+    pub fn holder(&self, id: &str) -> Option<String> {
+        self.sessions.lock().unwrap().iter().find(|(_, s)| s.id == id).map(|(device, _)| device.clone())
+    }
+
     /// Takes how a device says to reach the person with a session's steps while it sleeps (ADR 0007 decision 2): from now its steps are
     /// posted there too, sealed, the latest one first. Only for a session open on that device; one that has ended has nothing to carry.
     pub fn carry(&self, device: &str, id: &str, carry: &crate::kept::Carry) {

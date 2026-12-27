@@ -251,19 +251,7 @@ async fn follow(tower: &Tower, id: &str, frames: &mut Frames) -> anyhow::Result<
                     frames.send(&Down::Committed { batch }).await?;
                 }
                 Up::Follow { id: session, state, seq, text } => {
-                    // The device's own word of it, kept (ADR 0007 decision 6): that the person accepted it, or how it ended.
-                    // A session's first word is that it began, for a follow and for progress alike; its changes are not kept.
-                    let kept = match state {
-                        common::link::FollowState::Started => crate::kept::accepted(&tower.db, &session).await,
-                        common::link::FollowState::Ended => crate::kept::ended(&tower.db, &session, text.as_deref().unwrap_or("")).await,
-                        common::link::FollowState::Changed => Ok(()),
-                    };
-                    if let Err(e) = kept {
-                        tracing::error!(session, error = %e, "keeping what a device said of a session");
-                    }
-                    tower.devices.say(&session, state, seq, text);
-                    // Said to whoever waits on it: an agent's `follow` call, and the Hub's own view of the device.
-                    tower.committed.send_replace(());
+                    tower.session_said(id, &session, state, seq, text).await;
                 }
                 Up::Carry { id: session, address, key } => {
                     // Kept with the session, so a Tower that restarts still delivers (ADR 0007 decision 6); only for a session of this device's.
