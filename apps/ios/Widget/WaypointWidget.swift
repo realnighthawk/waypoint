@@ -23,7 +23,7 @@ struct SessionSign: Widget {
                     Text(timerInterval: Date.now...max(.now, context.attributes.endsAt), countsDown: true).font(.caption).foregroundStyle(.secondary).monospacedDigit()
                 }
                 Spacer()
-                Button(intent: StopSession()) { Text("Stop") }.tint(.red)
+                Button(intent: StopSession(session: context.attributes.session)) { Text("Stop") }.tint(.red)
             }
             .padding()
             .activityBackgroundTint(.black.opacity(0.6))
@@ -40,7 +40,7 @@ struct SessionSign: Widget {
                             if let step = context.state.step { Text(step).font(.caption).lineLimit(2) }
                         }
                         Spacer()
-                        Button(intent: StopSession()) { Text("Stop") }.tint(.red)
+                        Button(intent: StopSession(session: context.attributes.session)) { Text("Stop") }.tint(.red)
                     }
                 }
             } compactLeading: {

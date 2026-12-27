@@ -78,19 +78,12 @@ pub fn spawn(state: AppState, router: Router, client: reqwest::Client, device: D
         let mut retry = RETRY_MIN;
         // What sessions say, for as long as this device runs: a session outlives its link (ADR 0007 decision 3), so what it says while
         // the link is down, its end included, waits and goes out on the next.
-        let (say, mut saying) = tokio::sync::mpsc::unbounded_channel::<Up>();
+        let (say, saying) = (state.sessions.say(), state.sessions.saying());
         let mut unsent = None;
         loop {
-            let ended = session(
-                &state,
-                &router,
-                &client,
-                &device,
-                &tower,
-                &mut retry,
-                Said { say: &say, saying: &mut saying, unsent: &mut unsent },
-            )
-            .await;
+            let ended =
+                session(&state, &router, &client, &device, &tower, &mut retry, Said { say: &say, saying: &saying, unsent: &mut unsent })
+                    .await;
             let ended = ended.unwrap_err();
             let why = format!("{ended:#}");
             tracing::warn!(error = why, retry_in = ?retry, "link to Tower down");
@@ -113,7 +106,7 @@ pub fn spawn(state: AppState, router: Router, client: reqwest::Client, device: D
 /// What this device's sessions say, kept across links: where they say it, what waits to go out, and one a link dropped while sending it.
 struct Said<'a> {
     say: &'a crate::sessions::Say,
-    saying: &'a mut tokio::sync::mpsc::UnboundedReceiver<Up>,
+    saying: &'a std::sync::Arc<tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<Up>>>,
     unsent: &'a mut Option<Up>,
 }
 
@@ -252,7 +245,8 @@ async fn talk(state: &AppState, frames: &mut Frames, sleeps: bool, Said { say, s
             }
             () = state.signals.outbox.notified(), if in_flight.is_none() => {}
             () = tokio::time::sleep(OUTBOX_POLL), if in_flight.is_none() => {}
-            Some(up) = saying.recv() => {
+            // Locked only while taking one: cancel-safe, so another branch firing first loses nothing.
+            Some(up) = async { saying.lock().await.recv().await } => {
                 if let Err(e) = frames.send(&up).await {
                     *unsent = Some(up);
                     return Err(e);
