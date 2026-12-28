@@ -20,4 +20,6 @@ bindgen Generated --swift-sources
 bindgen Generated/Modules --headers
 bindgen Generated/Modules --modulemap --module-name pilot_nativeFFI --modulemap-filename module.modulemap
 xcodegen --quiet
-xcodebuild -project Waypoint.xcodeproj -scheme Waypoint -configuration Release -derivedDataPath build -quiet ${signing:-} "${@:-build}"
+# A build to try beside the one in use: WAYPOINT_VARIANT=test is org.nighthawklabs.waypoint.test, another device with its own folder.
+[ -n "${WAYPOINT_VARIANT:-}" ] && variant="PRODUCT_BUNDLE_IDENTIFIER=org.nighthawklabs.waypoint.$WAYPOINT_VARIANT"
+xcodebuild -project Waypoint.xcodeproj -scheme Waypoint -configuration Release -derivedDataPath build${WAYPOINT_VARIANT:+-$WAYPOINT_VARIANT} -quiet ${signing:-} ${variant:-} "${@:-build}"

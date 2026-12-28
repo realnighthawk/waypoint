@@ -43,6 +43,9 @@ targets:
         NSAppleEventsUsageDescription: So the agents you allow can use your Chrome tabs and your notes.
         NSRemindersFullAccessUsageDescription: So the agents you allow can read your reminders, and add, change and complete them.
         NSCalendarsFullAccessUsageDescription: So the agents you allow can read your calendars, and add and change events.
+        NSCameraUsageDescription: So the agents you allow can look through this Mac's camera when they ask.
+        NSMicrophoneUsageDescription: So the agents you allow can listen through this Mac's microphone when they ask.
+        NSSpeechRecognitionUsageDescription: So what the microphone hears can be given to agents in words, made on this Mac.
   WaypointTests:
     type: bundle.unit-test
     platform: macOS
