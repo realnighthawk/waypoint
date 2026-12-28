@@ -63,6 +63,8 @@ enum Station {
     }()
 
     static var capabilities: [any OnDevice] { [ActionsCapability(), LocationCapability(), MapsCapability(), CalendarCapability(), RemindersCapability(), AlarmsCapability(), ContactsCapability(), HealthCapability()] }
+    /// This phone's hardware, for the interface (ADR 0015): the same in the app and its extensions.
+    static let interface = PhoneInterface()
     static let isExtension = Bundle.main.bundleURL.pathExtension == "appex"
     static let isWidget = Bundle.main.bundleIdentifier?.hasSuffix(".widget") == true
 
@@ -72,7 +74,7 @@ enum Station {
         let folder = home.appending(path: "Library/Application Support/Waypoint", directoryHint: .isDirectory)
         let offers = capabilities.map { isWidget ? AsTheAppSaw($0).offer(on: name) : $0.offer(on: name) }
         return try Waypoint.start(in: folder, device: name, kind: "iphone", tower: hub, wakeUrl: isOn ? wakeURL : nil, stopped: !isOn,
-                                  offers: offers, observer: observer)
+                                  offers: offers, interface: interface, observer: observer)
     }
 }
 

@@ -66,6 +66,7 @@ struct Home: View {
                 Button("Account", systemImage: "person.crop.circle") { showsAccount = true }
             }
             .sheet(isPresented: $showsAccount) { Account(phone: phone) }
+            .sheet(isPresented: Binding { phone.shown != nil } set: { if !$0 { phone.shown = nil } }) { if let shown = phone.shown { Shown(shown: shown) } }
             .refreshable { await phone.records.refresh() }
         }
     }
@@ -157,7 +158,7 @@ private struct SessionRow: View {
 
 private struct CapabilityRow: View {
     let phone: Phone
-    let capability: any OnDevice
+    let capability: any Permitted
 
     var body: some View {
         HStack {
@@ -249,4 +250,25 @@ extension Color {
     /// The landing page's: Waypoint is on.
     static let amber = Color(red: 0.925, green: 0.725, blue: 0.314)
     static let onAmber = Color(red: 0.106, green: 0.082, blue: 0.016)
+}
+
+/// What an agent shows the person through the interface: words or an image, until they close it (ADR 0012).
+private struct Shown: View {
+    let shown: Showing
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                switch shown {
+                case .words(let words): Text(words).font(.title3).frame(maxWidth: .infinity, alignment: .leading).padding()
+                case .image(let data, _):
+                    if let image = UIImage(data: data) { Image(uiImage: image).resizable().scaledToFit().padding() } else { Text("This image can't be shown.").padding() }
+                }
+            }
+            .navigationTitle("Shown by an agent")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
+        }
+    }
 }

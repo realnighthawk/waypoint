@@ -486,6 +486,30 @@ fn definitions(hardware: &Hardware) -> Vec<Value> {
         }
     };
     let apps = "The app's name, for a window or an app's sound: one of those screen lists.";
+    // What a device has, in words for a tool's description: "its cameras and an app's window".
+    let what = |of: &[Endpoint]| {
+        let mut said: Vec<String> = Vec::new();
+        for one in of {
+            let word = match one.kind {
+                Kind::Camera if of.iter().filter(|o| o.kind == Kind::Camera).count() > 1 => "its cameras",
+                Kind::Camera => "its camera",
+                Kind::Display => "its display",
+                Kind::Window => "an app's window",
+                Kind::Microphone => "its microphone",
+                Kind::AppSound => "an app's sound",
+                Kind::SystemSound => "the system's sound",
+                Kind::Speaker => "its speaker",
+            };
+            if !said.iter().any(|s| s == word) {
+                said.push(word.to_owned());
+            }
+        }
+        match said.split_last() {
+            Some((last, [])) => last.clone(),
+            Some((last, rest)) => format!("{} or {last}", rest.join(", ")),
+            None => String::new(),
+        }
+    };
     let mut tools = Vec::new();
     if hardware.controls {
         tools.push(json!({
@@ -520,7 +544,7 @@ fn definitions(hardware: &Hardware) -> Vec<Value> {
         }
         tools.push(json!({
             "name": "see", "title": "Look",
-            "description": format!("An image of what this device's camera, display or an app's window shows now, JPEG.{}", notes(&hardware.sees)),
+            "description": format!("An image of what this device sees through {} now, JPEG.{}", what(&hardware.sees), notes(&hardware.sees)),
             "inputSchema": { "type": "object", "required": ["source"], "properties": properties },
             "annotations": { "readOnlyHint": true, "openWorldHint": false }
         }));
@@ -542,7 +566,7 @@ fn definitions(hardware: &Hardware) -> Vec<Value> {
         }
         tools.push(json!({
             "name": "hear", "title": "Listen",
-            "description": format!("Listens to this device's microphone, an app's sound or the system's, for a while, and gives a recording{}.{}",
+            "description": format!("Listens to {} on this device for a while, and gives a recording{}.{}", what(&hardware.hears),
                 if hardware.speech_to_words { " or what was said in words" } else { "" }, notes(&hardware.hears)),
             "inputSchema": { "type": "object", "required": ["source", "seconds"], "properties": properties },
             "annotations": { "readOnlyHint": true, "openWorldHint": false }
@@ -691,7 +715,8 @@ mod tests {
         let phone = InterfaceSession(Arc::new(Fake { hardware: phone, ..Fake::default() }));
         assert_eq!(names(&phone).await, ["see", "hear"]);
         let see = phone.tools().await.unwrap().remove(0);
-        assert!(see.description.unwrap().contains("camera.back works only while Waypoint is open"));
+        let said = see.description.unwrap();
+        assert!(said.contains("sees through its camera now") && said.contains("camera.back works only while Waypoint is open"), "{said}");
         assert_eq!(see.input_schema["properties"]["source"]["enum"], json!(["camera.back"]));
         assert!(see.input_schema["properties"].get("app").is_none(), "nothing of an app's to see");
 
