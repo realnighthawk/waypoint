@@ -225,7 +225,7 @@ extension Device {
     }
 
     /// This Mac's own name, as Tower takes one.
-    nonisolated static var ownName: String { DeviceName.made(from: Host.current().localizedName ?? "") ?? "mac" }
+    nonisolated static var ownName: String { deviceId(name: Host.current().localizedName ?? "") ?? "mac" }
 }
 
 private final class PilotObserver: Observer {

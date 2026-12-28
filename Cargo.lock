@@ -2635,6 +2635,7 @@ dependencies = [
  "tokio-yamux",
  "tower",
  "tracing",
+ "unicode-normalization",
  "waypoint-tower",
 ]
 

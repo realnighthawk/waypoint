@@ -28,7 +28,7 @@ use capability::{Capabilities, SCHEME};
 pub use capability::{Capability, CapabilityError, Changes};
 use person::Told;
 pub use person::{InUse, LinkState, Observer, SessionMode, SessionSign, SessionSigns};
-pub use records::{CallOutcome, CallRecord, ConnectionRecord, ToolRecord, UsageRecord, agent_name};
+pub use records::{CallOutcome, CallRecord, ConnectionRecord, ToolRecord, UsageRecord, agent_name, device_id};
 
 uniffi::setup_scaffolding!();
 
