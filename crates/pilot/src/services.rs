@@ -14,9 +14,34 @@ use serde_json::{Value, json};
 use sqlx::types::Json as SqlJson;
 
 use crate::{
-    api::{ApiError, ApiResult, AppState},
+    api::{ApiError, ApiResult, AppState, send},
     store::Db,
 };
+
+/// The address of a connection the flavour's own adapter serves, `device:<name>`, where another connection has its server's URL.
+pub const OWN: &str = "device:";
+
+/// A connection the flavour's own adapter serves: a capability of an app's, or a service of a Pilot of your own.
+pub struct Own {
+    pub name: String,
+    pub title: String,
+    pub description: String,
+}
+
+/// Offers each of the flavour's own connections, at `device:<name>`, and connects it the first time. After that the person may have
+/// disconnected it in the Hub, and it stays so.
+pub async fn offer(app: &axum::Router, db: &Db, own: &[Own]) -> anyhow::Result<()> {
+    for Own { name, title, description } in own {
+        let new = get(db, name).await?.is_none();
+        let service = json!({ "display_name": title, "description": description, "url": format!("{OWN}{name}"),
+                              "auth": { "kind": "none" }, "tags": ["device"] });
+        send(app, "PUT", &format!("/api/services/{name}"), service.to_string()).await?;
+        if new {
+            send(app, "POST", "/api/connections", json!({ "name": name }).to_string()).await?;
+        }
+    }
+    Ok(())
+}
 
 /// How a service is signed in to.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

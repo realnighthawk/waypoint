@@ -12,22 +12,20 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use adapter_mcp::McpAdapter;
 use anyhow::Context;
-use axum::{Router, body::Body, http::Request};
+use axum::Router;
 use common::contract::check_connection_name;
 use pilot::{
-    api::{AppState, Options, router},
+    api::{AppState, Options, router, send},
     calls, link,
     login::Login,
     oauth::SignIn,
     secrets::Sealer,
     services, store,
 };
-use serde_json::json;
 use tokio::runtime::Runtime;
-use tower::ServiceExt;
 
+use capability::Capabilities;
 pub use capability::{Caller, Capability, CapabilityError, Changes, ContentBlock};
-use capability::{Capabilities, SCHEME};
 pub use interface::{
     AppControls, Endpoint, EndpointKind, Hardware, Heard, InterfaceAdapter, InterfaceApp, RecordingFormat, Saying, Showing,
 };
@@ -254,22 +252,18 @@ async fn start(
     let app = router(state.clone()).merge(pilot::login::routes(login.clone(), state.signals.clone()));
 
     // The app's capabilities, and the interface, whose words are the core's.
-    let mut connections: Vec<(String, String, String)> =
-        offers.iter().map(|o| (o.name.clone(), o.display_name.clone(), o.description.clone())).collect();
+    let mut own: Vec<services::Own> = offers
+        .iter()
+        .map(|o| services::Own { name: o.name.clone(), title: o.display_name.clone(), description: o.description.clone() })
+        .collect();
     if interface.is_some() {
-        let interface = pilot::interface::CONNECTION.to_owned();
-        connections.push((interface, pilot::interface::TITLE.to_owned(), pilot::interface::description(&settings.device_id)));
+        own.push(services::Own {
+            name: pilot::interface::CONNECTION.to_owned(),
+            title: pilot::interface::TITLE.to_owned(),
+            description: pilot::interface::description(&settings.device_id),
+        });
     }
-    for (name, display_name, description) in &connections {
-        // Connected when first offered. After that the person may have disconnected it in the Hub, and it stays so.
-        let new = services::get(&state.db, name).await?.is_none();
-        let service = json!({ "display_name": display_name, "description": description, "url": format!("{SCHEME}{name}"),
-                              "auth": { "kind": "none" }, "tags": ["device"] });
-        send(&app, "PUT", &format!("/api/services/{name}"), service.to_string()).await?;
-        if new {
-            send(&app, "POST", "/api/connections", json!({ "name": name }).to_string()).await?;
-        }
-    }
+    services::offer(&app, &state.db, &own).await?;
     state.links.start_all().await?;
     // A call may be why this runs, and come the moment Tower hears of the device: be ready for it, or give up waiting on what is slow.
     let opening = async {
@@ -292,17 +286,4 @@ async fn start(
     link::spawn(state.clone(), app.clone(), reqwest::Client::builder().http1_only().build()?, device, settings.tower_url);
     calls::prune_daily(state.db.clone(), CALL_LOG_DAYS);
     Ok((state, login, app))
-}
-
-async fn send(app: &Router, method: &str, path: &str, body: String) -> anyhow::Result<String> {
-    let request = Request::builder().method(method).uri(path).header("content-type", "application/json");
-    let answer = app.clone().oneshot(request.body(Body::from(body))?).await?;
-    let status = answer.status();
-    let body = axum::body::to_bytes(answer.into_body(), 16 * 1024 * 1024).await?;
-    let body = String::from_utf8(body.to_vec())?;
-    if !status.is_success() {
-        let said = serde_json::from_str::<serde_json::Value>(&body).ok().and_then(|b| b["error"].as_str().map(str::to_owned));
-        anyhow::bail!(said.unwrap_or_else(|| format!("{method} {path}: {status}")));
-    }
-    Ok(body)
 }

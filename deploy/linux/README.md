@@ -65,6 +65,28 @@ docker logs waypoint-pilot 2>&1 | grep -o '"code":"[^"]*"' | tail -1
 
 Run it again with the same key, kept in `pilot.key`: with another, its connections' sign-ins can't be opened. Podman takes the same command.
 
+## A Pilot of your own
+
+For a service of your own, as real code: a Rust binary that calls `pilot_server::serve` with its adapters ([ADR 0016](../../docs/adr/0016-a-pilot-of-your-own.md)).
+Each adapter opens a session that lists its tools and runs them ([`pilot::adapter`](../../crates/pilot/src/adapter.rs)); everything else, the
+link, the code to join with, switches and the log, is Pilot's own. MCP servers can still be connected to it in the Hub.
+
+```rust
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let homelab = pilot_server::Offer {
+        name: "homelab".into(),
+        title: "Homelab".into(),
+        description: "The services running at home.".into(),
+        adapter: std::sync::Arc::new(Homelab),
+    };
+    pilot_server::serve(vec![homelab]).await
+}
+```
+
+It takes the same settings as this one. Give it a `PILOT_DEVICE_ID` of its own, `nas-homelab` say: unset, it takes the hostname, which
+another Pilot on the machine may already have. It joins as its own device, with its own code.
+
 ## Settings
 
 Besides the three in `pilot.env`:

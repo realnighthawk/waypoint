@@ -12,8 +12,7 @@ use pilot::{
 };
 use rmcp::model::{CallToolResult, JsonObject, Tool};
 
-/// The address of a capability of the app's own, `device:<name>`, where another connection has its server's URL.
-pub const SCHEME: &str = "device:";
+pub use pilot::services::OWN as SCHEME;
 
 #[derive(Debug, thiserror::Error, uniffi::Error)]
 pub enum CapabilityError {

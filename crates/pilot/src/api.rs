@@ -2,7 +2,8 @@
 
 use axum::{
     Json, Router,
-    http::StatusCode,
+    body::Body,
+    http::{Request, StatusCode},
     response::{IntoResponse, Response},
     routing::{any, get, post, put},
 };
@@ -10,6 +11,7 @@ use serde_json::json;
 use std::{sync::Arc, time::Duration};
 
 use object_store::ObjectStore;
+use tower::ServiceExt;
 
 use crate::{
     activity::Activity, adapter::Adapter, apps, calls, connections, icons, link::Signals, links::Links, mcp, oauth, oauth::SignIn, policy,
@@ -62,6 +64,20 @@ impl AppState {
             icons: options.icons,
         }
     }
+}
+
+/// Asks this Pilot's own API, as the Hub does through Tower, and gives the answer's body; an error says what the API said was wrong.
+pub async fn send(app: &Router, method: &str, path: &str, body: String) -> anyhow::Result<String> {
+    let request = Request::builder().method(method).uri(path).header("content-type", "application/json");
+    let answer = app.clone().oneshot(request.body(Body::from(body))?).await?;
+    let status = answer.status();
+    let body = axum::body::to_bytes(answer.into_body(), 16 * 1024 * 1024).await?;
+    let body = String::from_utf8(body.to_vec())?;
+    if !status.is_success() {
+        let said = serde_json::from_str::<serde_json::Value>(&body).ok().and_then(|b| b["error"].as_str().map(str::to_owned));
+        anyhow::bail!(said.unwrap_or_else(|| format!("{method} {path}: {status}")));
+    }
+    Ok(body)
 }
 
 pub fn router(state: AppState) -> Router {

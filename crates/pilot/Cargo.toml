@@ -33,6 +33,7 @@ tracing.workspace = true
 object_store.workspace = true
 bytes.workspace = true
 resvg.workspace = true
+tower.workspace = true
 
 [dev-dependencies]
 adapter-mcp.workspace = true
@@ -40,7 +41,6 @@ tempfile.workspace = true
 common = { workspace = true, features = ["testing"] }
 testcontainers-modules.workspace = true
 testcontainers.workspace = true
-tower.workspace = true
 futures-util.workspace = true
 waypoint-tower.workspace = true
 # Time paused in tests that wait as a device does, with no database to race it.

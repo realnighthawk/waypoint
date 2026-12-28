@@ -16,6 +16,7 @@ common.workspace = true
 pilot.workspace = true
 adapter-mcp.workspace = true
 anyhow.workspace = true
+async-trait.workspace = true
 axum.workspace = true
 figment.workspace = true
 object_store = { workspace = true, features = ["aws", "fs"] }
