@@ -57,6 +57,8 @@ home. Don't ask them for what a tool can tell you, and don't tell them how to do
 
 - `read_page` with `controls` lists what can be clicked, filled in or chosen, and what each holds now. On a busy page, give `find`.
 - Read the page again after each step: a click or a choice may change it, and an id is good for one use.
+- `open_page` opens in the background; `click`, `fill` and `choose` bring their tab to the front of its window, so the person sees it. Act in the tabs
+  you opened.
 - Stop and ask before anything that pays, publishes, or accepts terms for the person. Passwords, codes and CAPTCHAs are theirs to do.
 
 ## No tools at all
