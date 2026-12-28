@@ -81,6 +81,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/sessions/accept", post(sessions::accept))
         .route("/api/sessions/stop", post(sessions::stop))
         .route("/api/sessions/carry", post(sessions::carry))
+        .route("/api/sessions/{id}/media/{seq}", get(sessions::media))
         .route("/api/usage", get(calls::usage))
         .route("/api/calls", get(calls::list))
         .route("/api/icons", get(icons::list))

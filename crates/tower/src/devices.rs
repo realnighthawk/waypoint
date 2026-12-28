@@ -138,6 +138,8 @@ pub struct Updates {
     pub text: String,
     /// Whether it has ended, and why.
     pub ended: Option<String>,
+    /// How many images or recordings the last change has besides its words, kept on the device for Tower to fetch (ADR 0012 decision 7).
+    pub media: u32,
 }
 
 struct Held {
@@ -582,7 +584,7 @@ impl Devices {
     }
 
     /// Takes what a device says of a session: its number and word, or why it ended. Whether the word is new is for the caller to see.
-    pub fn say(&self, id: &str, state: FollowState, seq: u64, text: Option<String>) {
+    pub fn say(&self, id: &str, state: FollowState, seq: u64, text: Option<String>, media: u32) {
         let mut held = self.sessions.lock().unwrap();
         let Some(session) = held.get_mut(id) else { return };
         match state {
@@ -595,6 +597,7 @@ impl Devices {
             FollowState::Changed => {
                 session.said.text = text.unwrap_or_default();
                 session.said.seq = seq;
+                session.said.media = media;
             }
             FollowState::Ended => {
                 if session.finish(text.unwrap_or_default()) {
@@ -724,13 +727,13 @@ mod tests {
         assert_eq!(devices.followed(&id, "bob", 0, Duration::from_millis(5)).await, Heard::Gone);
 
         // Changes come in order, one at a time, until it ends and says why.
-        devices.say(&id, FollowState::Changed, 1, Some("the page changed".into()));
+        devices.say(&id, FollowState::Changed, 1, Some("the page changed".into()), 0);
         assert_eq!(
             devices.followed(&id, "alice", 0, Duration::from_millis(5)).await,
-            Heard::Update(Updates { seq: 1, text: "the page changed".into(), ended: None })
+            Heard::Update(Updates { seq: 1, text: "the page changed".into(), ended: None, media: 0 })
         );
         assert_eq!(devices.followed(&id, "alice", 1, Duration::from_millis(5)).await, Heard::NoChange);
-        devices.say(&id, FollowState::Ended, 2, Some("stopped".into()));
+        devices.say(&id, FollowState::Ended, 2, Some("stopped".into()), 0);
         assert_eq!(
             devices.followed(&id, "alice", 1, Duration::from_millis(5)).await,
             Heard::Ended { why: "stopped".into(), text: "the page changed".into() }
@@ -774,7 +777,7 @@ mod tests {
         assert!(matches!(devices.take("pi"), Some(Down::Follow { id: said, .. }) if said == id), "offered again to the next link");
 
         // Answered, it is offered to no link again.
-        devices.say(&id, FollowState::Started, 0, None);
+        devices.say(&id, FollowState::Started, 0, None, 0);
         devices.detach("pi", 2);
         devices.attach("pi", 3, control(), false, None).unwrap();
         devices.reoffer("pi");
@@ -786,10 +789,10 @@ mod tests {
         let devices = Devices::default();
         devices.attach("pi", 1, control(), false, None).unwrap();
         let id = devices.begin_progress("pi", "alice", 30, None).await.unwrap();
-        devices.say(&id, FollowState::Ended, 0, Some("stopped".into()));
+        devices.say(&id, FollowState::Ended, 0, Some("stopped".into()), 0);
         // A device says its end again on each link, and the time may end it too: neither changes how it ended.
-        devices.say(&id, FollowState::Ended, 0, Some("stopped".into()));
-        devices.say(&id, FollowState::Ended, 0, Some("something else".into()));
+        devices.say(&id, FollowState::Ended, 0, Some("stopped".into()), 0);
+        devices.say(&id, FollowState::Ended, 0, Some("something else".into()), 0);
         devices.end(&id, crate::kept::RAN_OUT);
         assert_eq!(
             devices.followed(&id, "alice", 0, Duration::from_millis(5)).await,
@@ -821,7 +824,7 @@ mod tests {
         // Another's step is not sent, and neither is one after the session ended. The agent ended it first, so that is how it ended,
         // whatever the device says after.
         assert_eq!(devices.word(&id, "bob", Some("not yours".into())), Word::Gone);
-        devices.say(&id, FollowState::Ended, 0, Some("stopped".into()));
+        devices.say(&id, FollowState::Ended, 0, Some("stopped".into()), 0);
         assert_eq!(devices.word(&id, "alice", Some("one too many".into())), Word::Ended(AGENT_DONE.into()));
         assert!(devices.take("pi").is_none(), "nothing more is queued");
     }

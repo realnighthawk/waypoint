@@ -404,13 +404,41 @@ impl Hub {
         .into())
     }
 
+    /// A change's images and recordings, from the device that keeps them.
+    async fn media(&self, id: &str, seq: u64) -> Result<Vec<rmcp::model::ContentBlock>, String> {
+        let device = self.tower.devices.holder(id).ok_or("its device no longer holds the session")?;
+        let path = format!("/api/sessions/{id}/media/{seq}");
+        let request = http::Request::get(&path).body(axum::body::Body::empty()).map_err(|e| e.to_string())?;
+        let answer = self.tower.devices.request(&device, request).await.map_err(|e| e.to_string())?;
+        let (status, bytes) = body(answer).await.map_err(|e| e.message.into_owned())?;
+        if !status.is_success() {
+            return Err(serde_json::from_slice::<serde_json::Value>(&bytes)
+                .ok()
+                .and_then(|v| v["error"].as_str().map(str::to_owned))
+                .unwrap_or_else(|| status.to_string()));
+        }
+        #[derive(serde::Deserialize)]
+        struct Kept {
+            content: Vec<rmcp::model::ContentBlock>,
+        }
+        Ok(serde_json::from_slice::<Kept>(&bytes).map_err(|e| e.to_string())?.content)
+    }
+
     async fn wait_next(&self, id: &str, owner: &str, after: u64) -> Result<CallToolResponse, ErrorData> {
         match self.tower.devices.followed(id, owner, after, WAIT_FOR).await {
-            Heard::Update(updates) => Ok(CallToolResult::success(vec![rmcp::model::ContentBlock::text(format!(
-                "{}\n[session {id}, after {}]",
-                updates.text, updates.seq
-            ))])
-            .into()),
+            Heard::Update(updates) => {
+                let mut content = vec![rmcp::model::ContentBlock::text(format!("{}\n[session {id}, after {}]", updates.text, updates.seq))];
+                // Its images and recordings wait on the device until now, so a change the agent never reads is never sent (ADR 0012 decision 7).
+                if updates.media > 0 {
+                    match self.media(id, updates.seq).await {
+                        Ok(media) => content.extend(media),
+                        Err(why) => {
+                            content.push(rmcp::model::ContentBlock::text(format!("(Its image or recording could not be had: {why}.)")))
+                        }
+                    }
+                }
+                Ok(CallToolResult::success(content).into())
+            }
             Heard::Ended { why, text } => {
                 let body = if text.is_empty() { format!("Ended: {why}") } else { format!("{text}\nEnded: {why}") };
                 Ok(CallToolResult::success(vec![rmcp::model::ContentBlock::text(body)]).into())

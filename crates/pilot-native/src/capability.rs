@@ -78,12 +78,12 @@ pub trait Capability: Send + Sync {
 /// Where a capability says the changes of a tool it watches.
 #[derive(uniffi::Object)]
 pub struct Changes {
-    said: tokio::sync::mpsc::UnboundedSender<Result<String, String>>,
+    said: tokio::sync::mpsc::UnboundedSender<Result<Vec<rmcp::model::ContentBlock>, String>>,
 }
 
 impl Changes {
     /// Says each change to `said`.
-    pub(crate) fn to(said: tokio::sync::mpsc::UnboundedSender<Result<String, String>>) -> Self {
+    pub(crate) fn to(said: tokio::sync::mpsc::UnboundedSender<Result<Vec<rmcp::model::ContentBlock>, String>>) -> Self {
         Self { said }
     }
 }
@@ -92,7 +92,7 @@ impl Changes {
 impl Changes {
     /// The tool's answer now, as `call` would give it. False once nobody follows it: stop watching.
     pub fn said(&self, answer: String) -> bool {
-        self.said.send(Ok(answer)).is_ok()
+        self.said.send(Ok(vec![rmcp::model::ContentBlock::text(answer)])).is_ok()
     }
 
     /// Why it cannot go on, which ends the follow. False if nobody followed it any more.

@@ -634,13 +634,13 @@ async fn a_device_speaks_only_of_its_own_sessions() {
         carry: None,
     });
     use common::link::FollowState::{Ended, Started};
-    assert!(!tower.session_said("elsewhere", "theirs", Started, 0, None).await, "not another's to accept");
-    assert!(!tower.session_said("elsewhere", "theirs", Ended, 0, Some("stopped".into())).await, "nor to end");
+    assert!(!tower.session_said("elsewhere", "theirs", Started, 0, None, 0).await, "not another's to accept");
+    assert!(!tower.session_said("elsewhere", "theirs", Ended, 0, Some("stopped".into()), 0).await, "nor to end");
     let kept: (bool, Option<String>) =
         sqlx::query_as("SELECT accepted_at IS NOT NULL, ended FROM sessions WHERE id = 'theirs'").fetch_one(&tower.db).await.unwrap();
     assert_eq!(kept, (false, None), "its record is as it was");
     assert_eq!(tower.devices.followed("theirs", "user_7", 0, Duration::from_millis(10)).await, tower_hub::devices::Heard::NoChange);
-    assert!(tower.session_said("pi", "theirs", Ended, 0, Some("stopped".into())).await, "its own device may");
+    assert!(tower.session_said("pi", "theirs", Ended, 0, Some("stopped".into()), 0).await, "its own device may");
     assert_eq!(
         tower.devices.followed("theirs", "user_7", 0, Duration::from_millis(10)).await,
         tower_hub::devices::Heard::Ended { why: "stopped".into(), text: String::new() }
@@ -800,7 +800,7 @@ async fn an_agent_follows_a_device_tool_as_it_changes() {
 }
 
 /// Where the test says what a watched source would.
-type Pushes = Arc<Mutex<Option<tokio::sync::mpsc::UnboundedSender<Result<String, String>>>>>;
+type Pushes = Arc<Mutex<Option<tokio::sync::mpsc::UnboundedSender<Result<Vec<rmcp::model::ContentBlock>, String>>>>>;
 
 /// A source that says its own changes: what it says is what a follow hears, and the tool is not read again and again meanwhile.
 struct Pushing {
@@ -870,11 +870,11 @@ async fn a_followed_source_that_says_its_changes_is_not_read_over_and_over() {
         let heard = agent.call("follow", Some(args(json!({ "session": id, "after": after })))).await.unwrap();
         heard.content[0].as_text().unwrap().text.clone()
     };
-    said().send(Ok("home".into())).unwrap();
+    said().send(Ok(vec![rmcp::model::ContentBlock::text("home")])).unwrap();
     let first = next(0).await;
     assert!(first.starts_with("home") && first.contains("after 1"), "{first}");
-    said().send(Ok("home".into())).unwrap();
-    said().send(Ok("work".into())).unwrap();
+    said().send(Ok(vec![rmcp::model::ContentBlock::text("home")])).unwrap();
+    said().send(Ok(vec![rmcp::model::ContentBlock::text("work")])).unwrap();
     let second = next(1).await;
     assert!(second.starts_with("work") && second.contains("after 2"), "{second}");
 

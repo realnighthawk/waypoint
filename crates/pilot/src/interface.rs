@@ -14,7 +14,7 @@ use crate::adapter::{AdapterError, Session, Watch};
 
 /// Where a device says each phrase it hears while `hear` is followed (ADR 0012 decision 6): its words, or why it cannot go on. Nobody
 /// follows any more once it is closed: then stop listening.
-pub type Phrases = tokio::sync::mpsc::UnboundedSender<Result<String, String>>;
+pub type Phrases = tokio::sync::mpsc::UnboundedSender<Result<Vec<ContentBlock>, String>>;
 
 /// The connection's name, the prefix of its tools.
 pub const CONNECTION: &str = "interface";
@@ -27,6 +27,10 @@ pub fn description(device: &str) -> String {
 }
 /// The longest side of an image, in pixels: as large as the models that look at it make use of.
 pub const LARGEST: u32 = 1568;
+/// How often a followed `see` looks.
+const LOOK_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
+/// How far a view must change to be a new one: the mean difference of its thumbnail's grey levels, out of 255.
+const CHANGED: f64 = 3.0;
 /// The longest a recording may be, in seconds.
 pub const LONGEST: f64 = 60.0;
 /// The most words said or shown at once, in characters.
@@ -238,13 +242,16 @@ impl Session for InterfaceSession {
     /// Followed, `hear` says each phrase as it ends, in words, for as long as it is followed (ADR 0012 decision 6); the rest are read again
     /// and again, as any tool.
     fn watch(&self, tool: &str, arguments: Option<&JsonObject>) -> Option<Watch> {
-        if tool != "hear" {
-            return None;
-        }
-        let (phrases, watch) = tokio::sync::mpsc::unbounded_channel();
+        let (changes, watch) = tokio::sync::mpsc::unbounded_channel();
         let arguments = Value::Object(arguments.cloned().unwrap_or_default());
-        if let Err(why) = self.listen(arguments, phrases.clone()) {
-            let _ = phrases.send(Err(why));
+        let started = match tool {
+            "hear" => self.listen(arguments, changes.clone()),
+            // Followed, `see` gives an image each time the view changes as a person would see it.
+            "see" => self.look(arguments, changes.clone()),
+            _ => return None,
+        };
+        if let Err(why) = started {
+            let _ = changes.send(Err(why));
         }
         Some(watch)
     }
@@ -345,6 +352,43 @@ struct Show {
 }
 
 impl InterfaceSession {
+    /// A followed `see`: an image now, then one each time the view has changed, until nobody follows.
+    fn look(&self, arguments: Value, changes: Phrases) -> Result<(), String> {
+        let hardware = self.0.hardware();
+        let asked: See = serde_json::from_value(arguments).map_err(|e| format!("see's arguments: {e}"))?;
+        let (source, app) = source_of(&hardware.sees, &hardware, &asked.source, asked.app.as_deref())?;
+        let interface = self.0.clone();
+        tokio::spawn(async move {
+            // The last view given, as a glance at it, or as its bytes when it cannot be glanced at.
+            let mut last: Option<(Option<Vec<u8>>, Vec<u8>)> = None;
+            while !changes.is_closed() {
+                match interface.see(&source, app.as_ref(), LARGEST).await {
+                    Ok(image) => {
+                        let glance = thumbnail(&image);
+                        let new = match (&last, &glance) {
+                            (None, _) => true,
+                            (Some((Some(was), _)), Some(now)) => differs(was, now),
+                            (Some((_, bytes)), _) => *bytes != image,
+                        };
+                        if new {
+                            let block = ContentBlock::image(base64::engine::general_purpose::STANDARD.encode(&image), "image/jpeg");
+                            if changes.send(Ok(vec![block])).is_err() {
+                                return;
+                            }
+                            last = Some((glance, image));
+                        }
+                    }
+                    Err(why) => {
+                        let _ = changes.send(Err(why));
+                        return;
+                    }
+                }
+                tokio::time::sleep(LOOK_EVERY).await;
+            }
+        });
+        Ok(())
+    }
+
     /// A followed `hear`: phrases, in words. `seconds` is each call's, and a follow has its own.
     fn listen(&self, arguments: Value, phrases: Phrases) -> Result<(), String> {
         let hardware = self.0.hardware();
@@ -510,6 +554,18 @@ fn ui(ui: Ui) -> Result<Vec<ContentBlock>, String> {
     Ok(vec![ContentBlock::text(answer.to_string())])
 }
 
+/// A JPEG as 16 by 16 grey levels: what a glance tells of it. None if it is no JPEG this can read.
+fn thumbnail(jpeg: &[u8]) -> Option<Vec<u8>> {
+    let image = image::load_from_memory_with_format(jpeg, image::ImageFormat::Jpeg).ok()?;
+    Some(image.resize_exact(16, 16, image::imageops::FilterType::Triangle).to_luma8().into_raw())
+}
+
+/// Whether two thumbnails differ as a person would see it: not by noise, nor a pixel or two.
+fn differs(a: &[u8], b: &[u8]) -> bool {
+    let total: u64 = a.iter().zip(b).map(|(a, b)| u64::from(a.abs_diff(*b))).sum();
+    a.len() != b.len() || total as f64 / a.len().max(1) as f64 > CHANGED
+}
+
 /// The tools a device with `hardware` offers, as MCP defines them.
 fn definitions(hardware: &Hardware) -> Vec<Value> {
     let ids = |of: &[Endpoint]| of.iter().map(Endpoint::id).collect::<Vec<_>>();
@@ -581,7 +637,8 @@ fn definitions(hardware: &Hardware) -> Vec<Value> {
         }
         tools.push(json!({
             "name": "see", "title": "Look",
-            "description": format!("An image of what this device sees through {} now, JPEG.{}", what(&hardware.sees), notes(&hardware.sees)),
+            "description": format!("An image of what this device sees through {} now, JPEG. Followed, it gives a new image each time the view changes.{}",
+                what(&hardware.sees), notes(&hardware.sees)),
             "inputSchema": { "type": "object", "required": ["source"], "properties": properties },
             "annotations": { "readOnlyHint": true, "openWorldHint": false }
         }));
@@ -648,7 +705,7 @@ fn definitions(hardware: &Hardware) -> Vec<Value> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
+    use std::{sync::Mutex, time::Duration};
 
     use super::*;
 
@@ -657,6 +714,8 @@ mod tests {
     struct Fake {
         hardware: Hardware,
         asked: Mutex<Vec<String>>,
+        /// What `see` gives, one after another, the last again and again.
+        views: Mutex<Vec<Vec<u8>>>,
     }
 
     #[async_trait]
@@ -678,8 +737,12 @@ mod tests {
             Some(format!("{id} in Mail"))
         }
         async fn see(&self, source: &Endpoint, _: Option<&App>, largest: u32) -> Result<Vec<u8>, String> {
-            self.asked.lock().unwrap().push(format!("see {} {largest}", source.id()));
-            Ok(vec![0xff, 0xd8, 0xff])
+            let mut views = self.views.lock().unwrap();
+            if views.is_empty() {
+                self.asked.lock().unwrap().push(format!("see {} {largest}", source.id()));
+                return Ok(vec![0xff, 0xd8, 0xff]);
+            }
+            Ok(if views.len() > 1 { views.remove(0) } else { views[0].clone() })
         }
         async fn hear(
             &self,
@@ -703,7 +766,7 @@ mod tests {
         fn listen(&self, source: &Endpoint, _: Option<&App>, phrases: Phrases) -> Result<(), String> {
             self.asked.lock().unwrap().push(format!("listen {}", source.id()));
             for said in ["hello", "how are you"] {
-                phrases.send(Ok(said.to_owned())).unwrap();
+                phrases.send(Ok(vec![ContentBlock::text(said)])).unwrap();
             }
             Ok(())
         }
@@ -820,16 +883,42 @@ mod tests {
         let session = InterfaceSession(fake.clone());
         let watch = |arguments: Value| session.watch("hear", arguments.as_object());
         let mut phrases = watch(json!({ "source": "microphone", "as": "words" })).expect("hear is watched");
-        assert_eq!((phrases.recv().await, phrases.recv().await), (Some(Ok("hello".into())), Some(Ok("how are you".into()))));
+        assert_eq!(
+            (phrases.recv().await, phrases.recv().await),
+            (Some(Ok(vec![ContentBlock::text("hello")])), Some(Ok(vec![ContentBlock::text("how are you")])))
+        );
         let mut refused = watch(json!({ "source": "microphone", "as": "recording" })).unwrap();
         assert!(refused.recv().await.unwrap().unwrap_err().contains("as words"));
         let mut missing = watch(json!({ "source": "camera" })).unwrap();
         assert!(missing.recv().await.unwrap().unwrap_err().contains("has no camera"));
-        assert!(session.watch("see", None).is_none(), "the rest are read again and again");
+        assert!(session.watch("screen", None).is_none(), "the rest are read again and again");
         assert_eq!(*fake.asked.lock().unwrap(), ["listen microphone"]);
         let deaf = InterfaceSession(Arc::new(Fake { hardware: Hardware { speech_to_words: false, ..mac() }, ..Fake::default() }));
         let mut deaf = deaf.watch("hear", json!({ "source": "microphone" }).as_object()).unwrap();
         assert!(deaf.recv().await.unwrap().unwrap_err().contains("does not turn speech into words"));
+    }
+
+    /// A grey JPEG, and one with a little noise in it, as a camera would give the same view twice.
+    fn view(grey: u8, noise: u8) -> Vec<u8> {
+        let pixels = image::GrayImage::from_fn(64, 48, |x, y| image::Luma([grey.saturating_add(((x * 7 + y * 3) % 2) as u8 * noise)]));
+        let mut jpeg = Vec::new();
+        image::DynamicImage::ImageLuma8(pixels).write_to(&mut std::io::Cursor::new(&mut jpeg), image::ImageFormat::Jpeg).unwrap();
+        jpeg
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn followed_see_gives_an_image_when_the_view_changes() {
+        let views = vec![view(100, 0), view(100, 2), view(100, 0), view(200, 0)];
+        let fake = Arc::new(Fake { hardware: mac(), views: Mutex::new(views), ..Fake::default() });
+        let session = InterfaceSession(fake);
+        let mut seen = session.watch("see", json!({ "source": "display" }).as_object()).expect("see is watched");
+        let first = seen.recv().await.unwrap().unwrap();
+        assert!(matches!(&first[..], [block] if block.as_image().is_some()), "the view now, as an image");
+        // The same view with a little noise, then the same again, is no change; another is.
+        let next = tokio::time::timeout(Duration::from_secs(60), seen.recv()).await.expect("a change").unwrap().unwrap();
+        let ContentBlock::Image(image) = &next[0] else { panic!("an image") };
+        assert_eq!(image.data, base64::engine::general_purpose::STANDARD.encode(view(200, 0)));
+        drop(seen); // nobody follows: it stops looking
     }
 
     #[test]

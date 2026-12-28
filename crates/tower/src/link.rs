@@ -256,8 +256,8 @@ async fn follow(tower: &Tower, id: &str, frames: &mut Frames) -> anyhow::Result<
                     tower.committed.send_replace(());
                     frames.send(&Down::Committed { batch }).await?;
                 }
-                Up::Follow { id: session, state, seq, text } => {
-                    tower.session_said(id, &session, state, seq, text).await;
+                Up::Follow { id: session, state, seq, text, media } => {
+                    tower.session_said(id, &session, state, seq, text, media).await;
                 }
                 Up::Carry { id: session, address, key } => {
                     // Kept with the session, so a Tower that restarts still delivers (ADR 0007 decision 6); only for a session of this device's.

@@ -179,6 +179,10 @@ pub enum Up {
         seq: u64,
         /// The change, in words for the agent to read; when it has ended, why it ended.
         text: Option<String>,
+        /// How many images or recordings the change has besides, kept on the device until the agent reads it: Tower fetches them then
+        /// (ADR 0012 decision 7), so the control stream carries only what is small.
+        #[serde(default, skip_serializing_if = "is_zero")]
+        media: u32,
     },
     /// The person is signing this device out (ADR 0009): said before it forgets its sign-in, so Tower stops listing and waking it. It is
     /// signed out at Tower until it next links.
@@ -335,6 +339,10 @@ pub async fn request(control: &mut Control, request: Request<Body>) -> anyhow::R
         }
     });
     Ok(sender.send_request(request).await?.map(Body::new))
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 #[cfg(test)]

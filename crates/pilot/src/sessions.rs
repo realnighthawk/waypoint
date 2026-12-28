@@ -13,6 +13,7 @@ use common::{
     contract::ToolName,
     link::{FollowRequest, FollowState, Following, Up},
 };
+use rmcp::model::ContentBlock;
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, broadcast, mpsc};
 
@@ -87,6 +88,8 @@ pub struct Updates {
     pub text: String,
     /// Whether it has ended, and why.
     pub ended: Option<String>,
+    /// The last change's images and recordings, kept here until Tower fetches them for the agent (ADR 0012 decision 7).
+    pub media: Vec<ContentBlock>,
 }
 
 /// One device's sessions: those running and showing, the asks waiting for the person, and what each has said. Any number at once, each its
@@ -391,7 +394,7 @@ impl Sessions {
 
     /// Says that a session ended and why, and keeps it to say again on each link that connects, for `keep` (ADR 0007 decision 3).
     pub fn say_end(&self, say: &Say, id: String, seq: u64, why: String, keep: Duration) {
-        let end = Up::Follow { id: id.clone(), state: FollowState::Ended, seq, text: Some(why) };
+        let end = Up::Follow { id: id.clone(), state: FollowState::Ended, seq, text: Some(why), media: 0 };
         let mut ended = self.ended.lock().unwrap();
         let now = tokio::time::Instant::now();
         ended.retain(|_, (_, until)| *until > now);
@@ -469,7 +472,7 @@ impl Sessions {
         id: String,
         request: FollowRequest,
         say: Say,
-        work: impl Fn() -> BoxFuture<'static, Result<String, String>> + Send + Sync,
+        work: impl Fn() -> BoxFuture<'static, Result<Vec<ContentBlock>, String>> + Send + Sync,
     ) -> Result<(), SessionError> {
         let seconds = request.seconds.clamp(MIN_SECONDS, MAX_SECONDS);
         let name = ToolName::parse(&request.tool).map_err(|e| SessionError::Unavailable(e.to_string()))?;
@@ -481,7 +484,7 @@ impl Sessions {
         self.running.lock().await.push(now.clone());
         self.unhold(&now.id).await;
         self.said.lock().await.insert(now.id.clone(), Updates::default());
-        let _ = say.send(Up::Follow { id: now.id.clone(), state: FollowState::Started, seq: 0, text: None });
+        let _ = say.send(Up::Follow { id: now.id.clone(), state: FollowState::Started, seq: 0, text: None, media: 0 });
         self.changed.send(()).ok();
 
         // One deadline for the whole session: changing words do not start the time over.
@@ -489,7 +492,7 @@ impl Sessions {
         tokio::pin!(deadline);
         let words = async {
             let mut said = 0u64;
-            let mut last = String::new();
+            let mut last: Vec<ContentBlock> = Vec::new();
             loop {
                 // Biased: the stop signal is checked first. An answer that comes at once is ready as soon as it is polled, and an
                 // unbiased select could keep picking it over a stop already waiting, so Stop would seem ignored for a while.
@@ -502,18 +505,22 @@ impl Sessions {
                     },
                     () = &mut deadline => return format!("it ran for {seconds} seconds"),
                     word = (work)() => match word {
-                        Ok(text) if text.chars().count() > TEXT_LIMIT => {
+                        Ok(content) if words(&content).chars().count() > TEXT_LIMIT => {
                             return format!("what it had to say was longer than {TEXT_LIMIT} characters");
                         }
-                        // Said only when there is something new: the first word, and each change after it.
-                        Ok(text) if said == 0 || text != last => {
-                            (last, said) = (text.clone(), said + 1);
-                            self.said.lock().await.insert(now.id.clone(), Updates { seq: said, text: text.clone(), ended: None });
+                        // Said only when there is something new: the first word, and each change after it. Its words go on the control
+                        // stream; its images and recordings wait here for Tower to fetch (ADR 0012 decision 7).
+                        Ok(content) if said == 0 || content != last => {
+                            let (text, media) = (words(&content), content.iter().filter(|c| c.as_text().is_none()).cloned().collect::<Vec<_>>());
+                            let count = u32::try_from(media.len()).unwrap_or(u32::MAX);
+                            (last, said) = (content, said + 1);
+                            self.said.lock().await.insert(now.id.clone(), Updates { seq: said, text: text.clone(), ended: None, media });
                             let _ = say.send(Up::Follow {
                                 id: now.id.clone(),
                                 state: FollowState::Changed,
                                 seq: said,
                                 text: Some(text),
+                                media: count,
                             });
                             self.changed.send(()).ok();
                         }
@@ -654,7 +661,7 @@ async fn show(sessions: Arc<Sessions>, id: String, seconds: u32, agent: Option<S
     sessions.changed.send(()).ok();
     // Tower holds the ask until it hears the answer, and offers it again to each link that connects; a follow's first word is
     // that answer, and this is progress's.
-    let _ = say.send(Up::Follow { id: id.clone(), state: FollowState::Started, seq: 0, text: None });
+    let _ = say.send(Up::Follow { id: id.clone(), state: FollowState::Started, seq: 0, text: None, media: 0 });
 
     // One deadline for the whole session; the steps do not start the time over.
     let deadline = tokio::time::sleep(Duration::from_secs(u64::from(seconds)));
@@ -716,7 +723,7 @@ pub async fn run(state: AppState, id: String, request: FollowRequest, say: Say) 
     // Read what is followed again on every change of it, and say it when it changed.
     // For the agent that asked for it, as a call of its own would be.
     let agent = request.agent.clone();
-    let read = move || -> BoxFuture<'static, Result<String, String>> {
+    let read = move || -> BoxFuture<'static, Result<Vec<ContentBlock>, String>> {
         let (links, db, tool, arguments, watched) = (links.clone(), db.clone(), tool.clone(), arguments.clone(), watched.clone());
         let agent = agent.clone();
         Box::pin(async move {
@@ -728,23 +735,34 @@ pub async fn run(state: AppState, id: String, request: FollowRequest, say: Say) 
             if let Some(watched) = watched {
                 return watched.lock().await.recv().await.unwrap_or_else(|| Err(format!("{tool} stopped saying what changed")));
             }
-            let last = String::new();
-            loop {
-                match links.call(&tool.connection, &tool.tool, arguments.clone(), None, agent.as_deref()).await {
-                    Ok(answer) => {
-                        let said: String =
-                            answer.content.iter().filter_map(|c| c.as_text()).map(|t| t.text.as_str()).collect::<Vec<_>>().join("\n");
-                        if said != last {
-                            return Ok(said);
-                        }
-                    }
-                    Err(e) => return Err(e.to_string()),
-                }
-                tokio::time::sleep(POLL).await;
-            }
+            // What it gives, as it gives it; the session says it only if it changed, and reads it again a moment later if not.
+            links
+                .call(&tool.connection, &tool.tool, arguments.clone(), None, agent.as_deref())
+                .await
+                .map(|answer| answer.content)
+                .map_err(|e| e.to_string())
         })
     };
     let _ = running.run(state.clone(), id, request, say, read).await;
+}
+
+/// A change's words: its text, a block a line.
+fn words(content: &[ContentBlock]) -> String {
+    content.iter().filter_map(|c| c.as_text()).map(|t| t.text.as_str()).collect::<Vec<_>>().join("\n")
+}
+
+/// `GET /api/sessions/{id}/media/{seq}`: a change's images and recordings, for Tower to give the agent with its words (ADR 0012 decision 7).
+/// Only the latest change's are kept: one a newer change took the place of is gone.
+pub async fn media(
+    State(state): State<AppState>,
+    axum::extract::Path((id, seq)): axum::extract::Path<(String, u64)>,
+) -> ApiResult<Json<Value>> {
+    let said = state.sessions.said.lock().await.get(&id).cloned();
+    match said {
+        Some(said) if said.seq == seq => Ok(Json(json!({ "content": said.media }))),
+        Some(_) => Err(crate::api::ApiError::NotFound(format!("change {seq} of {id} was followed by a newer one"))),
+        None => Err(crate::api::ApiError::NotFound(format!("no session {id}"))),
+    }
 }
 
 /// `GET /api/sessions`: what this device is following or showing now and what it has said of it, and any ask waiting for the person. For the app
@@ -874,7 +892,7 @@ pub(crate) mod tests {
         let id = new_id();
         sessions.run(state, id, asked(), say, move || {
             let word = word.clone();
-            Box::pin(async move { Ok((*word).clone()) })
+            Box::pin(async move { Ok(vec![ContentBlock::text((*word).clone())]) })
         })
     }
 
@@ -906,7 +924,7 @@ pub(crate) mod tests {
         let said = id.clone();
         let running = tokio::spawn(sessions.clone().run(state.clone(), id, asked(), say, move || {
             let said = said.clone();
-            Box::pin(async move { Ok(said) })
+            Box::pin(async move { Ok(vec![ContentBlock::text(said)]) })
         }));
         let started = tokio::time::timeout(Duration::from_secs(1), frames.recv()).await.unwrap().unwrap();
         assert!(matches!(started, Up::Follow { state: FollowState::Started, seq: 0, .. }), "{started:?}");
@@ -1131,7 +1149,7 @@ pub(crate) mod tests {
         let sessions = state.sessions.clone();
         let (say, _frames) = mpsc::unbounded_channel();
         // Work that says nothing new, ever: each runs until it is stopped.
-        let forever = || -> BoxFuture<'static, Result<String, String>> { Box::pin(std::future::pending()) };
+        let forever = || -> BoxFuture<'static, Result<Vec<ContentBlock>, String>> { Box::pin(std::future::pending()) };
         let one = tokio::spawn(sessions.clone().run(state.clone(), "one".into(), asked(), say.clone(), forever));
         let two = tokio::spawn(sessions.clone().run(state.clone(), "two".into(), asked(), say, forever));
         tokio::time::timeout(Duration::from_secs(5), async {
