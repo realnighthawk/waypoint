@@ -14,6 +14,7 @@ pub mod links;
 pub mod login;
 pub mod mcp;
 pub mod oauth;
+pub mod person;
 pub mod policy;
 /// Sealing, shared with Tower.
 pub mod secrets {

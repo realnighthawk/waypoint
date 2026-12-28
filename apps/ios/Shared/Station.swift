@@ -106,12 +106,17 @@ private final class AsTheAppSaw: Capability {
 /// The last time an agent used this phone, in words.
 struct LastUse: Codable, Equatable { let said: String; let at: Date }
 
-/// Hears of the link and of what is in use, from Pilot's threads.
+/// Hears of the link, of what is in use and of the sessions, from Pilot's threads.
 final class Listener: Observer {
     private let link: @Sendable (LinkState) -> Void
     private let used: @Sendable ([InUse]) -> Void
-    init(link: @escaping @Sendable (LinkState) -> Void, used: @escaping @Sendable ([InUse]) -> Void) { (self.link, self.used) = (link, used) }
+    private let sessions: @Sendable (SessionSigns) -> Void
+    init(link: @escaping @Sendable (LinkState) -> Void, used: @escaping @Sendable ([InUse]) -> Void,
+         sessions: @escaping @Sendable (SessionSigns) -> Void = { _ in }) {
+        (self.link, self.used, self.sessions) = (link, used, sessions)
+    }
     func linkChanged(state: LinkState) throws { link(state) }
+    func sessionsChanged(now: SessionSigns) throws { sessions(now) }
     func inUse(calls: [InUse]) throws {
         Self.now.withLock { $0 = calls }
         used(calls)

@@ -10,7 +10,7 @@ use std::{
 };
 
 use axum::{Router, body::Body, http::Request};
-use pilot_native::{Capability, CapabilityError, Changes, InUse, LinkState, Observer, Offer, Pilot, Settings};
+use pilot_native::{Capability, CapabilityError, Changes, InUse, LinkState, Observer, Offer, Pilot, SessionSigns, Settings};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
@@ -48,7 +48,7 @@ impl Capability for Clock {
 }
 
 #[derive(Default)]
-struct Seen(Mutex<Vec<LinkState>>, Mutex<Vec<InUse>>);
+struct Seen(Mutex<Vec<LinkState>>, Mutex<Vec<InUse>>, Mutex<Option<SessionSigns>>);
 
 impl Observer for Seen {
     fn link_changed(&self, state: LinkState) -> Result<(), CapabilityError> {
@@ -57,6 +57,10 @@ impl Observer for Seen {
     }
     fn in_use(&self, calls: Vec<InUse>) -> Result<(), CapabilityError> {
         *self.1.lock().unwrap() = calls;
+        Ok(())
+    }
+    fn sessions_changed(&self, now: SessionSigns) -> Result<(), CapabilityError> {
+        *self.2.lock().unwrap() = Some(now);
         Ok(())
     }
 }
@@ -139,6 +143,10 @@ fn an_apps_capability_is_a_connection_like_any_other() {
         assert_eq!(send(&pilot.app, "GET", "/api/connections", Value::Null).await.1["items"][0]["enabled"], false);
         switch(true).await.unwrap();
         assert_eq!(send(&pilot.app, "POST", "/api/tools/call", json!({ "name": "clock__now" })).await.0, 200);
+
+        // The sessions are told as soon as it starts: none yet.
+        let told = seen.2.lock().unwrap().clone().expect("the sessions were told");
+        assert_eq!((told.seq, told.asks.len(), told.running.len()), (1, 0, 0));
 
         // A call shows while it runs. Stopped, it ends there and nothing runs, until the person resumes.
         let in_use = async |want: &[InUse]| {

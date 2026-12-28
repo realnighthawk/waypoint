@@ -3,6 +3,7 @@
 //! no other program on the device gets at a capability the person allowed this app alone.
 
 mod capability;
+mod person;
 
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
@@ -24,12 +25,17 @@ use tower::ServiceExt;
 
 use capability::{Capabilities, SCHEME};
 pub use capability::{Capability, CapabilityError, Changes};
+use person::Told;
+pub use person::{InUse, LinkState, Observer, SessionMode, SessionSign, SessionSigns};
 
 uniffi::setup_scaffolding!();
 
 const CALLER_SESSION_IDLE: Duration = Duration::from_secs(15 * 60);
 const EVENTS_POLL: Duration = Duration::from_secs(5);
 const CALL_LOG_DAYS: u32 = 30;
+/// How often, and how far apart, a sign's address is asked for again.
+const CARRY_TRIES: u32 = 2;
+const CARRY_AGAIN: Duration = Duration::from_secs(2);
 /// How long starting waits for the capabilities to open.
 const OPENING: Duration = Duration::from_secs(2);
 
@@ -62,42 +68,6 @@ pub struct Offer {
     pub display_name: String,
     pub description: String,
     pub capability: Arc<dyn Capability>,
-}
-
-#[derive(Debug, Clone, PartialEq, uniffi::Enum)]
-pub enum LinkState {
-    Connecting,
-    Linked,
-    /// Not linked, and why. Tried again by itself.
-    Down {
-        reason: String,
-    },
-    /// Another Tower answered than the one this device knows; `DELETE /api/tower` takes it from then on.
-    NotTheTower,
-    /// Tower takes this device only once the person has signed in, through `POST /api/sign-in` and then `POST /api/sign-in/finish`.
-    SignedOut,
-    /// Not signed in, and waiting to be added in the Hub with this code (ADR 0009); it may still be signed in here.
-    Waiting {
-        code: String,
-    },
-}
-
-/// A call running now.
-#[derive(Debug, Clone, PartialEq, uniffi::Record)]
-pub struct InUse {
-    pub connection: String,
-    pub tool: String,
-    /// None is the person themselves.
-    pub agent: Option<String>,
-    /// What it is about, if the capability says.
-    pub detail: Option<String>,
-}
-
-/// Told of the link and of what is in use as they change, from a thread of Pilot's.
-#[uniffi::export(foreign)]
-pub trait Observer: Send + Sync {
-    fn link_changed(&self, state: LinkState) -> Result<(), CapabilityError>;
-    fn in_use(&self, calls: Vec<InUse>) -> Result<(), CapabilityError>;
 }
 
 #[derive(Debug, thiserror::Error, uniffi::Error)]
@@ -180,6 +150,54 @@ impl Pilot {
     }
 }
 
+#[uniffi::export]
+impl Pilot {
+    /// The person accepts the ask with this id, so its session runs.
+    pub async fn accept(&self, id: String) {
+        let sessions = self.state.sessions.clone();
+        let _ = self
+            .run(async move {
+                sessions.accept(Some(&id)).await;
+                anyhow::Ok(())
+            })
+            .await;
+    }
+
+    /// The person ends the session with this id, or declines the ask: that one alone. Whether or not this process runs it, Tower is told.
+    pub async fn stop(&self, id: String) {
+        let sessions = self.state.sessions.clone();
+        let _ = self
+            .run(async move {
+                sessions.stop_one(&id).await;
+                anyhow::Ok(())
+            })
+            .await;
+    }
+
+    /// Says where a session's sign is, so Tower posts its sealed steps there while this device sleeps (ADR 0007): `activity` is the sign's
+    /// push token as for `activity_address`, `key` the one it opens them with. The front may be a moment away, as after a change of network:
+    /// tried a few times.
+    pub async fn carry(&self, session: String, activity: String, key: String) -> Result<(), RequestError> {
+        let (login, http, sessions) = (self.login.clone(), self.state.http.clone(), self.state.sessions.clone());
+        self.run(async move {
+            Sealer::from_base64(&key).context("the key must be 32 bytes, base64")?;
+            let mut tried = 0;
+            let address = loop {
+                match login.activity_address(&http, activity.clone()).await {
+                    Ok(address) => break address,
+                    Err(e) if tried >= CARRY_TRIES => return Err(e),
+                    Err(_) => {}
+                }
+                tried += 1;
+                tokio::time::sleep(CARRY_AGAIN).await;
+            };
+            sessions.carry(session, address, key);
+            Ok(())
+        })
+        .await
+    }
+}
+
 impl Pilot {
     /// On Pilot's runtime: the app awaits from its own.
     async fn run<T: Send + 'static>(&self, work: impl Future<Output = anyhow::Result<T>> + Send + 'static) -> Result<T, RequestError> {
@@ -242,36 +260,8 @@ async fn start(settings: Settings, offers: Vec<Offer>, observer: Arc<dyn Observe
         read?;
     }
 
-    let (mut activity, told) = (state.activity.subscribe(), observer.clone());
-    tokio::spawn(async move {
-        while activity.changed().await.is_ok() {
-            let calls = activity.borrow_and_update().calls.clone();
-            let calls =
-                calls.into_iter().map(|c| InUse { connection: c.connection, tool: c.tool, agent: c.agent, detail: c.detail }).collect();
-            if let Err(e) = told.in_use(calls) {
-                tracing::warn!(error = %e, "the app did not take what is in use");
-            }
-        }
-    });
-    let mut linked = state.signals.linked.subscribe();
-    tokio::spawn(async move {
-        loop {
-            let now = match &*linked.borrow_and_update() {
-                link::Linked::Connecting => LinkState::Connecting,
-                link::Linked::Yes => LinkState::Linked,
-                link::Linked::NotTheTower => LinkState::NotTheTower,
-                link::Linked::SignedOut => LinkState::SignedOut,
-                link::Linked::No(reason) => LinkState::Down { reason: reason.clone() },
-                link::Linked::Waiting(code) => LinkState::Waiting { code: code.clone() },
-            };
-            if let Err(e) = observer.link_changed(now) {
-                tracing::warn!(error = %e, "the app did not take the link's state");
-            }
-            if linked.changed().await.is_err() {
-                return;
-            }
-        }
-    });
+    // The person's side: the core tells the app of each change, and the app only shows it (ADR 0013).
+    pilot::person::tell(&state, Arc::new(Told(observer)));
     let device = link::Device { id: settings.device_id, kind: Some(settings.kind), login: Some(login.clone()), wake: settings.wake_url };
     link::spawn(state.clone(), app.clone(), reqwest::Client::builder().http1_only().build()?, device, settings.tower_url);
     calls::prune_daily(state.db.clone(), CALL_LOG_DAYS);

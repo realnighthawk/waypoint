@@ -7,12 +7,12 @@ struct Widgets: WidgetBundle {
     var body: some Widget {
         SwitchControl()
         StatusWidget()
-        SessionSign()
+        SessionSignWidget()
     }
 }
 
 /// A session running on this phone, while it runs (ADR 0006 decision 2): who asked, what for, the time left, and Stop.
-struct SessionSign: Widget {
+struct SessionSignWidget: Widget {
     var body: some WidgetConfiguration {
         ActivityConfiguration(for: SessionActivity.self) { context in
             HStack(spacing: 12) {

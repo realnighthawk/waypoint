@@ -17,6 +17,7 @@ final class NotificationService: UNNotificationServiceExtension, @unchecked Send
                     content.categoryIdentifier = SessionAsk.category
                     // What it asks to follow, so Approve can begin what keeps the app running before the ask itself reaches it.
                     content.userInfo[SessionAsk.toolKey] = said.tool
+                    content.userInfo[SessionAsk.idKey] = said.session
                 }
                 handler(content)
             }
@@ -39,7 +40,11 @@ struct Said: ExpressibleByStringInterpolation, Sendable {
     var asks = false
     /// For an ask to follow: `<connection>__<tool>`.
     var tool: String?
-    init(text: String, asks: Bool = false, tool: String? = nil) { (self.text, self.asks, self.tool) = (text, asks, tool) }
+    /// For an ask: which, so its answer is for it.
+    var session: String?
+    init(text: String, asks: Bool = false, tool: String? = nil, session: String? = nil) {
+        (self.text, self.asks, self.tool, self.session) = (text, asks, tool, session)
+    }
     init(stringLiteral text: String) { self.init(text: text) }
     init(stringInterpolation: DefaultStringInterpolation) { self.init(text: String(stringInterpolation: stringInterpolation)) }
 }
@@ -97,14 +102,18 @@ private enum Answer {
         return (try? Wire.decoder.decode(Listed.self, from: Data(answer.utf8)))?.items ?? []
     }
 
-    /// The ask waiting for the person, if this phone was woken for a session (ADR 0006) rather than a call. The phone writes
-    /// who asks, as ADR 0005 means: the notification Apple and the router sent named nothing.
-    private struct Asked: Decodable { let ask: Asking? }
+    /// The ask waiting for the person, if this phone was woken for a session (ADR 0006) rather than a call: the latest, which it was woken
+    /// for. The phone writes who asks, as ADR 0005 means: the notification Apple and the router sent named nothing.
+    private struct Asked: Decodable {
+        struct Signs: Decodable { let asks: [Ask] }
+        struct Ask: Decodable { let id, mode, connection, tool, headline: String }
+        let signs: Signs
+    }
     private static func sessionAsk(_ pilot: Pilot) async -> Said? {
         guard let said = try? await pilot.request(method: "GET", path: "/api/sessions", body: nil),
-            let ask = (try? Wire.decoder.decode(Asked.self, from: Data(said.utf8)))?.ask
+            let ask = (try? Wire.decoder.decode(Asked.self, from: Data(said.utf8)))?.signs.asks.last
         else { return nil }
-        let by = ask.agent.map(Agent.name(of:)) ?? "An agent"
-        return Said(text: ask.isProgress ? "\(by) wants to report progress on this phone." : "\(by) wants to follow this phone.", asks: true, tool: ask.isProgress ? nil : ask.tool)
+        let follows = ask.mode == "follow"
+        return Said(text: "\(ask.headline).", asks: true, tool: follows ? "\(ask.connection)__\(ask.tool)" : nil, session: ask.id)
     }
 }

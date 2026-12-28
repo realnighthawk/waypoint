@@ -16,11 +16,11 @@ struct Panel: View {
             } else {
                 CapabilityList(device: device)
             }
-            if let ask = device.asking {
-                AskingRow(ask: ask, accept: { await device.acceptFollowing() }, decline: { await device.stopFollowing() })
+            // Each its own, with its own answer and its own Stop (ADR 0011).
+            ForEach(device.sessions.asks, id: \.id) { ask in
+                AskingRow(ask: ask, accept: { await device.accept(session: ask.id) }, decline: { await device.stop(session: ask.id) })
             }
-            if let now = device.following { FollowingRow(now: now) { await device.stopFollowing() } }
-            if let now = device.progressing { ProgressRow(now: now) { await device.stopFollowing() } }
+            ForEach(device.sessions.running, id: \.id) { now in SessionRow(now: now) { await device.stop(session: now.id) } }
             controls
         }
         .padding(16)
@@ -29,7 +29,6 @@ struct Panel: View {
             device.refreshPermissions()
             device.dial()
         }
-        .task { await device.refreshFollowing() }
     }
 
     private var controls: some View {
@@ -85,7 +84,7 @@ struct CapabilityList: View {
 
 /// An agent's ask to follow something or report progress on this Mac. Nothing happens until the person accepts it here (ADR 0006).
 struct AskingRow: View {
-    let ask: Asking
+    let ask: SessionSign
     let accept: () async -> Void
     let decline: () async -> Void
 
@@ -93,9 +92,9 @@ struct AskingRow: View {
         HStack(spacing: 12) {
             Image(systemName: "hand.raised.fill").foregroundStyle(.orange).accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 4) {
-                Text("\(ask.agent.map { "\(Agent.name(of: $0)) wants" } ?? "An agent wants") to \(ask.isProgress ? "report progress" : "follow \(ask.said)")")
-                    .fixedSize(horizontal: false, vertical: true)
-                Text("For up to \(ask.seconds / 60 > 0 ? "\(ask.seconds / 60) min" : "\(ask.seconds) s")").font(.callout).foregroundStyle(.secondary)
+                Text(ask.headline).fixedSize(horizontal: false, vertical: true)
+                Text("For up to \(Duration.seconds(ask.seconds).formatted(.units(allowed: [.hours, .minutes, .seconds], width: .abbreviated)))")
+                    .font(.callout).foregroundStyle(.secondary)
             }
             Spacer()
             Button("Decline") { Task { await decline() } }.buttonStyle(.glass).controlSize(.small)
@@ -107,38 +106,18 @@ struct AskingRow: View {
     }
 }
 
-/// What an agent is following on this Mac now, and the person's end to it (ADR 0006).
-struct FollowingRow: View {
-    let now: Following
+/// A session running on this Mac, followed or reporting progress, with its latest step, its time and the person's end to it (ADR 0011).
+struct SessionRow: View {
+    let now: SessionSign
     let stop: () async -> Void
 
     var body: some View {
         HStack(spacing: 12) {
-            Image(systemName: "eye.fill").foregroundStyle(.green).accessibilityHidden(true)
+            Image(systemName: now.mode == .progress ? "text.bubble.fill" : "eye.fill").foregroundStyle(.green).accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 4) {
-                Text("Following \(now.said)").fixedSize(horizontal: false, vertical: true)
-                Text("For up to \(now.seconds / 60 > 0 ? "\(now.seconds / 60) min" : "\(now.seconds) s")").font(.callout).foregroundStyle(.secondary)
-            }
-            Spacer()
-            Button("Stop") { Task { await stop() } }.buttonStyle(.glass).controlSize(.small)
-        }
-        .padding(12)
-        .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 12))
-        .accessibilityElement(children: .contain)
-    }
-}
-
-/// The progress an agent is reporting on this Mac now — its latest step — and the person's end to it (ADR 0006).
-struct ProgressRow: View {
-    let now: Progress
-    let stop: () async -> Void
-
-    var body: some View {
-        HStack(spacing: 12) {
-            Image(systemName: "text.bubble.fill").foregroundStyle(.green).accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 4) {
-                Text(now.text.map { "Reporting: \($0)" } ?? "Reporting progress…").fixedSize(horizontal: false, vertical: true)
-                Text("For up to \(now.seconds / 60 > 0 ? "\(now.seconds / 60) min" : "\(now.seconds) s")").font(.callout).foregroundStyle(.secondary)
+                Text(now.headline).fixedSize(horizontal: false, vertical: true)
+                if let step = now.step { Text(step).fixedSize(horizontal: false, vertical: true) }
+                if let end = now.endsAt { Text("Ends \(end, style: .relative)").font(.callout).foregroundStyle(.secondary) }
             }
             Spacer()
             Button("Stop") { Task { await stop() } }.buttonStyle(.glass).controlSize(.small)
