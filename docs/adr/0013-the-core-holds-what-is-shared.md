@@ -35,7 +35,8 @@ device's adapters cannot all be Rust crates.
 3. **An adapter is a crate where it can be.** One written in Rust is its own crate (`adapter-mcp`), and a flavour is the crate that takes the
    core and its adapters (`pilot-server`). On Apple, adapters are Swift, implementing the core's traits through the bridge (`pilot-native`),
    which itself decides nothing.
-4. **What only Apple's devices share is one Swift package.** Code the Mac and the iPhone both need, and that needs Swift or Apple's frameworks,
+4. *(Replaced by [ADR 0014](0014-adapters-implement-the-core-through-an-sdk.md): an SDK per language, `sdk/swift` for Apple's.)*
+   **What only Apple's devices share is one Swift package.** Code the Mac and the iPhone both need, and that needs Swift or Apple's frameworks,
    is written once in a package both apps take; anything that needs neither goes down into the core.
 5. **Pushed, not polled.** An adapter is told of a change when it happens; it does not read the core over and over to find out.
 

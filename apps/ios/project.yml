@@ -25,13 +25,9 @@ targetTemplates:
     sources:
       - Shared
       - Generated/pilot_native.swift
-      - ../macos/Sources/Wire.swift
-      - ../macos/Sources/OnDevice.swift
-      - ../macos/Sources/EventAccess.swift
-      - ../macos/Sources/CalendarCapability.swift
-      - ../macos/Sources/RemindersCapability.swift
-      - ../macos/Sources/Records.swift
-      - ../macos/Sources/SecretKey.swift
+      # The Swift SDK and the adapters Apple's apps share (ADR 0014).
+      - ../../sdk/swift
+      - ../apple
 targets:
   Waypoint:
     type: application

@@ -24,7 +24,8 @@ targets:
   Waypoint:
     type: application
     platform: macOS
-    sources: [Sources, Assets.xcassets, Generated/pilot_native.swift]
+    # The Swift SDK and the adapters Apple's apps share (ADR 0014), beside this app's own.
+    sources: [Sources, ../../sdk/swift, ../apple, Assets.xcassets, Generated/pilot_native.swift]
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: org.nighthawklabs.waypoint
@@ -46,7 +47,7 @@ targets:
     type: bundle.unit-test
     platform: macOS
     # With the app's code compiled in, not run inside it: a menu bar app does not start the way a test host must.
-    sources: [Tests, { path: Sources, excludes: [WaypointApp.swift] }, Generated/pilot_native.swift]
+    sources: [Tests, { path: Sources, excludes: [WaypointApp.swift] }, ../../sdk/swift, ../apple, Generated/pilot_native.swift]
     settings: { base: { GENERATE_INFOPLIST_FILE: true } }
 schemes:
   Waypoint:

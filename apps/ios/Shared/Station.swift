@@ -7,8 +7,6 @@ enum Station {
     static let group = Bundle.main.object(forInfoDictionaryKey: "AppGroup") as? String ?? ""
     /// Where this build's accounts are (build.sh).
     static let hub = Bundle.main.object(forInfoDictionaryKey: "WaypointHub") as? String ?? ""
-    /// The app's own, in which the browser returns the person after signing in.
-    static let scheme = "org.nighthawklabs.waypoint"
     nonisolated(unsafe) static let choices = UserDefaults(suiteName: group)!
 
     /// The person's switch: whether agents can reach this phone at all.
@@ -81,10 +79,9 @@ enum Station {
     static func start(_ observer: any Observer) throws -> Pilot {
         let home = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: group)!
         let folder = home.appending(path: "Library/Application Support/Waypoint", directoryHint: .isDirectory)
-        let settings = Settings(
-            dataDir: folder.path(percentEncoded: false), secretKey: try SecretKey.load(), deviceId: name, kind: "iphone", towerUrl: hub,
-            signInRedirect: "\(scheme):/signed-in", wakeUrl: isOn ? wakeURL : nil, stopped: !isOn)
-        return try Pilot.start(settings: settings, offers: capabilities.map { isWidget ? AsTheAppSaw($0).offer(on: name) : $0.offer(on: name) }, observer: observer)
+        let offers = capabilities.map { isWidget ? AsTheAppSaw($0).offer(on: name) : $0.offer(on: name) }
+        return try Waypoint.start(in: folder, device: name, kind: "iphone", tower: hub, wakeUrl: isOn ? wakeURL : nil, stopped: !isOn,
+                                  offers: offers, observer: observer)
     }
 }
 
@@ -104,17 +101,3 @@ private final class AsTheAppSaw: Capability {
 
 /// The last time an agent used this phone, in words.
 struct LastUse: Codable, Equatable { let said: String; let at: Date }
-
-/// Hears of the link, of what is in use and of the sessions, from Pilot's threads.
-final class Listener: Observer {
-    private let link: @Sendable (LinkState) -> Void
-    private let used: @Sendable ([InUse]) -> Void
-    private let sessions: @Sendable (SessionSigns) -> Void
-    init(link: @escaping @Sendable (LinkState) -> Void, used: @escaping @Sendable ([InUse]) -> Void,
-         sessions: @escaping @Sendable (SessionSigns) -> Void = { _ in }) {
-        (self.link, self.used, self.sessions) = (link, used, sessions)
-    }
-    func linkChanged(state: LinkState) throws { link(state) }
-    func sessionsChanged(now: SessionSigns) throws { sessions(now) }
-    func inUse(calls: [InUse]) throws { used(calls) }
-}

@@ -88,8 +88,7 @@ final class Device {
         name = Self.ownName
         do {
             let folder = URL.applicationSupportDirectory.appending(path: "Waypoint", directoryHint: .isDirectory)
-            let settings = Settings(dataDir: folder.path(percentEncoded: false), secretKey: try SecretKey.load(), deviceId: name, kind: "mac", towerUrl: tower, signInRedirect: "\(Self.scheme):/signed-in", wakeUrl: nil, stopped: stopped)
-            pilot = try Pilot.start(settings: settings, offers: capabilities.map { $0.offer(on: name) }, observer: PilotObserver { [weak self] state in
+            pilot = try Waypoint.start(in: folder, device: name, kind: "mac", tower: tower, stopped: stopped, offers: capabilities.map { $0.offer(on: name) }, observer: Listener { [weak self] state in
                 Task { @MainActor in await self?.linkChanged(to: state) }
             } used: { [weak self] calls in
                 Task { @MainActor in self?.inUse = calls }
@@ -109,12 +108,10 @@ final class Device {
 
     /// Signs in through the person's browser. Closing it is an answer, not a problem.
     func signIn(in browser: WebAuthenticationSession) async throws {
-        guard let pilot, let url = URL(string: try await pilot.signIn()) else { throw failed("Waypoint is not running") }
-        do {
-            let returned = try await browser.authenticate(using: url, callback: .customScheme(Self.scheme), additionalHeaderFields: [:])
-            try await pilot.finishSignIn(returned: returned.absoluteString)
-            status = .connecting
-        } catch ASWebAuthenticationSessionError.canceledLogin {} catch is CancellationError {}
+        guard let pilot else { throw failed("Waypoint is not running") }
+        guard let returned = try await Waypoint.signIn(with: pilot, in: browser) else { return }
+        try await pilot.finishSignIn(returned: returned)
+        status = .connecting
     }
 
     func signOut() async throws {
@@ -137,8 +134,7 @@ final class Device {
 
     /// The person may change a permission in System Settings at any time.
     func refreshPermissions() {
-        let now = Set(capabilities.filter(\.allowed).map(\.name))
-        for changed in now.symmetricDifference(allowed) { pilot?.reopen(name: changed) }
+        let now = Waypoint.allowed(capabilities, since: allowed, on: pilot)
         allowed = now
     }
 }
@@ -216,7 +212,6 @@ extension Device {
     /// Where this build's accounts are (build.sh). None: everyone who uses it names a Tower of their own.
     nonisolated static let hub = (Bundle.main.object(forInfoDictionaryKey: "WaypointHub") as? String).flatMap { usable(tower: $0) ? $0 : nil }
     /// The app's own, in which the browser returns the person after signing in.
-    nonisolated static let scheme = "org.nighthawklabs.waypoint"
 
     /// Whether Pilot would dial it.
     nonisolated static func usable(tower: String) -> Bool {
@@ -226,16 +221,4 @@ extension Device {
 
     /// This Mac's own name, as Tower takes one.
     nonisolated static var ownName: String { deviceId(name: Host.current().localizedName ?? "") ?? "mac" }
-}
-
-private final class PilotObserver: Observer {
-    private let changed: @Sendable (LinkState) -> Void
-    private let used: @Sendable ([InUse]) -> Void
-    private let sessions: @Sendable (SessionSigns) -> Void
-    init(_ changed: @escaping @Sendable (LinkState) -> Void, used: @escaping @Sendable ([InUse]) -> Void, sessions: @escaping @Sendable (SessionSigns) -> Void) {
-        (self.changed, self.used, self.sessions) = (changed, used, sessions)
-    }
-    func linkChanged(state: LinkState) throws { changed(state) }
-    func inUse(calls: [InUse]) throws { used(calls) }
-    func sessionsChanged(now: SessionSigns) throws { sessions(now) }
 }
