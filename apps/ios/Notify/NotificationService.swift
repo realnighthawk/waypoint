@@ -22,11 +22,7 @@ final class NotificationService: UNNotificationServiceExtension, @unchecked Send
                 handler(content)
             }
         }
-        Task {
-            let said = await Answer.run()
-            if said.asks { await SessionAsk.register() }
-            self.show(said)
-        }
+        Task { self.show(await Answer.run()) }
     }
 
     override func serviceExtensionTimeWillExpire() { show("An agent asked for something, and it took too long.") }
@@ -50,63 +46,26 @@ struct Said: ExpressibleByStringInterpolation, Sendable {
 }
 
 private enum Answer {
-    /// iOS gives about 30 seconds.
-    static let atMost = Duration.seconds(24)
-    /// How long to stay for the call this was woken for, and after the last one for another.
-    static let forTheFirst = Duration.seconds(8), forAnother = Duration.seconds(3)
-
-    struct Now {
-        var link: LinkState?; var linkedAt: ContinuousClock.Instant?; var busy = false; var lastUse: ContinuousClock.Instant?
-        /// The asks waiting for the person, as Pilot tells them.
-        var asks: [SessionSign] = []
-    }
-
+    /// Serves what woke this phone, as Pilot does for any device that sleeps (ADR 0013), and says it in the notification.
     static func run() async -> Said {
-        let now = Mutex(Now()), clock = ContinuousClock(), began = clock.now
-        // A class, for the threads that Pilot calls from.
-        final class Box: Sendable { let now: Mutex<Now>; init(_ now: consuming sending Mutex<Now>) { self.now = now } }
-        let box = Box(now)
         let pilot: Pilot
-        do {
-            pilot = try Station.start(Listener { link in
-                box.now.withLock { $0.link = link; if link == .linked, $0.linkedAt == nil { $0.linkedAt = clock.now } }
-            } used: { calls in
-                box.now.withLock { $0.busy = !calls.isEmpty; $0.lastUse = clock.now }
-            } sessions: { told in
-                box.now.withLock { $0.asks = told.asks }
-            })
-        } catch { return "Waypoint could not start: \(error.localizedDescription)" }
-        let before = await calls(pilot).first?.id ?? 0
-        while clock.now - began < atMost {
-            try? await Task.sleep(for: .milliseconds(100))
-            let seen = box.now.withLock { $0 }
-            let signedOut = if case .waiting = seen.link { true } else { seen.link == .signedOut }
-            if signedOut { Station.isSignedIn = false; Station.redraw(); return "You’re signed out. Open Waypoint to sign in again." }
-            guard let linkedAt = seen.linkedAt, !seen.busy else { continue }
-            // Woken for a session the person must accept, not a call to answer here (ADR 0006): say so, and let the app run it.
-            if let ask = seen.asks.last { return Self.said(ask) }
-            if !Station.isOn, clock.now - linkedAt > .seconds(1) { return "Waypoint is off. Nothing was used." }
-            if clock.now - max(linkedAt, seen.lastUse ?? linkedAt) > (seen.lastUse == nil ? forTheFirst : forAnother) { break }
-        }
-        let new = await calls(pilot).filter { $0.id > before }
-        guard !new.isEmpty else {
-            if case .down(let reason) = box.now.withLock({ $0.link }) { return "An agent asked for something, but this phone couldn’t connect: \(reason)" }
-            return "An agent asked for something, but nothing was used."
-        }
-        var said: [String] = []
-        if let last = new.first {
-            Station.lastUse = LastUse(said: last.sentence, at: last.at)
+        do { pilot = try Station.start(Listener { _ in } used: { _ in }) } catch { return "Waypoint could not start: \(error.localizedDescription)" }
+        switch await pilot.serveWake() {
+        // Woken for a session the person must accept, not a call to answer here (ADR 0006): say so, and let the app run it.
+        case .asked(let ask):
+            await SessionAsk.register()
+            return Said(text: "\(ask.headline).", asks: true, tool: ask.mode == .follow ? "\(ask.connection)__\(ask.tool)" : nil, session: ask.id)
+        case .used(let said, let last):
+            Station.lastUse = LastUse(said: last, at: .now)
             Station.redraw()
+            return Said(text: said.joined(separator: "\n"))
+        case .nothingUsed: return "An agent asked for something, but nothing was used."
+        case .couldNotConnect(let reason): return "An agent asked for something, but this phone couldn’t connect: \(reason)"
+        case .signedOut:
+            Station.isSignedIn = false
+            Station.redraw()
+            return "You’re signed out. Open Waypoint to sign in again."
+        case .off: return "Waypoint is off. Nothing was used."
         }
-        for call in new.reversed() where !said.contains(call.sentence) { said.append(call.sentence) }
-        return Said(text: said.joined(separator: "\n"))
-    }
-
-    private static func calls(_ pilot: Pilot) async -> [CallRecord] { (try? await pilot.calls(limit: 20, before: nil)) ?? [] }
-
-    /// The ask it was woken for, the latest, as Pilot says it: the phone writes who asks, as ADR 0005 means, since the notification Apple
-    /// and the router sent named nothing.
-    private static func said(_ ask: SessionSign) -> Said {
-        Said(text: "\(ask.headline).", asks: true, tool: ask.mode == .follow ? "\(ask.connection)__\(ask.tool)" : nil, session: ask.id)
     }
 }

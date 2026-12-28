@@ -24,3 +24,4 @@ pub mod services;
 pub mod sessions;
 pub mod store;
 pub mod tools;
+pub mod wake;
