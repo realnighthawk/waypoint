@@ -32,7 +32,6 @@ targetTemplates:
       - ../macos/Sources/RemindersCapability.swift
       - ../macos/Sources/Records.swift
       - ../macos/Sources/SecretKey.swift
-      - ../macos/Sources/DeviceName.swift
 targets:
   Waypoint:
     type: application

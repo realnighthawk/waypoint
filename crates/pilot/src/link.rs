@@ -49,6 +49,18 @@ pub async fn trust_anew(state: &AppState) -> sqlx::Result<()> {
     Ok(())
 }
 
+/// A device's id to Tower, from the name a person gave it (ADR 0008): "Ana’s MacBook Air" is `anas-macbook-air`, "José's NAS" is
+/// `joses-nas`. The same on every device; none if nothing of the name can be used.
+pub fn device_id(name: &str) -> Option<String> {
+    use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
+    // Without accents, as a person would spell it in plain letters; an apostrophe joins its word.
+    let plain: String = name.nfkd().filter(|c| !is_combining_mark(*c) && *c != '\'' && *c != '\u{2019}').collect::<String>().to_lowercase();
+    let words: Vec<&str> = plain.split(|c: char| !c.is_ascii_alphanumeric()).filter(|word| !word.is_empty()).collect();
+    let joined: String = words.join("-").chars().take(40).collect();
+    let joined = joined.trim_matches('-').to_owned();
+    common::contract::check_connection_name(&joined).is_ok().then_some(joined)
+}
+
 /// Who this is to Tower.
 pub struct Device {
     pub id: String,
@@ -368,5 +380,29 @@ async fn talk(state: &AppState, frames: &mut Frames, sleeps: bool, Said { say, s
                 other => bail!("Tower sent {other:?} out of turn"),
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::device_id;
+
+    #[test]
+    fn a_name_makes_one_id_on_every_device() {
+        let cases = [
+            ("Ana’s MacBook Air", Some("anas-macbook-air")),
+            ("José's  Mac (2)", Some("joses-mac-2")),
+            ("Café NAS", Some("cafe-nas")),
+            ("raspberrypi\n", Some("raspberrypi")),
+            ("Ana\u{2019}s Box.local", Some("anas-box-local")),
+            ("ＭＡＣ", Some("mac")),
+            ("工作", None),
+            ("", None),
+            ("--", None),
+        ];
+        for (name, id) in cases {
+            assert_eq!(device_id(name).as_deref(), id, "{name:?}");
+        }
+        assert_eq!(device_id(&"a-".repeat(40)), Some(format!("{}a", "a-".repeat(19))), "at most 40");
     }
 }

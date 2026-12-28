@@ -23,7 +23,7 @@ enum Station {
     static var name: String { choices.string(forKey: "own-name") ?? "iphone" }
 
     @MainActor static func readName() {
-        choices.set(DeviceName.made(from: UIDevice.current.name) ?? "iphone", forKey: "own-name")
+        choices.set(deviceId(name: UIDevice.current.name) ?? "iphone", forKey: "own-name")
         choices.removeObject(forKey: "device") // the name the person once typed: no more
     }
     /// The capabilities the person allows, by name, as the app last saw them.

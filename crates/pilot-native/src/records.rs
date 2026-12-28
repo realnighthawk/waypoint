@@ -103,6 +103,12 @@ struct Items<T> {
     items: Vec<T>,
 }
 
+/// This device's id to Tower, from the name the person gave it; none if nothing of it can be used.
+#[uniffi::export]
+pub fn device_id(name: String) -> Option<String> {
+    pilot::link::device_id(&name)
+}
+
 /// An agent's name for the person, from the id Tower verified.
 #[uniffi::export]
 pub fn agent_name(id: String) -> String {

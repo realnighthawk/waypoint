@@ -93,7 +93,7 @@ impl Config {
             .find_map(|f| std::fs::read_to_string(f).ok())
             .or_else(|| std::env::var("HOSTNAME").ok())
             .context("no hostname to name this device by: set PILOT_DEVICE_ID")?;
-        device_name(&host).with_context(|| format!("the hostname {:?} makes no device name: set PILOT_DEVICE_ID", host.trim()))
+        pilot::link::device_id(&host).with_context(|| format!("the hostname {:?} makes no device name: set PILOT_DEVICE_ID", host.trim()))
     }
 
     /// Whether this device signs in to Tower (`PILOT_SIGN_IN`).
@@ -150,26 +150,9 @@ impl Config {
     }
 }
 
-/// A device name from the name a person gave their machine, as the apps make one: `Ana's NAS` is `anas-nas`. None if nothing of it can be used.
-pub fn device_name(name: &str) -> Option<String> {
-    let plain: String = name.trim().chars().filter(|c| *c != '\'' && *c != '\u{2019}').collect::<String>().to_lowercase();
-    let words: Vec<&str> = plain.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).collect();
-    let joined: String = words.join("-").chars().take(40).collect();
-    let joined = joined.trim_matches('-').to_owned();
-    (!joined.is_empty() && common::contract::check_connection_name(&joined).is_ok()).then_some(joined)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_hostname_makes_a_device_name_as_the_apps_make_one() {
-        assert_eq!(device_name("raspberrypi\n").as_deref(), Some("raspberrypi"));
-        assert_eq!(device_name("NAS 2").as_deref(), Some("nas-2"));
-        assert_eq!(device_name("Ana\u{2019}s Box.local").as_deref(), Some("anas-box-local"));
-        assert_eq!(device_name("--"), None);
-    }
 
     #[test]
     #[allow(clippy::result_large_err)] // figment::Error, Jail's own error type
