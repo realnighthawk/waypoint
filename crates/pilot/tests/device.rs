@@ -674,7 +674,7 @@ async fn tower_keeps_its_sessions_and_a_tower_that_restarts_holds_them() {
     // A Tower that starts on the same database holds it, and offers the ask to the device again.
     let again = Tower::new(tower.db.clone(), key::load(&tower.db).await.unwrap());
     again.remember().await.unwrap();
-    assert_eq!(again.devices.open_on("pi").as_deref(), Some(id.as_str()), "held after a restart");
+    assert!(again.devices.holds("pi", &id), "held after a restart");
 
     // Accepted, then stopped: kept as the device said, with nothing of what it said in between.
     pilot.until("/api/sessions", |v| v["ask"]["tool"] == "broker__headers").await;
@@ -696,7 +696,7 @@ async fn tower_keeps_its_sessions_and_a_tower_that_restarts_holds_them() {
         .unwrap();
     let later = Tower::new(tower.db.clone(), key::load(&tower.db).await.unwrap());
     later.remember().await.unwrap();
-    assert_eq!(later.devices.open_on("pi"), None);
+    assert_eq!(later.devices.holder("old"), None, "not held");
     let ended: Option<String> = sqlx::query_scalar("SELECT ended FROM sessions WHERE id = 'old'").fetch_one(&tower.db).await.unwrap();
     assert_eq!(ended.as_deref(), Some(tower_hub::kept::RAN_OUT));
 
@@ -716,13 +716,18 @@ async fn tower_keeps_its_sessions_and_a_tower_that_restarts_holds_them() {
     let heard = later.devices.followed("stale", "user_7", 0, Duration::from_millis(50)).await;
     assert_eq!(heard, tower_hub::devices::Heard::Ended { why: tower_hub::kept::RAN_OUT.into(), text: String::new() });
 
-    // One at a time on a device: asking another ends the record of the one it takes the place of.
-    let first = agent.call("follow", Some(args(json!({ "tool": "pi__headers", "seconds": 30 })))).await.unwrap();
-    let first = first.content[0].as_text().unwrap().text.split("(session ").nth(1).and_then(|r| r.split(')').next()).unwrap().to_owned();
-    agent.call("follow", Some(args(json!({ "tool": "pi__headers", "seconds": 30 })))).await.unwrap();
-    let replaced: Option<String> =
-        sqlx::query_scalar("SELECT ended FROM sessions WHERE id = $1").bind(&first).fetch_one(&tower.db).await.unwrap();
-    assert_eq!(replaced.as_deref(), Some(tower_hub::devices::REPLACED));
+    // Many on a device at once (ADR 0011): asking another ends none.
+    let session = |answer: rmcp::model::CallToolResult| {
+        answer.content[0].as_text().unwrap().text.split("(session ").nth(1).and_then(|r| r.split(')').next()).unwrap().to_owned()
+    };
+    let first = session(agent.call("follow", Some(args(json!({ "tool": "pi__headers", "seconds": 30 })))).await.unwrap());
+    let second = session(agent.call("follow", Some(args(json!({ "tool": "pi__headers", "seconds": 30 })))).await.unwrap());
+    for id in [&first, &second] {
+        let ended: Option<String> =
+            sqlx::query_scalar("SELECT ended FROM sessions WHERE id = $1").bind(id).fetch_one(&tower.db).await.unwrap();
+        assert_eq!(ended, None, "{id} runs");
+        assert!(tower.devices.holds("pi", id));
+    }
 }
 
 /// The tools an agent sees are made once for each change of them, and are made anew as soon as they change.

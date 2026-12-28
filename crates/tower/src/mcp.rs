@@ -345,7 +345,7 @@ impl ServerHandler for Hub {
 }
 
 /// `follow`: starting it asks the person on the device that serves the tool to accept it; waiting gives its next word inside the same session
-/// (ADR 0006). One session at a time per device; asking another ends this one, and the person is told on the device.
+/// (ADR 0006). A device runs any number at once, each accepted on its own (ADR 0011).
 impl Hub {
     async fn follow(
         &self,
@@ -424,7 +424,7 @@ impl Hub {
     }
 
     /// `progress`: starting it asks the person on a device to accept the agent's progress; sending gives a step to the device to show them
-    /// (ADR 0006). One session at a time per device; asking another ends this one, and the person is told on the device.
+    /// (ADR 0006). A device runs any number at once, each accepted on its own (ADR 0011).
     async fn progress(
         &self,
         arguments: Option<rmcp::model::JsonObject>,
@@ -499,15 +499,10 @@ impl Hub {
 }
 
 impl Hub {
-    /// Keeps a session about to be asked for (ADR 0007 decision 6), and the end of the one it takes the place of on its device. A record
-    /// that cannot be written is logged: the session runs all the same, as it would have before Tower kept them.
+    /// Keeps a session about to be asked for (ADR 0007 decision 6). A record that cannot be written is logged: the session runs all the same,
+    /// as it would have before Tower kept them.
     async fn keep(&self, asked: crate::kept::Asked<'_>) {
         let db = &self.tower.db;
-        if let Some(earlier) = self.tower.devices.open_on(asked.device)
-            && let Err(e) = crate::kept::ended(db, &earlier, crate::devices::REPLACED).await
-        {
-            tracing::error!(session = earlier, error = %e, "keeping a session's end");
-        }
         let id = asked.id.to_owned();
         if let Err(e) = crate::kept::asked(db, asked).await {
             tracing::error!(session = id, error = %e, "keeping a session");

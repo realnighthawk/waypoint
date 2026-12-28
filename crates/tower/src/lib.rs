@@ -46,12 +46,17 @@ pub struct Tower {
     pub waiting: Arc<waiting::Waiting>,
 }
 
+/// How long Tower holds a session that ended, for an agent that waits on it to hear how: its record keeps it after.
+const ENDED_KEPT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
 impl Tower {
     /// Ends the sessions whose time ran out and whose device did not say so, as `kept::ran_out` finds them. Run now and then.
     pub async fn end_ran_out(&self) -> sqlx::Result<()> {
         for id in kept::ran_out(&self.db).await? {
             self.devices.end(&id, kept::RAN_OUT);
         }
+        // And lets go of those that ended a while ago (ADR 0011): an agent that waits on one has long heard how it ended.
+        self.devices.prune(ENDED_KEPT);
         Ok(())
     }
 

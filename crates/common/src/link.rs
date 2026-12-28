@@ -132,7 +132,7 @@ pub struct FollowRequest {
     pub agent: Option<String>,
 }
 
-/// What a device follows now, for Tower to tell the person. One at a time.
+/// What a device follows now, for Tower to tell the person: one of any number it runs at once (ADR 0011).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Following {
     pub id: String,
@@ -224,9 +224,8 @@ pub enum Down {
     Committed { batch: u64 },
     /// Tower has taken the device's `Up::SignedOut`: it may forget its sign-in and let go of the link.
     SignedOut,
-    /// Follow something for a bounded time (ADR 0006). A session is one at a time: another asked of the same device ends this one first, and
-    /// the person is told on the device. The device holds the ask until the person accepts it there, then answers with `Up::Follow`,
-    /// `started` first; a declined or unanswered ask ends instead.
+    /// Follow something for a bounded time (ADR 0006), beside any other session the device runs (ADR 0011). The device holds the ask until the
+    /// person accepts it there, then answers with `Up::Follow`, `started` first; a declined or unanswered ask ends instead.
     Follow { id: String, request: FollowRequest },
     /// Report progress on something an agent is doing, for a bounded time (ADR 0006). Like `Follow`, the device holds the ask until the person
     /// accepts it there; then the agent's steps arrive as `Words` and the device shows them. A declined or unanswered ask ends instead.

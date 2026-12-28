@@ -35,20 +35,24 @@ pub struct Devices {
     tools: broadcast::Sender<()>,
     /// How many times the tools agents see may have changed, so a list made before the last change is known to be old.
     generation: AtomicU64,
-    /// What each device is following or reporting progress on now, and what it has last said of it (ADR 0006).
+    /// The sessions devices are following or reporting progress on, by the session's id, and what each has last said (ADR 0006). A device runs
+    /// any number at once (ADR 0011); one that ended is kept a while for whoever waits on it to hear how (`prune`).
     sessions: Mutex<HashMap<String, Session>>,
     http: reqwest::Client,
 }
 
 /// How a session ends when its agent says it is done with it.
 pub const AGENT_DONE: &str = "the agent is done";
-/// How a session ends when another is asked for on its device: one at a time.
-pub const REPLACED: &str = "another session on the device took its place";
-
-/// A session a device is following or reporting progress on for someone. One at a time per device.
+/// A session a device is following or reporting progress on for someone, among any others it runs (ADR 0011).
 #[derive(Clone)]
 struct Session {
     id: String,
+    /// The device it runs on.
+    device: String,
+    /// When it was opened, in the order sessions were: its device's link is told what each has to say in that order.
+    opened: u64,
+    /// When it ended, to be let go of a while after (`prune`).
+    ended_at: Option<Instant>,
     /// Who asked for it, so only they may wait on it or send to it.
     owner: String,
     /// The ask to hold, until the person answers it. Kept apart from the steps because a link that does not last —
@@ -68,8 +72,22 @@ struct Session {
 }
 
 impl Session {
-    fn new(id: String, owner: String, ask: Option<Down>) -> Self {
-        Self { id, owner, ask, ask_sent: false, pending: VecDeque::new(), said: Updates::default(), carrier: None, last_step: None }
+    fn new(id: String, device: String, owner: String, ask: Option<Down>) -> Self {
+        static OPENED: AtomicU64 = AtomicU64::new(0);
+        let opened = OPENED.fetch_add(1, Ordering::Relaxed);
+        Self {
+            id,
+            device,
+            opened,
+            ended_at: None,
+            owner,
+            ask,
+            ask_sent: false,
+            pending: VecDeque::new(),
+            said: Updates::default(),
+            carrier: None,
+            last_step: None,
+        }
     }
 
     /// It ended, and why, unless it had: its first end is the one, as a device says its end again on each link, and the agent or the time
@@ -79,6 +97,7 @@ impl Session {
             return false;
         }
         self.said.ended = Some(why);
+        self.ended_at = Some(Instant::now());
         if let Some(carrier) = self.carrier.take() {
             carrier.end();
         }
@@ -357,15 +376,15 @@ impl Devices {
         format!("{nanos:x}-{}", NEXT.fetch_add(1, Ordering::Relaxed))
     }
 
-    /// The session open on a device now, if one is: asking for another ends it.
-    pub fn open_on(&self, device: &str) -> Option<String> {
-        self.sessions.lock().unwrap().get(device).filter(|s| s.said.ended.is_none()).map(|s| s.id.clone())
+    /// Lets go of the sessions that ended more than `after` ago: whoever waited on one has heard how it ended, and Tower's record keeps it.
+    pub fn prune(&self, after: Duration) {
+        self.sessions.lock().unwrap().retain(|_, s| s.ended_at.is_none_or(|at| at.elapsed() < after));
     }
 
     /// Ends a session its device did not say ended, as Tower's record has it ended: its ask goes, and whoever waits on it hears why.
     pub fn end(&self, id: &str, why: &str) {
         let mut held = self.sessions.lock().unwrap();
-        let Some(session) = held.values_mut().find(|s| s.id == id) else { return };
+        let Some(session) = held.get_mut(id) else { return };
         session.finish(why.to_owned());
         session.ask = None;
         drop(held);
@@ -374,9 +393,9 @@ impl Devices {
 
     /// Holds a session again as Tower kept it, when Tower starts: its ask, if not answered, is offered to the device's next link.
     pub fn restore(&self, open: crate::kept::Open) {
-        let mut session = Session::new(open.id, open.owner, open.ask);
+        let mut session = Session::new(open.id, open.device, open.owner, open.ask);
         session.carrier = open.carry.and_then(|carry| crate::carry::Carrier::start(self.http.clone(), session.id.clone(), &carry));
-        self.sessions.lock().unwrap().insert(open.device, session);
+        self.sessions.lock().unwrap().insert(session.id.clone(), session);
     }
 
     /// Opens one session with its ask, whose id is the session's (`new_id`): held before the link is woken, so an ask made while it links is
@@ -386,19 +405,12 @@ impl Devices {
             Down::Follow { id, .. } | Down::Progress { id, .. } => id.clone(),
             other => unreachable!("not an ask: {other:?}"),
         };
-        // One at a time: the one it takes the place of ends, for whatever showed it too.
-        if let Some(mut earlier) =
-            self.sessions.lock().unwrap().insert(device.to_owned(), Session::new(id.clone(), owner.to_owned(), Some(ask)))
-        {
-            earlier.finish(REPLACED.to_owned());
-        }
+        // Beside whatever else runs on the device: no session ends another (ADR 0011).
+        self.sessions.lock().unwrap().insert(id.clone(), Session::new(id.clone(), device.to_owned(), owner.to_owned(), Some(ask)));
         self.stir(); // its link has something to say
         // Waking a sleeping device is the same as for any request; the ask itself waits on its link's own stream (`take`).
         if let Err(e) = self.reach(device).await {
-            let mut held = self.sessions.lock().unwrap();
-            if held.get(device).is_some_and(|s| s.id == id) {
-                held.remove(device);
-            }
+            self.sessions.lock().unwrap().remove(&id);
             return Err(e);
         }
         Ok(())
@@ -407,7 +419,7 @@ impl Devices {
     /// Sends one step of a progress session to its device, for the person to read (ADR 0006). `text` null says the agent is done with it.
     pub fn word(&self, id: &str, owner: &str, text: Option<String>) -> Word {
         let mut held = self.sessions.lock().unwrap();
-        let Some(session) = held.values_mut().find(|s| s.id == id) else {
+        let Some(session) = held.get_mut(id) else {
             return Word::Gone;
         };
         if session.owner != owner {
@@ -454,7 +466,7 @@ impl Devices {
         loop {
             let heard = {
                 let held = self.sessions.lock().unwrap();
-                match held.values().find(|s| s.id == id && s.owner == owner) {
+                match held.get(id).filter(|s| s.owner == owner) {
                     Some(session) => seen(session),
                     None => Some(Heard::Gone),
                 }
@@ -485,32 +497,33 @@ impl Devices {
 
     /// Whether a device's link has something yet to be told: a step, or an ask not yet sent to the link connected now.
     fn waiting(&self, device: &str) -> bool {
-        self.sessions.lock().unwrap().get(device).is_some_and(|s| !s.pending.is_empty() || (s.ask.is_some() && !s.ask_sent))
+        self.sessions.lock().unwrap().values().any(|s| s.device == device && (!s.pending.is_empty() || (s.ask.is_some() && !s.ask_sent)))
     }
 
     /// A link has connected: offer it the ask again if it stands. It may not be the link the ask was first sent to, and one
     /// that does not last must not have consumed it; the ask stands until the person answers it.
     pub fn reoffer(&self, device: &str) {
-        if let Some(session) = self.sessions.lock().unwrap().get_mut(device) {
+        for session in self.sessions.lock().unwrap().values_mut().filter(|s| s.device == device) {
             session.ask_sent = false;
         }
     }
 
-    /// What a device's link should say next, if anything: the ask, if it has not been sent to this link, else the next step.
-    /// Called by that link, on its own stream.
+    /// What a device's link should say next, if anything: of its sessions, in the order they were opened, an ask not yet sent to this link,
+    /// else a session's next step. Each session's steps go in order. Called by that link, on its own stream.
     pub fn take(&self, device: &str) -> Option<Down> {
         let mut held = self.sessions.lock().unwrap();
-        let session = held.get_mut(device)?;
-        if session.ask.as_ref().is_some_and(|_| !session.ask_sent) {
+        let mut mine: Vec<&mut Session> = held.values_mut().filter(|s| s.device == device).collect();
+        mine.sort_by_key(|s| s.opened);
+        if let Some(session) = mine.iter_mut().find(|s| s.ask.is_some() && !s.ask_sent) {
             session.ask_sent = true;
             return session.ask.clone();
         }
-        session.pending.pop_front()
+        mine.into_iter().find_map(|s| s.pending.pop_front())
     }
 
     /// What a session has said since it began, whether it runs or ended lately.
     pub fn updates(&self, id: &str) -> Option<Updates> {
-        self.sessions.lock().unwrap().values().find(|s| s.id == id).map(|s| s.said.clone())
+        self.sessions.lock().unwrap().get(id).map(|s| s.said.clone())
     }
 
     /// How a session stands now, for an agent that waits on it.
@@ -524,19 +537,19 @@ impl Devices {
 
     /// Whether a session is the one on that device, open or ended lately: only its device may say what became of it.
     pub fn holds(&self, device: &str, id: &str) -> bool {
-        self.sessions.lock().unwrap().get(device).is_some_and(|s| s.id == id)
+        self.sessions.lock().unwrap().get(id).is_some_and(|s| s.device == device)
     }
 
     /// The device a session is on, if Tower holds it.
     pub fn holder(&self, id: &str) -> Option<String> {
-        self.sessions.lock().unwrap().iter().find(|(_, s)| s.id == id).map(|(device, _)| device.clone())
+        self.sessions.lock().unwrap().get(id).map(|s| s.device.clone())
     }
 
     /// Takes how a device says to reach the person with a session's steps while it sleeps (ADR 0007 decision 2): from now its steps are
     /// posted there too, sealed, the latest one first. Only for a session open on that device; one that has ended has nothing to carry.
     pub fn carry(&self, device: &str, id: &str, carry: &crate::kept::Carry) {
         let mut held = self.sessions.lock().unwrap();
-        let Some(session) = held.get_mut(device).filter(|s| s.id == id && s.said.ended.is_none()) else { return };
+        let Some(session) = held.get_mut(id).filter(|s| s.device == device && s.said.ended.is_none()) else { return };
         let Some(carrier) = crate::carry::Carrier::start(self.http.clone(), id.to_owned(), carry) else {
             tracing::warn!(device, session = id, "a session's key that is not one: its steps are not carried");
             return;
@@ -550,7 +563,7 @@ impl Devices {
     /// Takes what a device says of a session: its number and word, or why it ended. Whether the word is new is for the caller to see.
     pub fn say(&self, id: &str, state: FollowState, seq: u64, text: Option<String>) {
         let mut held = self.sessions.lock().unwrap();
-        let Some(session) = held.values_mut().find(|s| s.id == id) else { return };
+        let Some(session) = held.get_mut(id) else { return };
         match state {
             FollowState::Started => {
                 session.said.seq = seq;
@@ -699,10 +712,23 @@ mod tests {
             Heard::Ended { why: "stopped".into(), text: "the page changed".into() }
         );
 
-        // Asking another of the same device replaces this one.
-        let other = devices.begin("pi", "alice", request).await.expect("asked again");
-        assert_ne!(other, id);
+        // Another of the same device is beside it, and the asks are told in the order they were made (ADR 0011).
+        let other = devices.begin("pi", "alice", request.clone()).await.expect("asked again");
+        let third = devices.begin("pi", "alice", request).await.expect("and again");
+        assert!(devices.updates(&id).is_some_and(|said| said.ended.is_some()), "the ended one is still heard of");
+        let order: Vec<String> = std::iter::from_fn(|| devices.take("pi"))
+            .map(|frame| match frame {
+                Down::Follow { id, .. } => id,
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(order, [other.clone(), third.clone()]);
+        assert_eq!(devices.updates(&other).and_then(|said| said.ended), None, "neither ends the other");
+
+        // Ended a while ago, a session is let go of; one running is not.
+        devices.prune(Duration::ZERO);
         assert!(devices.updates(&id).is_none());
+        assert!(devices.updates(&other).is_some());
     }
 
     #[tokio::test]
