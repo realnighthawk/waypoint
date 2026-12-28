@@ -72,6 +72,19 @@ enum AppleMedia {
 
     /// What was said in a recording, in words, by this device's own speech recognition.
     static func transcribe(_ file: URL) async throws -> String {
+        let transcriber = try await transcriber()
+        async let said = transcriber.results.reduce("") { words, result in words + String(result.text.characters) }
+        let analyzer = SpeechAnalyzer(modules: [transcriber])
+        if let last = try await analyzer.analyzeSequence(from: try AVAudioFile(forReading: file)) {
+            try await analyzer.finalizeAndFinish(through: last)
+        } else {
+            await analyzer.cancelAndFinishNow()
+        }
+        return try await said.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// This device's speech recognition for its language, its model installed.
+    static func transcriber() async throws -> SpeechTranscriber {
         guard SpeechTranscriber.isAvailable, let locale = await SpeechTranscriber.supportedLocale(equivalentTo: Locale.current) else {
             throw failed("this device cannot turn speech into words in its language")
         }
@@ -82,14 +95,37 @@ enum AppleMedia {
             if let request = try await AssetInventory.assetInstallationRequest(supporting: [transcriber]) { try await request.downloadAndInstall() }
         default: throw failed("this device is getting its speech recognition for \(locale.identifier); try again in a while")
         }
-        async let said = transcriber.results.reduce("") { words, result in words + String(result.text.characters) }
-        let analyzer = SpeechAnalyzer(modules: [transcriber])
-        if let last = try await analyzer.analyzeSequence(from: try AVAudioFile(forReading: file)) {
-            try await analyzer.finalizeAndFinish(through: last)
-        } else {
-            await analyzer.cancelAndFinishNow()
+        return transcriber
+    }
+
+    /// Listens to the microphone until nobody follows, saying the words of each phrase as it ends (ADR 0012 decision 6).
+    static func listenToMicrophone(_ phrases: Changes) {
+        Task {
+            do {
+                guard await AVCaptureDevice.requestAccess(for: .audio) else {
+                    throw failed("Waypoint may not use the microphone; allow it in Settings, Privacy & Security, Microphone")
+                }
+                #if os(iOS)
+                let session = AVAudioSession.sharedInstance()
+                try session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .allowBluetoothHFP])
+                try session.setActive(true)
+                #endif
+                let engine = AVAudioEngine()
+                let held = Held(engine)
+                let listening = try await Listening.start(phrases) {
+                    held.value.stop()
+                    held.value.inputNode.removeTap(onBus: 0)
+                    #if os(iOS)
+                    try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+                    #endif
+                }
+                let input = engine.inputNode
+                input.installTap(onBus: 0, bufferSize: 4096, format: input.outputFormat(forBus: 0)) { buffer, _ in listening.feed(buffer) }
+                try engine.start()
+            } catch {
+                _ = phrases.failed(reason: (error as? CapabilityError)?.localizedDescription ?? error.localizedDescription)
+            }
         }
-        return try await said.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     /// A recording's settings.
@@ -162,4 +198,83 @@ private final class Photo: NSObject, AVCapturePhotoCaptureDelegate, @unchecked S
     nonisolated func speechSynthesizer(_: AVSpeechSynthesizer, didFinish _: AVSpeechUtterance) { Task { @MainActor in self.finished() } }
     nonisolated func speechSynthesizer(_: AVSpeechSynthesizer, didCancel _: AVSpeechUtterance) { Task { @MainActor in self.finished() } }
     private func finished() { if !done.isEmpty { done.removeFirst().resume() } }
+}
+
+/// Something used from one thread at a time, only ever stopped from another once it is done: an audio engine, a capture stream.
+final class Held<Value>: @unchecked Sendable {
+    let value: Value
+    init(_ value: Value) { self.value = value }
+}
+
+/// Speech heard as it comes, given to this device's speech recognition, each phrase's words said as it ends, until nobody follows.
+final class Listening: @unchecked Sendable {
+    /// How many listen now: a device keeps running for them.
+    nonisolated(unsafe) static var now = 0
+    private let input: AsyncStream<AnalyzerInput>.Continuation
+    private let format: AVAudioFormat
+    private let phrases: Changes
+    private let stopping: @Sendable () -> Void
+    private let lock = NSLock()
+    private var converter: AVAudioConverter?
+    private var stopped = false
+
+    private init(input: AsyncStream<AnalyzerInput>.Continuation, format: AVAudioFormat, phrases: Changes, stopping: @escaping @Sendable () -> Void) {
+        (self.input, self.format, self.phrases, self.stopping) = (input, format, phrases, stopping)
+    }
+
+    /// Begins. `stopping` lets go of what feeds it, once nobody follows or it cannot go on.
+    static func start(_ phrases: Changes, stopping: @escaping @Sendable () -> Void) async throws -> Listening {
+        let transcriber = try await AppleMedia.transcriber()
+        let analyzer = SpeechAnalyzer(modules: [transcriber])
+        guard let format = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [transcriber]) else { throw failed("speech recognition takes no audio here") }
+        let (stream, input) = AsyncStream<AnalyzerInput>.makeStream()
+        let listening = Listening(input: input, format: format, phrases: phrases, stopping: stopping)
+        try await analyzer.start(inputSequence: stream)
+        Task {
+            do {
+                for try await result in transcriber.results {
+                    let words = String(result.text.characters).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !words.isEmpty, !phrases.said(answer: words) { break }
+                }
+            } catch { _ = phrases.failed(reason: error.localizedDescription) }
+            listening.stop()
+            await analyzer.cancelAndFinishNow()
+        }
+        Self.lock.withLock { now += 1 }
+        return listening
+    }
+
+    private static let lock = NSLock()
+
+    /// Some sound, as it comes: given on, unless nobody follows any more.
+    func feed(_ buffer: AVAudioPCMBuffer) {
+        guard phrases.followed() else { return stop() }
+        lock.withLock {
+            guard !stopped else { return }
+            if converter?.inputFormat != buffer.format { converter = AVAudioConverter(from: buffer.format, to: format) }
+            guard let converter else { return }
+            let capacity = AVAudioFrameCount((Double(buffer.frameLength) * format.sampleRate / buffer.format.sampleRate).rounded(.up)) + 16
+            guard let out = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: capacity) else { return }
+            var given = false
+            var problem: NSError?
+            converter.convert(to: out, error: &problem) { _, status in
+                if given { status.pointee = .noDataNow; return nil }
+                given = true
+                status.pointee = .haveData
+                return buffer
+            }
+            if problem == nil, out.frameLength > 0 { input.yield(AnalyzerInput(buffer: out)) }
+        }
+    }
+
+    func stop() {
+        let first = lock.withLock { () -> Bool in
+            defer { stopped = true }
+            return !stopped
+        }
+        guard first else { return }
+        input.finish()
+        stopping()
+        Self.lock.withLock { Self.now -= 1 }
+    }
 }

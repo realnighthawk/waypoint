@@ -83,7 +83,7 @@ final class Phone {
     /// session is running, which background location keeps alive and whose link must stay for it to say what it follows (ADR 0006).
     func sleep() {
         // Kept for the session; let go of once it ends (`told`), or the extension a call wakes waits on this one's database.
-        if LocationTracking.shared.running || answering { return sleepsWhenDone = true }
+        if LocationTracking.shared.running || Listening.now > 0 || answering { return sleepsWhenDone = true }
         // An agent's progress showing: kept for it too. Nothing keeps the app running for it as location does, so it has the time iOS
         // gives an app finishing something, which a glance at the Home Screen or the Dynamic Island stays within.
         if sessions.running.contains(where: { $0.mode == .progress }) {

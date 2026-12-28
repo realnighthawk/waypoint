@@ -80,6 +80,17 @@ final class PhoneInterface: Permitted, InterfaceAdapter, @unchecked Sendable {
         await Self.showing(what)
     }
 
+    /// The microphone, followed: begun while Waypoint is open, it goes on with the phone locked, as an app recording may.
+    func listen(source: Endpoint, app: InterfaceApp?, phrases: Changes) throws {
+        Task {
+            guard await Self.onScreen() else {
+                _ = phrases.failed(reason: "this iPhone lets Waypoint begin listening only while Waypoint is open on its screen; ask the person to open it")
+                return
+            }
+            AppleMedia.listenToMicrophone(phrases)
+        }
+    }
+
     /// Nothing of an app's on an iPhone.
     func read(app: InterfaceApp, menu: String?, find: String?) async throws -> AppControls { throw failed("an iPhone lets no app use another's controls") }
     func press(control: String) async throws -> AppControls { throw failed("an iPhone lets no app use another's controls") }

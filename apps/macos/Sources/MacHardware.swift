@@ -98,6 +98,34 @@ enum MacHardware {
         return Heard(recording: recording == nil ? nil : try Data(contentsOf: file), words: said)
     }
 
+    /// Listens until nobody follows, saying the words of each phrase as it ends: to the microphone, or to what an app or the whole Mac plays.
+    static func listen(_ source: Endpoint, app: InterfaceApp?, phrases: Changes) {
+        guard source.kind != .microphone else { return AppleMedia.listenToMicrophone(phrases) }
+        Task {
+            do {
+                let content = try await shareable()
+                guard let display = content.displays.first(where: { $0.displayID == CGMainDisplayID() }) ?? content.displays.first else { throw failed("this Mac shows no display") }
+                let filter: SCContentFilter
+                if source.kind == .appSound {
+                    guard let app, let playing = content.applications.first(where: { $0.bundleIdentifier == app.id }) else { throw failed("\(app?.name ?? "that app") is not open") }
+                    filter = SCContentFilter(display: display, including: [playing], exceptingWindows: [])
+                } else {
+                    filter = SCContentFilter(display: display, excludingApplications: [], exceptingWindows: [])
+                }
+                let feeding = Feeding()
+                let stream = SCStream(filter: filter, configuration: Sound.configuration(), delegate: nil)
+                // ScreenCaptureKit holds its outputs weakly: the feeding lives as long as the stream, until the listening stops.
+                let held = Held((stream, feeding))
+                let listening = try await Listening.start(phrases) { Task { try? await held.value.0.stopCapture() } }
+                feeding.listening = listening
+                try stream.addStreamOutput(feeding, type: .audio, sampleHandlerQueue: .global(qos: .userInitiated))
+                try await stream.startCapture()
+            } catch {
+                _ = phrases.failed(reason: (error as? CapabilityError)?.localizedDescription ?? error.localizedDescription)
+            }
+        }
+    }
+
     // MARK: Speaking and showing
 
     @MainActor static func speak(_ what: Saying) async throws { try await AppleMedia.speak(what) }
@@ -114,17 +142,21 @@ private final class Sound: NSObject, SCStreamOutput, @unchecked Sendable {
 
     private init(url: URL, format: RecordingFormat) { (self.url, self.format) = (url, format) }
 
-    static func record(_ filter: SCContentFilter, to url: URL, seconds: Double, format: RecordingFormat) async throws {
+    /// Sound only: the picture is not wanted, so as little of it as there can be.
+    static func configuration() -> SCStreamConfiguration {
         let configuration = SCStreamConfiguration()
         configuration.capturesAudio = true
         configuration.excludesCurrentProcessAudio = true
         configuration.sampleRate = 48000
         configuration.channelCount = 2
-        // The picture is not wanted: as little of it as there can be.
         (configuration.width, configuration.height) = (2, 2)
         configuration.minimumFrameInterval = CMTime(value: 1, timescale: 1)
+        return configuration
+    }
+
+    static func record(_ filter: SCContentFilter, to url: URL, seconds: Double, format: RecordingFormat) async throws {
         let sound = Sound(url: url, format: format)
-        let stream = SCStream(filter: filter, configuration: configuration, delegate: nil)
+        let stream = SCStream(filter: filter, configuration: configuration(), delegate: nil)
         try stream.addStreamOutput(sound, type: .audio, sampleHandlerQueue: .global(qos: .userInitiated))
         try await stream.startCapture()
         try? await Task.sleep(for: .seconds(seconds))
@@ -137,15 +169,12 @@ private final class Sound: NSObject, SCStreamOutput, @unchecked Sendable {
     }
 
     func stream(_: SCStream, didOutputSampleBuffer sample: CMSampleBuffer, of type: SCStreamOutputType) {
-        guard type == .audio, let description = sample.formatDescription?.audioStreamBasicDescription,
-              let format = AVAudioFormat(standardFormatWithSampleRate: description.mSampleRate, channels: description.mChannelsPerFrame) else { return }
+        guard type == .audio else { return }
         lock.withLock {
             guard problem == nil else { return }
             do {
-                let frames = AVAudioFrameCount(sample.numSamples)
-                guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames) else { return }
-                buffer.frameLength = frames
-                try sample.copyPCMData(fromRange: 0..<sample.numSamples, into: buffer.mutableAudioBufferList)
+                guard let buffer = try Self.buffer(of: sample) else { return }
+                let format = buffer.format
                 if file == nil {
                     file = try AVAudioFile(forWriting: url, settings: AppleMedia.settings(self.format, rate: format.sampleRate, channels: Int(format.channelCount)),
                                            commonFormat: .pcmFormatFloat32, interleaved: false)
@@ -153,6 +182,27 @@ private final class Sound: NSObject, SCStreamOutput, @unchecked Sendable {
                 try file?.write(from: buffer)
             } catch { problem = error }
         }
+    }
+
+    /// What ScreenCaptureKit heard, as a buffer of samples.
+    static func buffer(of sample: CMSampleBuffer) throws -> AVAudioPCMBuffer? {
+        guard let description = sample.formatDescription?.audioStreamBasicDescription,
+              let format = AVAudioFormat(standardFormatWithSampleRate: description.mSampleRate, channels: description.mChannelsPerFrame) else { return nil }
+        let frames = AVAudioFrameCount(sample.numSamples)
+        guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames) else { return nil }
+        buffer.frameLength = frames
+        try sample.copyPCMData(fromRange: 0..<sample.numSamples, into: buffer.mutableAudioBufferList)
+        return buffer
+    }
+}
+
+/// What apps or the whole Mac play, given to a listening as it comes.
+private final class Feeding: NSObject, SCStreamOutput, @unchecked Sendable {
+    var listening: Listening?
+
+    func stream(_: SCStream, didOutputSampleBuffer sample: CMSampleBuffer, of type: SCStreamOutputType) {
+        guard type == .audio, let buffer = try? Sound.buffer(of: sample) else { return }
+        listening?.feed(buffer)
     }
 }
 

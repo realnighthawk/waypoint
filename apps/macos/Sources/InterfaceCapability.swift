@@ -73,6 +73,7 @@ final class InterfaceCapability: Permitted, InterfaceAdapter, @unchecked Sendabl
     }
     func speak(sink: Endpoint, what: Saying) async throws { try await answering { try await MacHardware.speak(what) } }
     func show(sink: Endpoint, what: Showing) async throws { try await answering { try await MacHardware.show(what) } }
+    func listen(source: Endpoint, app: InterfaceApp?, phrases: Changes) throws { MacHardware.listen(source, app: app, phrases: phrases) }
 
     /// What went wrong, in words for the agent.
     private func answering<T>(_ work: () async throws -> T) async throws -> T {
