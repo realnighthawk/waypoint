@@ -1,5 +1,4 @@
 import Foundation
-import Synchronization
 import UIKit
 import WidgetKit
 
@@ -98,7 +97,7 @@ private final class AsTheAppSaw: Capability {
         return type(of: one).definitions
     }
     func about(tool: String, arguments: String) throws -> String? { try one.about(tool: tool, arguments: arguments) }
-    func call(tool: String, arguments: String) async throws -> String { try await one.call(tool: tool, arguments: arguments) }
+    func call(tool: String, arguments: String, caller: Caller) async throws -> String { try await one.call(tool: tool, arguments: arguments, caller: caller) }
     func watch(tool: String, arguments: String, changes: Changes) throws -> Bool { try one.watch(tool: tool, arguments: arguments, changes: changes) }
     func offer(on phone: String) -> Offer { Offer(name: one.name, displayName: one.title, description: one.offer(on: phone).description, capability: self) }
 }
@@ -117,18 +116,5 @@ final class Listener: Observer {
     }
     func linkChanged(state: LinkState) throws { link(state) }
     func sessionsChanged(now: SessionSigns) throws { sessions(now) }
-    func inUse(calls: [InUse]) throws {
-        Self.now.withLock { $0 = calls }
-        used(calls)
-    }
-
-    private static let now = Mutex<[InUse]>([])
-    /// Who is using a capability, for it to say. Pilot tells of a call as it begins, on another thread, so it may be a moment behind.
-    static func asking(_ connection: String) async -> String {
-        for _ in 0..<20 {
-            if let call = now.withLock({ $0.last { $0.connection == connection } }) { return call.agent.map { agentName(id: $0) } ?? "You" }
-            try? await Task.sleep(for: .milliseconds(10))
-        }
-        return "An agent"
-    }
+    func inUse(calls: [InUse]) throws { used(calls) }
 }

@@ -103,8 +103,10 @@ final class ActionsCapability: OnDevice {
         }
     }
 
-    func run(_ tool: String, _ input: Data) async throws -> any Encodable {
-        let by = await Listener.asking(name)
+    func run(_ tool: String, _ input: Data) async throws -> any Encodable { try await run(tool, input, for: Caller(agent: nil, by: "You")) }
+
+    func run(_ tool: String, _ input: Data, for caller: Caller) async throws -> any Encodable {
+        let by = caller.by
         switch tool {
         case "start_navigation":
             let asked = try Wire.decoder.decode(Trip.self, from: input)

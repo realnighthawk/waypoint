@@ -10,7 +10,9 @@ use std::{
 };
 
 use axum::{Router, body::Body, http::Request};
-use pilot_native::{CallOutcome, Capability, CapabilityError, Changes, InUse, LinkState, Observer, Offer, Pilot, SessionSigns, Settings};
+use pilot_native::{
+    CallOutcome, Caller, Capability, CapabilityError, Changes, InUse, LinkState, Observer, Offer, Pilot, SessionSigns, Settings,
+};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
@@ -32,7 +34,10 @@ impl Capability for Clock {
         Ok(arguments.contains("Goa").then(|| "the time in Goa".into()))
     }
 
-    async fn call(&self, tool: String, arguments: String) -> Result<String, CapabilityError> {
+    async fn call(&self, tool: String, arguments: String, caller: Caller) -> Result<String, CapabilityError> {
+        if arguments.contains("who") {
+            return Ok(caller.by);
+        }
         if arguments.contains("mars") {
             return Err(CapabilityError::Failed { reason: "no clock there".into() });
         }
@@ -143,6 +148,23 @@ fn an_apps_capability_is_a_connection_like_any_other() {
         assert_eq!(send(&pilot.app, "GET", "/api/connections", Value::Null).await.1["items"][0]["enabled"], false);
         switch(true).await.unwrap();
         assert_eq!(send(&pilot.app, "POST", "/api/tools/call", json!({ "name": "clock__now" })).await.0, 200);
+
+        // A call is for the agent Tower named: the capability is told, by its name for the person, and the person themselves are "You".
+        let asked = |agent: Option<&'static str>| {
+            let app = pilot.app.clone();
+            async move {
+                let mut request = Request::builder().method("POST").uri("/api/tools/call").header("content-type", "application/json");
+                if let Some(agent) = agent {
+                    request = request.header("x-waypoint-agent", agent);
+                }
+                let body = json!({ "name": "clock__now", "arguments": { "who": true } }).to_string();
+                let answer = app.oneshot(request.body(Body::from(body)).unwrap()).await.unwrap();
+                let bytes = axum::body::to_bytes(answer.into_body(), usize::MAX).await.unwrap();
+                serde_json::from_slice::<Value>(&bytes).unwrap()["content"][0]["text"].clone()
+            }
+        };
+        assert_eq!(asked(Some("https://claude.ai/oauth/claude-client.json")).await, json!("claude"));
+        assert_eq!(asked(None).await, json!("You"));
 
         // The sessions are told as soon as it starts: none yet.
         let told = seen.2.lock().unwrap().clone().expect("the sessions were told");

@@ -31,6 +31,14 @@ impl From<uniffi::UnexpectedUniFFICallbackError> for CapabilityError {
     }
 }
 
+/// Who a call is for: the agent, by the id Tower verified (none: the person themselves), and its name for the person, as the core makes it.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct Caller {
+    pub agent: Option<String>,
+    /// An agent's name, or "You".
+    pub by: String,
+}
+
 /// Implemented by the app, in its own language.
 #[uniffi::export(foreign)]
 #[async_trait]
@@ -39,8 +47,8 @@ pub trait Capability: Send + Sync {
     fn tools(&self) -> Result<String, CapabilityError>;
     /// What a call is about, for the person's log (the button it presses, say), or nothing. Never what is typed.
     fn about(&self, tool: String, arguments: String) -> Result<Option<String>, CapabilityError>;
-    /// Runs one, with a JSON object of arguments. The answer goes to the agent as text.
-    async fn call(&self, tool: String, arguments: String) -> Result<String, CapabilityError>;
+    /// Runs one, with a JSON object of arguments, for `caller`. The answer goes to the agent as text.
+    async fn call(&self, tool: String, arguments: String, caller: Caller) -> Result<String, CapabilityError>;
     /// Says a tool's answer to `changes` each time it changes, while it is followed (ADR 0006), if this capability knows its own
     /// changes; then true. False: it does not, and the follow calls the tool over and over instead. Stop once `changes` says
     /// nobody follows any more.
@@ -109,10 +117,17 @@ impl Session for Open {
         self.0.watch(tool.to_owned(), as_json(arguments), Arc::new(Changes { said })).unwrap_or(false).then_some(watch)
     }
 
-    async fn call(&self, tool: &str, arguments: Option<JsonObject>, _: Option<&str>) -> Result<CallToolResult, AdapterError> {
+    async fn call(
+        &self,
+        tool: &str,
+        arguments: Option<JsonObject>,
+        _: Option<&str>,
+        agent: Option<&str>,
+    ) -> Result<CallToolResult, AdapterError> {
         let arguments = serde_json::to_string(&arguments.unwrap_or_default()).context("the arguments")?;
+        let caller = Caller { agent: agent.map(str::to_owned), by: pilot::person::caller_name(agent) };
         // Either way the call was answered: a refusal by the system is for the agent to read, not a broken connection.
-        Ok(match self.0.call(tool.to_owned(), arguments).await {
+        Ok(match self.0.call(tool.to_owned(), arguments, caller).await {
             Ok(answer) => CallToolResult::success(vec![ContentBlock::text(answer)]),
             Err(e) => CallToolResult::error(vec![ContentBlock::text(e.to_string())]),
         })

@@ -124,6 +124,7 @@ impl Links {
         tool: &str,
         arguments: Option<JsonObject>,
         caller: Option<&str>,
+        agent: Option<&str>,
     ) -> Result<CallToolResult, CallError> {
         let shared =
             self.links.lock().unwrap().get(name).map(|l| l.shared.clone()).ok_or_else(|| CallError::NotConnected(name.to_owned()))?;
@@ -142,7 +143,7 @@ impl Links {
             };
             return Err(CallError::Unavailable(name.to_owned(), why));
         };
-        Ok(session.call(tool, arguments, caller).await?)
+        Ok(session.call(tool, arguments, caller, agent).await?)
     }
 }
 

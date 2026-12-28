@@ -257,7 +257,7 @@ pub async fn call(state: &AppState, name: &str, arguments: Option<JsonObject>, h
     }
     let detail = state.links.about(&name.connection, &name.tool, arguments.as_ref());
     let _listed = state.activity.begin(&name.connection, &name.tool, agent, detail.as_deref());
-    let Some(result) = state.activity.until_stopped(state.links.call(&name.connection, &name.tool, arguments, caller)).await else {
+    let Some(result) = state.activity.until_stopped(state.links.call(&name.connection, &name.tool, arguments, caller, agent)).await else {
         let outcome = Outcome::Failed("stopped while it ran".to_owned());
         crate::calls::record(&state.db, &name.connection, &name.tool, caller, agent, detail.as_deref(), outcome).await;
         // Said, unlike the reason for a refusal: part of it may have been done.
