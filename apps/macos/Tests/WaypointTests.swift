@@ -37,7 +37,7 @@ final class CalendarTests: XCTestCase {
         _ = await shortcuts.ask()
         defer { shortcuts.forbid() }
         XCTAssertNoThrow(try shortcuts.tools())
-        let names = try JSONDecoder().decode([String].self, from: Data(try await shortcuts.call(tool: "list_shortcuts", arguments: "{}", caller: Caller(agent: nil, by: "You")).utf8))
+        let names = try JSONDecoder().decode([String].self, from: Data(try await shortcuts.call(tool: "list_shortcuts", arguments: "{}", caller: Caller(agent: nil, by: "You")).words.utf8))
         XCTAssertFalse(names.contains("--help"))
         do {
             _ = try await shortcuts.call(tool: "run_shortcut", arguments: #"{"name":"--help"}"#, caller: Caller(agent: nil, by: "You"))
@@ -285,4 +285,9 @@ final class RecordsTests: XCTestCase {
     func testAnAgentIsNamedByPilot() {
         XCTAssertEqual(Agent(id: "https://hub.example/oauth/some-app-client.json", connections: [], lastCall: nil).name, "some-app")
     }
+}
+
+extension [ContentBlock] {
+    /// The words of an answer, for a test to read.
+    var words: String { compactMap { if case .text(let text) = $0 { text } else { nil } }.joined() }
 }

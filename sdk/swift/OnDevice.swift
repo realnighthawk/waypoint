@@ -34,12 +34,14 @@ extension OnDevice {
 
     func run(_ tool: String, _ input: Data, for caller: Caller) async throws -> any Encodable { try await run(tool, input) }
 
-    func call(tool: String, arguments: String, caller: Caller) async throws -> String {
+    func call(tool: String, arguments: String, caller: Caller) async throws -> [ContentBlock] {
         // Asked each time: a permission can be taken away while agents still see the tools.
         guard allowed else { throw CapabilityError.Failed(reason: refusal) }
         do {
             let answer: any Encodable = try await run(tool, Data(arguments.utf8), for: caller)
-            return String(decoding: try Wire.encoder.encode(answer), as: UTF8.self)
+            // An image or a recording goes as it is; anything else as its JSON, in words.
+            if let media = answer as? Media { return media.content }
+            return [.text(text: String(decoding: try Wire.encoder.encode(answer), as: UTF8.self))]
         } catch let error as CapabilityError {
             throw error
         } catch let error as DecodingError {
@@ -58,3 +60,12 @@ extension OnDevice {
 }
 
 func failed(_ reason: String) -> CapabilityError { .Failed(reason: reason) }
+
+/// An answer of images, recordings or words, as it goes to the agent (ADR 0012): what a capability's `run` returns for them. Never encoded.
+struct Media: Encodable {
+    let content: [ContentBlock]
+    init(_ content: ContentBlock...) { self.content = content }
+    init(_ content: [ContentBlock]) { self.content = content }
+    static func jpeg(_ data: Data) -> ContentBlock { .image(data: data, mimeType: "image/jpeg") }
+    func encode(to encoder: any Encoder) throws { throw EncodingError.invalidValue(content, .init(codingPath: [], debugDescription: "media goes as it is")) }
+}

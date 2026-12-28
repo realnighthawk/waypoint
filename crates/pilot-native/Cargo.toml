@@ -18,6 +18,7 @@ path = "src/bindgen.rs"
 adapter-mcp.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
+base64.workspace = true
 axum.workspace = true
 common.workspace = true
 object_store = { workspace = true, features = ["fs"] }

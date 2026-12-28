@@ -11,7 +11,8 @@ use std::{
 
 use axum::{Router, body::Body, http::Request};
 use pilot_native::{
-    CallOutcome, Caller, Capability, CapabilityError, Changes, InUse, LinkState, Observer, Offer, Pilot, SessionSigns, Settings,
+    CallOutcome, Caller, Capability, CapabilityError, Changes, ContentBlock, InUse, LinkState, Observer, Offer, Pilot, SessionSigns,
+    Settings,
 };
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -34,9 +35,16 @@ impl Capability for Clock {
         Ok(arguments.contains("Goa").then(|| "the time in Goa".into()))
     }
 
-    async fn call(&self, tool: String, arguments: String, caller: Caller) -> Result<String, CapabilityError> {
+    async fn call(&self, tool: String, arguments: String, caller: Caller) -> Result<Vec<ContentBlock>, CapabilityError> {
         if arguments.contains("who") {
-            return Ok(caller.by);
+            return Ok(vec![ContentBlock::Text { text: caller.by }]);
+        }
+        // A picture of the clock face, and the time in words beside it (ADR 0012).
+        if arguments.contains("face") {
+            return Ok(vec![
+                ContentBlock::Image { data: vec![0xff, 0xd8, 0xff], mime_type: "image/jpeg".into() },
+                ContentBlock::Text { text: "noon".into() },
+            ]);
         }
         if arguments.contains("mars") {
             return Err(CapabilityError::Failed { reason: "no clock there".into() });
@@ -44,7 +52,7 @@ impl Capability for Clock {
         if arguments.contains("forever") {
             std::future::pending::<()>().await;
         }
-        Ok(format!("{tool} {arguments}"))
+        Ok(vec![ContentBlock::Text { text: format!("{tool} {arguments}") }])
     }
 
     fn watch(&self, _: String, _: String, _: Arc<Changes>) -> Result<bool, CapabilityError> {
@@ -165,6 +173,15 @@ fn an_apps_capability_is_a_connection_like_any_other() {
         };
         assert_eq!(asked(Some("https://claude.ai/oauth/claude-client.json")).await, json!("claude"));
         assert_eq!(asked(None).await, json!("You"));
+
+        // An answer may be an image beside words, as MCP carries them.
+        let (code, face) =
+            send(&pilot.app, "POST", "/api/tools/call", json!({ "name": "clock__now", "arguments": { "face": true } })).await;
+        assert_eq!(code, 200);
+        assert_eq!(
+            face["content"],
+            json!([{ "type": "image", "data": "/9j/", "mimeType": "image/jpeg" }, { "type": "text", "text": "noon" }])
+        );
 
         // The sessions are told as soon as it starts: none yet.
         let told = seen.2.lock().unwrap().clone().expect("the sessions were told");

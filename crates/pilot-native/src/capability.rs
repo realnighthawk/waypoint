@@ -1,5 +1,5 @@
 //! A capability the app implements, as Pilot's adapter interface sees it. JSON crosses between the languages: tools are MCP's own
-//! definitions, arguments and results what MCP carries.
+//! definitions and arguments what MCP carries. An answer is content: words, an image or a recording (ADR 0012).
 
 use std::{collections::HashMap, sync::Arc};
 
@@ -10,7 +10,7 @@ use pilot::{
     adapter::{Adapter, AdapterError, Session, Watch},
     connections::Target,
 };
-use rmcp::model::{CallToolResult, ContentBlock, JsonObject, Tool};
+use rmcp::model::{CallToolResult, JsonObject, Tool};
 
 /// The address of a capability of the app's own, `device:<name>`, where another connection has its server's URL.
 pub const SCHEME: &str = "device:";
@@ -31,6 +31,26 @@ impl From<uniffi::UnexpectedUniFFICallbackError> for CapabilityError {
     }
 }
 
+/// What a capability answers with, as MCP carries it (ADR 0012): words, an image (JPEG) or a recording (WAV, M4A), their bytes as they are.
+#[derive(Debug, Clone, PartialEq, uniffi::Enum)]
+pub enum ContentBlock {
+    Text { text: String },
+    Image { data: Vec<u8>, mime_type: String },
+    Audio { data: Vec<u8>, mime_type: String },
+}
+
+impl From<ContentBlock> for rmcp::model::ContentBlock {
+    fn from(content: ContentBlock) -> Self {
+        use base64::Engine;
+        let base64 = |data: Vec<u8>| base64::engine::general_purpose::STANDARD.encode(data);
+        match content {
+            ContentBlock::Text { text } => Self::text(text),
+            ContentBlock::Image { data, mime_type } => Self::image(base64(data), mime_type),
+            ContentBlock::Audio { data, mime_type } => Self::audio(base64(data), mime_type),
+        }
+    }
+}
+
 /// Who a call is for: the agent, by the id Tower verified (none: the person themselves), and its name for the person, as the core makes it.
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
 pub struct Caller {
@@ -47,8 +67,8 @@ pub trait Capability: Send + Sync {
     fn tools(&self) -> Result<String, CapabilityError>;
     /// What a call is about, for the person's log (the button it presses, say), or nothing. Never what is typed.
     fn about(&self, tool: String, arguments: String) -> Result<Option<String>, CapabilityError>;
-    /// Runs one, with a JSON object of arguments, for `caller`. The answer goes to the agent as text.
-    async fn call(&self, tool: String, arguments: String, caller: Caller) -> Result<String, CapabilityError>;
+    /// Runs one, with a JSON object of arguments, for `caller`. The answer goes to the agent as it is.
+    async fn call(&self, tool: String, arguments: String, caller: Caller) -> Result<Vec<ContentBlock>, CapabilityError>;
     /// Says a tool's answer to `changes` each time it changes, while it is followed (ADR 0006), if this capability knows its own
     /// changes; then true. False: it does not, and the follow calls the tool over and over instead. Stop once `changes` says
     /// nobody follows any more.
@@ -128,8 +148,8 @@ impl Session for Open {
         let caller = Caller { agent: agent.map(str::to_owned), by: pilot::person::caller_name(agent) };
         // Either way the call was answered: a refusal by the system is for the agent to read, not a broken connection.
         Ok(match self.0.call(tool.to_owned(), arguments, caller).await {
-            Ok(answer) => CallToolResult::success(vec![ContentBlock::text(answer)]),
-            Err(e) => CallToolResult::error(vec![ContentBlock::text(e.to_string())]),
+            Ok(answer) => CallToolResult::success(answer.into_iter().map(rmcp::model::ContentBlock::from).collect()),
+            Err(e) => CallToolResult::error(vec![rmcp::model::ContentBlock::text(e.to_string())]),
         })
     }
 }

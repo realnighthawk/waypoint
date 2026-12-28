@@ -25,7 +25,7 @@ use serde_json::json;
 use tokio::runtime::Runtime;
 use tower::ServiceExt;
 
-pub use capability::{Caller, Capability, CapabilityError, Changes};
+pub use capability::{Caller, Capability, CapabilityError, Changes, ContentBlock};
 use capability::{Capabilities, SCHEME};
 use person::Told;
 pub use person::{InUse, LinkState, Observer, SessionMode, SessionSign, SessionSigns};
