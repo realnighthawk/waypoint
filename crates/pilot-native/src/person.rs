@@ -37,6 +37,8 @@ pub struct InUse {
     pub agent: Option<String>,
     /// What it is about, if the capability says.
     pub detail: Option<String>,
+    /// The call in words: "claude: the time in Goa".
+    pub sentence: String,
 }
 
 /// What an agent asked to do: follow something as it changes, or report progress (ADR 0006).
@@ -104,7 +106,13 @@ impl Person for Told {
     fn in_use(&self, calls: &[activity::Running]) {
         let calls = calls
             .iter()
-            .map(|c| InUse { connection: c.connection.clone(), tool: c.tool.clone(), agent: c.agent.clone(), detail: c.detail.clone() })
+            .map(|c| InUse {
+                connection: c.connection.clone(),
+                tool: c.tool.clone(),
+                agent: c.agent.clone(),
+                detail: c.detail.clone(),
+                sentence: pilot::person::in_use_words(&c.connection, &c.tool, c.agent.as_deref(), c.detail.as_deref()),
+            })
             .collect();
         if let Err(e) = self.0.in_use(calls) {
             tracing::warn!(error = %e, "the app did not take what is in use");

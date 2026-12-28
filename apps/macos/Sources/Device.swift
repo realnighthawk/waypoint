@@ -43,7 +43,8 @@ final class Device {
     var running: Bool { pilot != nil }
     private var tower: String { ownTower.isEmpty ? Self.hub ?? "" : ownTower }
 
-    @ObservationIgnored private var pilot: Pilot?
+    /// This Mac's Pilot, while it runs.
+    @ObservationIgnored private(set) var pilot: Pilot?
     @ObservationIgnored private let network = NWPathMonitor()
 
     init() {
@@ -61,14 +62,11 @@ final class Device {
         }
     }
 
-    /// Asks this Mac's own Pilot, for the window.
-    func ask(_ method: String, _ path: String, _ body: String? = nil) async throws -> String {
-        guard let pilot else { throw failed("Waypoint is not running") }
-        return try await pilot.request(method: method, path: path, body: body)
-    }
-
     /// Takes the next Tower that answers as this Mac's own.
-    func trustTower() async throws { _ = try await ask("DELETE", "/api/tower") }
+    func trustTower() async throws {
+        guard let pilot else { throw failed("Waypoint is not running") }
+        try await pilot.trustTower()
+    }
 
     /// Tries Tower now, if it is not linked.
     func dial() { pilot?.dial() }

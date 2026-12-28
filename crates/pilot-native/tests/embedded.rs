@@ -10,7 +10,7 @@ use std::{
 };
 
 use axum::{Router, body::Body, http::Request};
-use pilot_native::{Capability, CapabilityError, Changes, InUse, LinkState, Observer, Offer, Pilot, SessionSigns, Settings};
+use pilot_native::{CallOutcome, Capability, CapabilityError, Changes, InUse, LinkState, Observer, Offer, Pilot, SessionSigns, Settings};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
@@ -163,7 +163,14 @@ fn an_apps_capability_is_a_connection_like_any_other() {
             send(&app, "POST", "/api/tools/call", json!({ "name": "clock__now", "arguments": { "in": "Goa forever" } })).await
         });
         // By what it is about, which no call before it has: one that is just ending may still be listed.
-        in_use(&[InUse { connection: "clock".into(), tool: "now".into(), agent: None, detail: Some("the time in Goa".into()) }]).await;
+        in_use(&[InUse {
+            connection: "clock".into(),
+            tool: "now".into(),
+            agent: None,
+            detail: Some("the time in Goa".into()),
+            sentence: "You: the time in Goa".into(),
+        }])
+        .await;
         pilot.set_stopped(true);
         let (code, answer) = tokio::time::timeout(Duration::from_secs(5), endless).await.unwrap().unwrap();
         assert_eq!((code, &answer["error"]), (502, &json!("clock__now was stopped before it finished")));
@@ -175,6 +182,14 @@ fn an_apps_capability_is_a_connection_like_any_other() {
         assert_eq!(said, [(&json!(true), &json!("this device was stopped")), (&json!(false), &json!("stopped while it ran"))]);
         pilot.set_stopped(false);
         assert_eq!(send(&pilot.app, "POST", "/api/tools/call", json!({ "name": "clock__now" })).await.0, 200);
+        // The same log in the app's own types, with its words (ADR 0013).
+        let typed = pilot.calls(3, None).await.unwrap();
+        let said: Vec<_> = typed.iter().map(|c| (c.outcome, c.sentence.as_str())).collect();
+        assert_eq!(said[..2], [(CallOutcome::Ran, "You checked clock, now."), (CallOutcome::Denied, "You were refused clock.")]);
+        assert_eq!(typed[1].why, "this device was stopped");
+        assert!(typed[0].at > std::time::SystemTime::now() - Duration::from_secs(60));
+        let older = pilot.calls(3, Some(typed[0].id)).await.unwrap();
+        assert_eq!(older[0].id, typed[1].id, "a page before it");
 
         clock.denied.store(true, Ordering::SeqCst);
         pilot.reopen("clock".into());

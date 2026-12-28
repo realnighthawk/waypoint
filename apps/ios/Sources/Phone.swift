@@ -54,10 +54,7 @@ final class Phone {
     @ObservationIgnored private var carrying: Set<String> = []
 
     private init() {
-        records = Records { [weak self] method, path, body in
-            guard let pilot = self?.pilot else { throw failed("Waypoint is not running") }
-            return try await pilot.request(method: method, path: path, body: body)
-        }
+        records = Records { [weak self] in self?.pilot }
         StopSession.stop = { session in await Phone.shared.stopSession(session) }
     }
 

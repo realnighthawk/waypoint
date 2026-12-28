@@ -278,18 +278,8 @@ final class InterfaceTests: XCTestCase {
 }
 
 final class RecordsTests: XCTestCase {
-    func testAnAgentIsNamedByTheReadablePartOfItsId() {
-        XCTAssertEqual(Agent.name(of: "https://hub.example/oauth/some-app-client.json"), "some-app")
-        XCTAssertEqual(Agent.name(of: "system:serviceaccount:space:worker"), "Your workspace")
-        XCTAssertEqual(Agent.name(of: "client_123"), "client_123")
-        XCTAssertEqual(Agent.name(of: "https://agent.example/oauth/public-client.json"), "agent.example")
-        XCTAssertEqual(Agent.name(of: "https://agent.example/oauth/client-metadata"), "agent.example")
-    }
-
-    func testTheLogIsReadAsPilotWritesIt() throws {
-        let json = #"{"id":7,"at":"2026-12-23T20:41:18.645Z","connection":"calendar","tool":"list_events","caller":"user_a","agent":null,"ok":false,"denied":true,"error":null}"#
-        let call = try Wire.decoder.decode(Call.self, from: Data(json.utf8))
-        XCTAssertEqual(call.outcome, .denied)
-        XCTAssertEqual(call.by, "You")
+    /// Pilot names agents (ADR 0013); the app only shows the name.
+    func testAnAgentIsNamedByPilot() {
+        XCTAssertEqual(Agent(id: "https://hub.example/oauth/some-app-client.json", connections: [], lastCall: nil).name, "some-app")
     }
 }

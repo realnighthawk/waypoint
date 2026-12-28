@@ -107,16 +107,13 @@ final class PhoneTests: XCTestCase {
         XCTAssertNil(next(.init(id: UUID(), label: "a", at: now.addingTimeInterval(-1))))
     }
 
+    /// What a call is about, as these capabilities say it; Pilot makes the sentence around it (ADR 0013).
     func testAChangeIsSaidAsOne() throws {
-        func said(_ connection: String, _ tool: String, _ about: String?, ok: Bool = true) throws -> String {
-            let call = #"{"id":7,"at":"2026-12-23T20:41:18.645Z","connection":"\#(connection)","tool":"\#(tool)","caller":"user_a","agent":null,"ok":\#(ok),"denied":false,"error":null,"detail":"\#(about ?? "")"}"#
-            return try Wire.decoder.decode(Call.self, from: Data(call.utf8)).sentence
-        }
         let (calendar, reminders) = (CalendarCapability(), RemindersCapability())
         XCTAssertEqual([calendar.name, reminders.name], ["phone-calendar", "phone-reminders"], "the Mac has the plain ones")
-        XCTAssertTrue(try said(calendar.name, "create_event", calendar.about(tool: "create_event", arguments: #"{"title":"Dentist"}"#)).hasSuffix(" added “Dentist” to your calendar."))
-        XCTAssertTrue(try said(calendar.name, "list_events", calendar.about(tool: "list_events", arguments: "{}")).hasSuffix(" checked your calendar."))
-        XCTAssertTrue(try said(reminders.name, "delete_reminder", reminders.about(tool: "delete_reminder", arguments: "{}"), ok: false).contains(" tried to delete a reminder, and it failed."))
+        XCTAssertEqual(try calendar.about(tool: "create_event", arguments: #"{"title":"Dentist"}"#), "“Dentist” to your calendar")
+        XCTAssertEqual(try calendar.about(tool: "list_events", arguments: "{}"), "your calendar")
+        XCTAssertEqual(try reminders.about(tool: "delete_reminder", arguments: "{}"), "a reminder")
     }
 
     func testDaysAreWholeAndAtMostAMonth() throws {
@@ -137,11 +134,6 @@ final class PhoneTests: XCTestCase {
         let watch = [DateInterval(start: at(23), end: at(26)), DateInterval(start: at(26.5), end: at(30))], phone = [DateInterval(start: at(22), end: at(30))]
         XCTAssertEqual(HealthCapability.covered(watch, in: night), 6.5 * 3600)
         XCTAssertEqual(HealthCapability.covered(watch + phone, in: night), 8 * 3600)
-    }
-
-    func testAUseIsSaidInWords() throws {
-        let call = #"{"id":1,"at":"2026-12-24T12:00:00Z","connection":"location","tool":"current_location","agent":"https://claude.ai/oauth/claude-code-client-metadata","ok":true,"denied":false,"error":null,"detail":"where this phone is"}"#
-        XCTAssertEqual(try Wire.decoder.decode(Call.self, from: Data(call.utf8)).sentence, "claude.ai checked where this phone is.")
     }
 
     func testWithoutPermissionItOffersNothing() async {

@@ -180,7 +180,7 @@ private struct CapabilityRow: View {
 }
 
 struct CallRow: View {
-    let call: Call
+    let call: CallRecord
 
     var body: some View {
         Label {
