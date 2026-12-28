@@ -39,29 +39,3 @@ enum Wire {
         }
     }
 }
-
-/// Signing in is Pilot's own API (ADR 0009): the same calls the Hub makes through Tower, so the app and the Hub see one state.
-extension Pilot {
-    /// The address to open for the person to sign in. It returns them to the app's own scheme.
-    func signIn() async throws -> String {
-        struct Begun: Decodable { let url: String }
-        return try JSONDecoder().decode(Begun.self, from: Data(try await request(method: "POST", path: "/api/sign-in", body: nil).utf8)).url
-    }
-
-    /// Takes the whole address the browser returned with; Pilot then links.
-    func finishSignIn(returned: String) async throws {
-        let body = String(decoding: try JSONEncoder().encode(["returned": returned]), as: UTF8.self)
-        _ = try await request(method: "POST", path: "/api/sign-in/finish", body: body)
-    }
-
-    /// Forgets the sign-in. Drop this Pilot after it: a link that is open stays until then.
-    func signOut() async throws {
-        _ = try await request(method: "DELETE", path: "/api/sign-in", body: nil)
-    }
-
-    /// Who is signed in, as their provider names them.
-    func account() async throws -> String? {
-        struct Stands: Decodable { let account: String? }
-        return try JSONDecoder().decode(Stands.self, from: Data(try await request(method: "GET", path: "/api/sign-in", body: nil).utf8)).account
-    }
-}

@@ -126,7 +126,7 @@ final class Listener: Observer {
     /// Who is using a capability, for it to say. Pilot tells of a call as it begins, on another thread, so it may be a moment behind.
     static func asking(_ connection: String) async -> String {
         for _ in 0..<20 {
-            if let call = now.withLock({ $0.last { $0.connection == connection } }) { return call.agent.map(Agent.name(of:)) ?? "You" }
+            if let call = now.withLock({ $0.last { $0.connection == connection } }) { return call.agent.map { agentName(id: $0) } ?? "You" }
             try? await Task.sleep(for: .milliseconds(10))
         }
         return "An agent"

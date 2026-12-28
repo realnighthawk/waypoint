@@ -21,7 +21,7 @@ struct MainWindow: View {
 
     init(device: Device) {
         self.device = device
-        _records = State(initialValue: Records { try await device.ask($0, $1, $2) })
+        _records = State(initialValue: Records { [device] in device.pilot })
     }
 
     var body: some View {
@@ -70,9 +70,9 @@ struct MainWindow: View {
 struct ActivityView: View {
     let records: Records
     @State private var search = ""
-    @State private var outcome: Call.Outcome?
+    @State private var outcome: CallOutcome?
 
-    private var shown: [Call] {
+    private var shown: [CallRecord] {
         records.calls.filter { call in
             (outcome == nil || call.outcome == outcome)
                 && (search.isEmpty || [call.by, call.connection, call.tool, call.detail ?? "", call.why].contains { $0.localizedCaseInsensitiveContains(search) })
@@ -103,8 +103,8 @@ struct ActivityView: View {
         .searchable(text: $search, prompt: "Search")
         .toolbar {
             Picker("Result", selection: $outcome) {
-                Text("All").tag(Call.Outcome?.none)
-                ForEach(Call.Outcome.allCases, id: \.self) { Text($0.rawValue).tag(Optional($0)) }
+                Text("All").tag(CallOutcome?.none)
+                ForEach(CallOutcome.allCases, id: \.self) { Text($0.title).tag(Optional($0)) }
             }
             .pickerStyle(.segmented)
         }
@@ -117,7 +117,7 @@ struct ActivityView: View {
 }
 
 struct OutcomeLabel: View {
-    let outcome: Call.Outcome
+    let outcome: CallOutcome
     var body: some View {
         switch outcome {
         case .ran: Label("Ran", systemImage: "checkmark").foregroundStyle(.secondary)
@@ -148,7 +148,7 @@ struct ConnectionsView: View {
                         ForEach(tools) { tool in
                             Toggle(isOn: Binding { tool.enabled } set: { on in Task { await records.set(tool, on: on) } }) {
                                 Text(tool.title ?? tool.tool)
-                                Text(tool.annotations?.readOnlyHint == true ? "Only reads" : "Can change things")
+                                Text(tool.readOnly == true ? "Only reads" : "Can change things")
                             }
                             .controlSize(.mini)
                             .padding(.leading, 40)
@@ -171,12 +171,12 @@ struct ConnectionsView: View {
     }
 
     /// The capability behind a connection, if the person has yet to allow it.
-    private func waiting(_ connection: Connection) -> (any OnDevice)? {
+    private func waiting(_ connection: ConnectionRecord) -> (any OnDevice)? {
         device.capabilities.first { $0.name == connection.name && !device.allowed.contains($0.name) }
     }
 
     /// Turning one on is also how the person allows it.
-    private func set(_ connection: Connection, on: Bool) async {
+    private func set(_ connection: ConnectionRecord, on: Bool) async {
         if on, let capability = waiting(connection) { await device.allow(capability) }
         if on != connection.enabled { await records.set(connection, on: on) } else { await records.refresh() }
     }
@@ -215,8 +215,8 @@ struct InterfaceApps: View {
 
 /// One connection: what it is, how many of its tools are on, and its switch. The rest of the row opens its tools.
 struct ConnectionRow: View {
-    let connection: Connection
-    let tools: [Tool]
+    let connection: ConnectionRecord
+    let tools: [ToolRecord]
     let waiting: (any OnDevice)?
     let isOpen: Bool
     let toggleOpen: () -> Void

@@ -101,6 +101,72 @@ pub fn tool_words(tool: &str, detail: Option<&str>) -> String {
     detail.map_or_else(|| tool.replacen("__", ": ", 1), str::to_owned)
 }
 
+/// How a call went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    Ran,
+    Failed,
+    Denied,
+}
+
+/// A call, in the words the person reads.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CallWords {
+    /// Who called: an agent's name, or "You" for the person themselves.
+    pub by: String,
+    pub outcome: Outcome,
+    /// Why it did not run, if it did not.
+    pub why: String,
+    /// The call in a sentence: "claude checked location, where."
+    pub sentence: String,
+}
+
+/// A call, in words: who, what it did and how it went.
+pub fn call_words(
+    connection: &str,
+    tool: &str,
+    agent: Option<&str>,
+    ok: bool,
+    denied: bool,
+    error: Option<&str>,
+    detail: Option<&str>,
+) -> CallWords {
+    let by = agent.map_or_else(|| "You".to_owned(), agent_name);
+    let outcome = if denied {
+        Outcome::Denied
+    } else if ok {
+        Outcome::Ran
+    } else {
+        Outcome::Failed
+    };
+    let why =
+        error.map(str::to_owned).unwrap_or_else(|| if denied { "A rule in the Hub denies this agent".to_owned() } else { String::new() });
+    let what = detail.map_or_else(|| format!("{connection}, {tool}"), str::to_owned);
+    // What a tool does, by the first word of its name; a capability that prepares things for the person to start says so.
+    let (ran, tried) = match tool.split('_').next().unwrap_or_default() {
+        _ if connection == "actions" => ("prepared", "prepare"),
+        "create" => ("added", "add"),
+        "update" => ("changed", "change"),
+        "delete" => ("deleted", "delete"),
+        "set" => ("set", "set"),
+        "cancel" => ("cancelled", "cancel"),
+        _ => ("checked", "check"),
+    };
+    let sentence = match outcome {
+        Outcome::Ran => format!("{by} {ran} {what}."),
+        Outcome::Failed => format!("{by} tried to {tried} {what}, and it failed."),
+        Outcome::Denied => format!("{by} {} refused {connection}.", if agent.is_none() { "were" } else { "was" }),
+    };
+    CallWords { by, outcome, why, sentence }
+}
+
+/// A call running now, in words: "claude: the time in Goa".
+pub fn in_use_words(connection: &str, tool: &str, agent: Option<&str>, detail: Option<&str>) -> String {
+    let by = agent.map_or_else(|| "You".to_owned(), agent_name);
+    format!("{by}: {}", detail.map_or_else(|| format!("{connection}, {tool}"), str::to_owned))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -112,7 +178,41 @@ mod tests {
         assert_eq!(agent_name("https://example.com/oauth/public-client.json"), "example.com");
         assert_eq!(agent_name("https://example.com:8443/agent"), "example.com");
         assert_eq!(agent_name("some-client"), "some-client");
+        assert_eq!(agent_name("https://hub.example/oauth/some-app-client.json"), "some-app");
+        assert_eq!(agent_name("https://agent.example/oauth/client-metadata"), "agent.example");
+        assert_eq!(agent_name("client_123"), "client_123");
         assert_eq!(by(None), "An agent");
+    }
+
+    #[test]
+    fn a_call_is_said_in_a_sentence() {
+        let agent = Some("https://claude.ai/oauth/claude-client.json");
+        let said = call_words("calendar", "create_event", agent, true, false, None, Some("“Lunch”"));
+        assert_eq!((said.sentence.as_str(), said.outcome, said.why.as_str()), ("claude added “Lunch”.", Outcome::Ran, ""));
+        assert_eq!(
+            call_words("location", "where", None, false, false, Some("no fix"), None).sentence,
+            "You tried to check location, where, and it failed."
+        );
+        let refused = call_words("health", "steps", agent, false, true, None, None);
+        assert_eq!(
+            (refused.sentence.as_str(), refused.why.as_str()),
+            ("claude was refused health.", "A rule in the Hub denies this agent")
+        );
+        assert_eq!(
+            call_words("actions", "open_maps", agent, true, false, None, Some("directions")).sentence,
+            "claude prepared directions."
+        );
+        assert_eq!(in_use_words("clock", "now", None, None), "You: clock, now");
+        let located = call_words(
+            "location",
+            "current_location",
+            Some("https://claude.ai/oauth/claude-code-client-metadata"),
+            true,
+            false,
+            None,
+            Some("where this phone is"),
+        );
+        assert_eq!(located.sentence, "claude.ai checked where this phone is.");
     }
 
     #[test]

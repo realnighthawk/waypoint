@@ -12,6 +12,7 @@ use sqlx::types::Json as SqlJson;
 
 use crate::{
     api::{ApiResult, AppState},
+    person,
     store::Db,
 };
 
@@ -98,6 +99,8 @@ pub struct Page {
 struct Call {
     id: i64,
     at: String,
+    /// `at`, in seconds since 1970.
+    at_secs: f64,
     connection: String,
     tool: String,
     caller: Option<String>,
@@ -111,7 +114,8 @@ struct Call {
 /// `GET /api/calls`: the log itself, newest first, a page at a time.
 pub async fn list(State(state): State<AppState>, Query(page): Query<Page>) -> ApiResult<Json<Value>> {
     let calls: Vec<Call> = sqlx::query_as(
-        "SELECT id, called_at AS at, connection, tool, caller, agent, ok, denied, error, detail FROM tool_calls
+        "SELECT id, called_at AS at, (julianday(called_at) - 2440587.5) * 86400.0 AS at_secs, connection, tool, caller, agent, ok, denied,
+                error, detail FROM tool_calls
          WHERE ($1 IS NULL OR id < $1) AND ($2 IS NULL OR connection = $2) AND ($3 IS NULL OR agent = $3) ORDER BY id DESC LIMIT $4",
     )
     .bind(page.before)
@@ -120,7 +124,28 @@ pub async fn list(State(state): State<AppState>, Query(page): Query<Page>) -> Ap
     .bind(page.limit.unwrap_or(100).clamp(1, 500))
     .fetch_all(&state.db)
     .await?;
-    Ok(Json(json!({ "items": calls })))
+    // With the words the person reads, the same on every device (ADR 0013).
+    let items: Vec<Value> = calls
+        .into_iter()
+        .map(|call| {
+            let said = person::call_words(
+                &call.connection,
+                &call.tool,
+                call.agent.as_deref(),
+                call.ok,
+                call.denied,
+                call.error.as_deref(),
+                call.detail.as_deref(),
+            );
+            let mut item = json!(call);
+            item["by"] = json!(said.by);
+            item["outcome"] = json!(said.outcome);
+            item["why"] = json!(said.why);
+            item["sentence"] = json!(said.sentence);
+            item
+        })
+        .collect();
+    Ok(Json(json!({ "items": items })))
 }
 
 /// Per connection: how many calls, how many failed or were refused, when it was last used, by whom, and the latest few.

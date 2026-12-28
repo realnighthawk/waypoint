@@ -55,7 +55,11 @@ private enum Answer {
     /// How long to stay for the call this was woken for, and after the last one for another.
     static let forTheFirst = Duration.seconds(8), forAnother = Duration.seconds(3)
 
-    struct Now { var link: LinkState?; var linkedAt: ContinuousClock.Instant?; var busy = false; var lastUse: ContinuousClock.Instant? }
+    struct Now {
+        var link: LinkState?; var linkedAt: ContinuousClock.Instant?; var busy = false; var lastUse: ContinuousClock.Instant?
+        /// The asks waiting for the person, as Pilot tells them.
+        var asks: [SessionSign] = []
+    }
 
     static func run() async -> Said {
         let now = Mutex(Now()), clock = ContinuousClock(), began = clock.now
@@ -68,6 +72,8 @@ private enum Answer {
                 box.now.withLock { $0.link = link; if link == .linked, $0.linkedAt == nil { $0.linkedAt = clock.now } }
             } used: { calls in
                 box.now.withLock { $0.busy = !calls.isEmpty; $0.lastUse = clock.now }
+            } sessions: { told in
+                box.now.withLock { $0.asks = told.asks }
             })
         } catch { return "Waypoint could not start: \(error.localizedDescription)" }
         let before = await calls(pilot).first?.id ?? 0
@@ -78,7 +84,7 @@ private enum Answer {
             if signedOut { Station.isSignedIn = false; Station.redraw(); return "You’re signed out. Open Waypoint to sign in again." }
             guard let linkedAt = seen.linkedAt, !seen.busy else { continue }
             // Woken for a session the person must accept, not a call to answer here (ADR 0006): say so, and let the app run it.
-            if let ask = await Self.sessionAsk(pilot) { return ask }
+            if let ask = seen.asks.last { return Self.said(ask) }
             if !Station.isOn, clock.now - linkedAt > .seconds(1) { return "Waypoint is off. Nothing was used." }
             if clock.now - max(linkedAt, seen.lastUse ?? linkedAt) > (seen.lastUse == nil ? forTheFirst : forAnother) { break }
         }
@@ -96,24 +102,11 @@ private enum Answer {
         return Said(text: said.joined(separator: "\n"))
     }
 
-    private struct Listed: Decodable { let items: [Call] }
-    private static func calls(_ pilot: Pilot) async -> [Call] {
-        guard let answer = try? await pilot.request(method: "GET", path: "/api/calls?limit=20", body: nil) else { return [] }
-        return (try? Wire.decoder.decode(Listed.self, from: Data(answer.utf8)))?.items ?? []
-    }
+    private static func calls(_ pilot: Pilot) async -> [CallRecord] { (try? await pilot.calls(limit: 20, before: nil)) ?? [] }
 
-    /// The ask waiting for the person, if this phone was woken for a session (ADR 0006) rather than a call: the latest, which it was woken
-    /// for. The phone writes who asks, as ADR 0005 means: the notification Apple and the router sent named nothing.
-    private struct Asked: Decodable {
-        struct Signs: Decodable { let asks: [Ask] }
-        struct Ask: Decodable { let id, mode, connection, tool, headline: String }
-        let signs: Signs
-    }
-    private static func sessionAsk(_ pilot: Pilot) async -> Said? {
-        guard let said = try? await pilot.request(method: "GET", path: "/api/sessions", body: nil),
-            let ask = (try? Wire.decoder.decode(Asked.self, from: Data(said.utf8)))?.signs.asks.last
-        else { return nil }
-        let follows = ask.mode == "follow"
-        return Said(text: "\(ask.headline).", asks: true, tool: follows ? "\(ask.connection)__\(ask.tool)" : nil, session: ask.id)
+    /// The ask it was woken for, the latest, as Pilot says it: the phone writes who asks, as ADR 0005 means, since the notification Apple
+    /// and the router sent named nothing.
+    private static func said(_ ask: SessionSign) -> Said {
+        Said(text: "\(ask.headline).", asks: true, tool: ask.mode == .follow ? "\(ask.connection)__\(ask.tool)" : nil, session: ask.id)
     }
 }

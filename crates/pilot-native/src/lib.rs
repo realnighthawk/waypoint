@@ -4,6 +4,7 @@
 
 mod capability;
 mod person;
+mod records;
 
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
@@ -27,6 +28,7 @@ use capability::{Capabilities, SCHEME};
 pub use capability::{Capability, CapabilityError, Changes};
 use person::Told;
 pub use person::{InUse, LinkState, Observer, SessionMode, SessionSign, SessionSigns};
+pub use records::{CallOutcome, CallRecord, ConnectionRecord, ToolRecord, UsageRecord, agent_name};
 
 uniffi::setup_scaffolding!();
 
@@ -128,13 +130,6 @@ impl Pilot {
 
 #[uniffi::export]
 impl Pilot {
-    /// Asks this Pilot's own API (`GET /api/calls`, `POST /api/tool-switches`…), for the app to show and change what is on this device. The
-    /// answer is JSON, empty if there is none.
-    pub async fn request(&self, method: String, path: String, body: Option<String>) -> Result<String, RequestError> {
-        let app = self.app.clone();
-        self.run(async move { send(&app, &method, &path, body.unwrap_or_default()).await }).await
-    }
-
     /// The address that wakes this phone, for `Settings::wake_url`. `phone` is how to notify it, as JSON that whoever sends the app's
     /// notifications reads: its push token, say.
     pub async fn wake_address(&self, phone: String) -> Result<String, RequestError> {
@@ -199,6 +194,12 @@ impl Pilot {
 }
 
 impl Pilot {
+    /// Asks this Pilot's own API, as the Hub does through Tower. Not for the app, which is told in its own types (ADR 0013): for tests.
+    pub async fn request(&self, method: String, path: String, body: Option<String>) -> Result<String, RequestError> {
+        let app = self.app.clone();
+        self.run(async move { send(&app, &method, &path, body.unwrap_or_default()).await }).await
+    }
+
     /// On Pilot's runtime: the app awaits from its own.
     async fn run<T: Send + 'static>(&self, work: impl Future<Output = anyhow::Result<T>> + Send + 'static) -> Result<T, RequestError> {
         let done = self.runtime.as_ref().expect("until dropped").spawn(work).await;
