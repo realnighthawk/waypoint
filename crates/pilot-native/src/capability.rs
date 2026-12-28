@@ -81,6 +81,13 @@ pub struct Changes {
     said: tokio::sync::mpsc::UnboundedSender<Result<String, String>>,
 }
 
+impl Changes {
+    /// Says each change to `said`.
+    pub(crate) fn to(said: tokio::sync::mpsc::UnboundedSender<Result<String, String>>) -> Self {
+        Self { said }
+    }
+}
+
 #[uniffi::export]
 impl Changes {
     /// The tool's answer now, as `call` would give it. False once nobody follows it: stop watching.

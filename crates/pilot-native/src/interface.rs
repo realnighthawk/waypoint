@@ -6,7 +6,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use pilot::interface as core;
 
-use crate::CapabilityError;
+use crate::{CapabilityError, Changes};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum EndpointKind {
@@ -114,6 +114,8 @@ pub trait InterfaceAdapter: Send + Sync {
     ) -> Result<Heard, CapabilityError>;
     async fn speak(&self, sink: Endpoint, what: Saying) -> Result<(), CapabilityError>;
     async fn show(&self, sink: Endpoint, what: Showing) -> Result<(), CapabilityError>;
+    /// Listens to `source` until `phrases` says nobody follows, saying the words of each phrase as it ends (ADR 0012 decision 6).
+    fn listen(&self, source: Endpoint, app: Option<InterfaceApp>, phrases: Arc<Changes>) -> Result<(), CapabilityError>;
 }
 
 /// The app's adapter, as the core's interface.
@@ -223,6 +225,10 @@ impl core::Interface for Driven {
             core::Speech::Words(words) => Saying::Words { words },
         };
         self.0.speak(endpoint(sink), what).await.map_err(|e| e.to_string())
+    }
+
+    fn listen(&self, source: &core::Endpoint, of: Option<&core::App>, phrases: core::Phrases) -> Result<(), String> {
+        self.0.listen(endpoint(source), of.map(app), Arc::new(Changes::to(phrases))).map_err(|e| e.to_string())
     }
 
     async fn show(&self, sink: &core::Endpoint, what: core::Shown) -> Result<(), String> {

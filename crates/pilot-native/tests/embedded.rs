@@ -146,6 +146,9 @@ impl InterfaceAdapter for Speaker {
     async fn show(&self, _: Endpoint, _: Showing) -> Result<(), CapabilityError> {
         unreachable!("it shows nothing")
     }
+    fn listen(&self, _: Endpoint, _: Option<InterfaceApp>, _: Arc<Changes>) -> Result<(), CapabilityError> {
+        unreachable!("it hears nothing")
+    }
 }
 
 /// The interface is the core's, made from what the device says it has (ADR 0015): a speaker, here, and so `speak` alone.

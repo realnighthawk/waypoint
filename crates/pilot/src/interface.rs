@@ -10,7 +10,11 @@ use rmcp::model::{CallToolResult, ContentBlock, JsonObject, Tool};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::adapter::{AdapterError, Session};
+use crate::adapter::{AdapterError, Session, Watch};
+
+/// Where a device says each phrase it hears while `hear` is followed (ADR 0012 decision 6): its words, or why it cannot go on. Nobody
+/// follows any more once it is closed: then stop listening.
+pub type Phrases = tokio::sync::mpsc::UnboundedSender<Result<String, String>>;
 
 /// The connection's name, the prefix of its tools.
 pub const CONNECTION: &str = "interface";
@@ -166,6 +170,8 @@ pub trait Interface: Send + Sync + 'static {
     ) -> Result<Heard, String>;
     async fn speak(&self, sink: &Endpoint, what: Speech) -> Result<(), String>;
     async fn show(&self, sink: &Endpoint, what: Shown) -> Result<(), String>;
+    /// Listens to `source` until nobody follows, saying the words of each phrase as it ends to `phrases`.
+    fn listen(&self, source: &Endpoint, app: Option<&App>, phrases: Phrases) -> Result<(), String>;
 }
 
 impl Endpoint {
@@ -229,6 +235,20 @@ impl Session for InterfaceSession {
         })
     }
 
+    /// Followed, `hear` says each phrase as it ends, in words, for as long as it is followed (ADR 0012 decision 6); the rest are read again
+    /// and again, as any tool.
+    fn watch(&self, tool: &str, arguments: Option<&JsonObject>) -> Option<Watch> {
+        if tool != "hear" {
+            return None;
+        }
+        let (phrases, watch) = tokio::sync::mpsc::unbounded_channel();
+        let arguments = Value::Object(arguments.cloned().unwrap_or_default());
+        if let Err(why) = self.listen(arguments, phrases.clone()) {
+            let _ = phrases.send(Err(why));
+        }
+        Some(watch)
+    }
+
     fn about(&self, tool: &str, arguments: Option<&JsonObject>) -> Option<String> {
         let arguments = Value::Object(arguments.cloned().unwrap_or_default());
         let hardware = self.0.hardware();
@@ -242,12 +262,12 @@ impl Session for InterfaceSession {
             "click" | "type" => arguments["id"].as_str().and_then(|id| self.0.control(id)),
             "see" => {
                 let asked: See = serde_json::from_value(arguments).ok()?;
-                let (source, app) = source(&hardware.sees, &hardware, &asked.source, asked.app.as_deref()).ok()?;
+                let (source, app) = source_of(&hardware.sees, &hardware, &asked.source, asked.app.as_deref()).ok()?;
                 Some(source.words(app.as_ref()))
             }
             "hear" => {
                 let asked: Hear = serde_json::from_value(arguments).ok()?;
-                let (source, app) = source(&hardware.hears, &hardware, &asked.source, asked.app.as_deref()).ok()?;
+                let (source, app) = source_of(&hardware.hears, &hardware, &asked.source, asked.app.as_deref()).ok()?;
                 Some(format!("{} for {} s", source.words(app.as_ref()), asked.seconds))
             }
             // Never what is said or shown, which is the agent's to the person.
@@ -325,6 +345,23 @@ struct Show {
 }
 
 impl InterfaceSession {
+    /// A followed `hear`: phrases, in words. `seconds` is each call's, and a follow has its own.
+    fn listen(&self, arguments: Value, phrases: Phrases) -> Result<(), String> {
+        let hardware = self.0.hardware();
+        if hardware.hears.is_empty() {
+            return Err(format!("{CONNECTION}__hear is not available"));
+        }
+        if !hardware.speech_to_words {
+            return Err("followed, hear gives what is said in words, and this device does not turn speech into words".to_owned());
+        }
+        let source = arguments["source"].as_str().ok_or("hear's arguments: source is required")?;
+        if !matches!(arguments["as"].as_str(), None | Some("words")) {
+            return Err("followed, hear gives what is said in words, a phrase at a time: as words".to_owned());
+        }
+        let (source, app) = source_of(&hardware.hears, &hardware, source, arguments["app"].as_str())?;
+        self.0.listen(&source, app.as_ref(), phrases)
+    }
+
     async fn run(&self, tool: &str, arguments: Value) -> Result<Vec<ContentBlock>, String> {
         let hardware = self.0.hardware();
         let parse = |what: &str| format!("{tool}'s arguments: {what}");
@@ -348,13 +385,13 @@ impl InterfaceSession {
             }
             "see" if !hardware.sees.is_empty() => {
                 let asked: See = serde_json::from_value(arguments).map_err(|e| parse(&e.to_string()))?;
-                let (source, app) = source(&hardware.sees, &hardware, &asked.source, asked.app.as_deref())?;
+                let (source, app) = source_of(&hardware.sees, &hardware, &asked.source, asked.app.as_deref())?;
                 let image = self.0.see(&source, app.as_ref(), LARGEST).await?;
                 Ok(vec![ContentBlock::image(base64::engine::general_purpose::STANDARD.encode(image), "image/jpeg")])
             }
             "hear" if !hardware.hears.is_empty() => {
                 let asked: Hear = serde_json::from_value(arguments).map_err(|e| parse(&e.to_string()))?;
-                let (source, app) = source(&hardware.hears, &hardware, &asked.source, asked.app.as_deref())?;
+                let (source, app) = source_of(&hardware.hears, &hardware, &asked.source, asked.app.as_deref())?;
                 if !(asked.seconds > 0.0 && asked.seconds <= LONGEST) {
                     return Err(format!("seconds must be more than 0 and at most {LONGEST}"));
                 }
@@ -427,7 +464,7 @@ fn app(hardware: &Hardware, named: &str) -> Result<App, String> {
 }
 
 /// The source asked for, and the app it is of.
-fn source(of: &[Endpoint], hardware: &Hardware, id: &str, app_named: Option<&str>) -> Result<(Endpoint, Option<App>), String> {
+fn source_of(of: &[Endpoint], hardware: &Hardware, id: &str, app_named: Option<&str>) -> Result<(Endpoint, Option<App>), String> {
     let source = of.iter().find(|one| one.id() == id).cloned().ok_or_else(|| format!("this device has no {id}"))?;
     let app = match (source.takes_app(), app_named) {
         (true, Some(named)) => Some(app(hardware, named)?),
@@ -566,8 +603,10 @@ fn definitions(hardware: &Hardware) -> Vec<Value> {
         }
         tools.push(json!({
             "name": "hear", "title": "Listen",
-            "description": format!("Listens to {} on this device for a while, and gives a recording{}.{}", what(&hardware.hears),
-                if hardware.speech_to_words { " or what was said in words" } else { "" }, notes(&hardware.hears)),
+            "description": format!("Listens to {} on this device for a while, and gives a recording{}.{}{}", what(&hardware.hears),
+                if hardware.speech_to_words { " or what was said in words" } else { "" },
+                if hardware.speech_to_words { " Followed (as words), it gives each phrase in words as it is said, for as long as it is followed." } else { "" },
+                notes(&hardware.hears)),
             "inputSchema": { "type": "object", "required": ["source", "seconds"], "properties": properties },
             "annotations": { "readOnlyHint": true, "openWorldHint": false }
         }));
@@ -659,6 +698,13 @@ mod tests {
         }
         async fn show(&self, _: &Endpoint, what: Shown) -> Result<(), String> {
             self.asked.lock().unwrap().push(format!("show {what:?}"));
+            Ok(())
+        }
+        fn listen(&self, source: &Endpoint, _: Option<&App>, phrases: Phrases) -> Result<(), String> {
+            self.asked.lock().unwrap().push(format!("listen {}", source.id()));
+            for said in ["hello", "how are you"] {
+                phrases.send(Ok(said.to_owned())).unwrap();
+            }
             Ok(())
         }
     }
@@ -766,6 +812,24 @@ mod tests {
             ],
             "only what passed the checks reached the device"
         );
+    }
+
+    #[tokio::test]
+    async fn followed_hear_says_each_phrase_in_words() {
+        let fake = Arc::new(Fake { hardware: mac(), ..Fake::default() });
+        let session = InterfaceSession(fake.clone());
+        let watch = |arguments: Value| session.watch("hear", arguments.as_object());
+        let mut phrases = watch(json!({ "source": "microphone", "as": "words" })).expect("hear is watched");
+        assert_eq!((phrases.recv().await, phrases.recv().await), (Some(Ok("hello".into())), Some(Ok("how are you".into()))));
+        let mut refused = watch(json!({ "source": "microphone", "as": "recording" })).unwrap();
+        assert!(refused.recv().await.unwrap().unwrap_err().contains("as words"));
+        let mut missing = watch(json!({ "source": "camera" })).unwrap();
+        assert!(missing.recv().await.unwrap().unwrap_err().contains("has no camera"));
+        assert!(session.watch("see", None).is_none(), "the rest are read again and again");
+        assert_eq!(*fake.asked.lock().unwrap(), ["listen microphone"]);
+        let deaf = InterfaceSession(Arc::new(Fake { hardware: Hardware { speech_to_words: false, ..mac() }, ..Fake::default() }));
+        let mut deaf = deaf.watch("hear", json!({ "source": "microphone" }).as_object()).unwrap();
+        assert!(deaf.recv().await.unwrap().unwrap_err().contains("does not turn speech into words"));
     }
 
     #[test]
