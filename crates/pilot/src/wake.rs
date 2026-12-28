@@ -41,7 +41,11 @@ pub enum Woken {
 
 /// Serves what woke this device: stays while it is linked and used, a little after its last call, and says what was done.
 pub async fn serve(state: &AppState) -> Woken {
-    let before = newest(state).await;
+    serve_after(state, newest(state).await).await
+}
+
+/// `serve`, saying the calls after the one with id `before`.
+async fn serve_after(state: &AppState, before: i64) -> Woken {
     let (began, mut linked_at, mut last_use) = (Instant::now(), None::<Instant>, None::<Instant>);
     let (mut link, mut activity) = (state.signals.linked.subscribe(), state.activity.subscribe());
     while began.elapsed() < AT_MOST {
@@ -143,17 +147,13 @@ mod tests {
         // Linked, and calls came: each once, oldest first, and the latest.
         let state = next();
         state.signals.linked.send_replace(Linked::Yes);
-        let used = tokio::spawn({
-            let state = state.clone();
-            async move { serve(&state).await }
-        });
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        let before = newest(&state).await;
         let agent = Some("https://claude.ai/oauth/claude-client.json");
         for (tool, detail) in [("where", "where this phone is"), ("steps", "your steps"), ("where", "where this phone is")] {
             record(&state.db, "location", tool, None, agent, Some(detail), Outcome::Ok).await;
         }
         let said = vec!["claude checked where this phone is.".to_owned(), "claude checked your steps.".to_owned()];
-        assert_eq!(used.await.unwrap(), Woken::Used { said, last: "claude checked where this phone is.".into() });
+        assert_eq!(serve_after(&state, before).await, Woken::Used { said, last: "claude checked where this phone is.".into() });
 
         // Linked while stopped: nothing ran.
         let state = next();
