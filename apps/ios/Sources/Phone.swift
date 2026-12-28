@@ -20,7 +20,10 @@ final class Phone {
     /// Whether iOS lets a notification wake this phone. Unknown until asked.
     private(set) var canNotify: Bool?
     private(set) var name = Station.name
-    let capabilities = Station.capabilities
+    /// What the person allows here: the app's capabilities, and the interface (ADR 0015).
+    let capabilities: [any Permitted] = Station.capabilities + [Station.interface]
+    /// What an agent shows the person through the interface, until they close it.
+    var shown: Showing?
     /// What agents prepared, for the person to start.
     private(set) var waiting = Handoff.waiting
     /// Alarms agents set, which are in no other list.
@@ -56,6 +59,8 @@ final class Phone {
     private init() {
         records = Records { [weak self] in self?.pilot }
         StopSession.stop = { session in await Phone.shared.stopSession(session) }
+        PhoneInterface.onScreen = { await MainActor.run { UIApplication.shared.applicationState == .active } }
+        PhoneInterface.showing = { what in await MainActor.run { Phone.shared.shown = what } }
     }
 
     /// On the screen again.
@@ -309,7 +314,7 @@ final class Phone {
         start()
     }
 
-    func allow(_ capability: any OnDevice) async {
+    func allow(_ capability: any Permitted) async {
         if !(await capability.ask()) { openSettings() } // refused, now or before: only there can it be changed
         refreshPermissions()
     }

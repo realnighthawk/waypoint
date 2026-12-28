@@ -68,6 +68,9 @@ targets:
         NSRemindersFullAccessUsageDescription: &reminders So the agents you allow can read your reminders, and add, change and complete them.
         NSAlarmKitUsageDescription: &alarms So the agents you allow can set alarms and timers for you. You see and cancel them in Waypoint.
         NSContactsUsageDescription: &people So the agents you allow can look up someone’s number or address by name.
+        NSCameraUsageDescription: So the agents you allow can look through this phone’s camera while Waypoint is open.
+        NSMicrophoneUsageDescription: So the agents you allow can listen through this phone’s microphone while Waypoint is open.
+        NSSpeechRecognitionUsageDescription: So what the microphone hears can be given to agents in words, made on this phone.
         NSLocationWhenInUseUsageDescription: &use So the agents you allow can ask where this phone is.
         NSLocationAlwaysAndWhenInUseUsageDescription: &always So the agents you allow can ask where this phone is, also while it is locked. You see each time they do.
         # A session the person accepted may follow location while the phone is locked: iOS keeps the app alive to deliver those.
