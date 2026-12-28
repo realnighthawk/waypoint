@@ -102,6 +102,8 @@ impl Changes {
 /// The app's capabilities by name, and MCP servers for every other address.
 pub struct Capabilities {
     pub offered: HashMap<String, Arc<dyn Capability>>,
+    /// The device's hardware, as the core's interface (ADR 0015), if it has any.
+    pub interface: Option<Arc<dyn pilot::interface::Interface>>,
     pub servers: McpAdapter,
 }
 
@@ -109,6 +111,9 @@ pub struct Capabilities {
 impl Adapter for Capabilities {
     async fn open(&self, connection: &str, target: &Target) -> Result<Arc<dyn Session>, AdapterError> {
         let Some(name) = target.url.strip_prefix(SCHEME) else { return self.servers.open(connection, target).await };
+        if let Some(interface) = self.interface.as_ref().filter(|_| name == pilot::interface::CONNECTION) {
+            return Ok(Arc::new(pilot::interface::InterfaceSession(interface.clone())));
+        }
         let capability = self.offered.get(name).ok_or_else(|| anyhow!("this app has no {name:?}"))?.clone();
         Ok(Arc::new(Open(capability)))
     }

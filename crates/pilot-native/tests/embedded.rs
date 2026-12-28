@@ -11,8 +11,8 @@ use std::{
 
 use axum::{Router, body::Body, http::Request};
 use pilot_native::{
-    CallOutcome, Caller, Capability, CapabilityError, Changes, ContentBlock, InUse, LinkState, Observer, Offer, Pilot, SessionSigns,
-    Settings,
+    AppControls, CallOutcome, Caller, Capability, CapabilityError, Changes, ContentBlock, Endpoint, EndpointKind, Hardware, Heard, InUse,
+    InterfaceAdapter, InterfaceApp, LinkState, Observer, Offer, Pilot, RecordingFormat, Saying, SessionSigns, Settings, Showing,
 };
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -90,7 +90,91 @@ fn start(dir: &std::path::Path, clock: Arc<Clock>, seen: Arc<Seen>) -> Arc<Pilot
         stopped: false,
     };
     let offer = Offer { name: "clock".into(), display_name: "Clock".into(), description: "Tells the time.".into(), capability: clock };
-    Pilot::start(settings, vec![offer], seen).unwrap()
+    Pilot::start(settings, vec![offer], None, seen).unwrap()
+}
+
+/// A device whose only hardware is a speaker with a voice of its own, which says what it said.
+#[derive(Default)]
+struct Speaker(Mutex<Vec<String>>);
+
+#[async_trait::async_trait]
+impl InterfaceAdapter for Speaker {
+    fn hardware(&self) -> Hardware {
+        let speaker = Endpoint { kind: EndpointKind::Speaker, name: None, only_while_open: false };
+        Hardware {
+            sees: vec![],
+            hears: vec![],
+            speaks: vec![speaker],
+            shows: vec![],
+            speech_to_words: false,
+            words_to_speech: true,
+            formats: vec![],
+            controls: false,
+            apps: vec![],
+        }
+    }
+    async fn read(&self, _: InterfaceApp, _: Option<String>, _: Option<String>) -> Result<AppControls, CapabilityError> {
+        unreachable!("it has no controls")
+    }
+    async fn press(&self, _: String) -> Result<AppControls, CapabilityError> {
+        unreachable!("it has no controls")
+    }
+    async fn type_into(&self, _: String, _: String, _: bool, _: bool) -> Result<AppControls, CapabilityError> {
+        unreachable!("it has no controls")
+    }
+    fn control(&self, _: String) -> Option<String> {
+        None
+    }
+    async fn see(&self, _: Endpoint, _: Option<InterfaceApp>, _: u32) -> Result<Vec<u8>, CapabilityError> {
+        unreachable!("it sees nothing")
+    }
+    async fn hear(
+        &self,
+        _: Endpoint,
+        _: Option<InterfaceApp>,
+        _: f64,
+        _: Option<RecordingFormat>,
+        _: bool,
+    ) -> Result<Heard, CapabilityError> {
+        unreachable!("it hears nothing")
+    }
+    async fn speak(&self, _: Endpoint, what: Saying) -> Result<(), CapabilityError> {
+        let Saying::Words { words } = what else { unreachable!("asked for words") };
+        self.0.lock().unwrap().push(words);
+        Ok(())
+    }
+    async fn show(&self, _: Endpoint, _: Showing) -> Result<(), CapabilityError> {
+        unreachable!("it shows nothing")
+    }
+}
+
+/// The interface is the core's, made from what the device says it has (ADR 0015): a speaker, here, and so `speak` alone.
+#[test]
+fn the_interface_is_made_from_what_the_device_has() {
+    let dir = tempfile::tempdir().unwrap();
+    let settings = Settings {
+        data_dir: dir.path().to_str().unwrap().into(),
+        secret_key: "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=".into(),
+        device_id: "kitchen".into(),
+        kind: "linux".into(),
+        tower_url: "http://127.0.0.1:9".into(),
+        sign_in_redirect: "waypoint:/signed-in".into(),
+        wake_url: None,
+        stopped: false,
+    };
+    let speaker = Arc::new(Speaker::default());
+    let pilot = Pilot::start(settings, vec![], Some(speaker.clone()), Arc::new(Seen::default())).unwrap();
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let offered = until(&pilot.app, "/api/tools/offered", |b| b["tools"].as_array().is_some_and(|t| !t.is_empty())).await;
+        let names: Vec<_> = offered["tools"].as_array().unwrap().iter().map(|t| t["name"].clone()).collect();
+        assert_eq!(names, [json!("speak")]);
+        let (_, services) = send(&pilot.app, "GET", "/api/services", Value::Null).await;
+        assert!(services["items"][0]["description"].as_str().unwrap().ends_with("On kitchen."), "{services}");
+        let (code, said) =
+            send(&pilot.app, "POST", "/api/tools/call", json!({ "name": "interface__speak", "arguments": { "words": "Dinner" } })).await;
+        assert_eq!((code, &said["content"][0]["text"]), (200, &json!("Said.")), "{said}");
+        assert_eq!(*speaker.0.lock().unwrap(), ["Dinner"]);
+    });
 }
 
 async fn send(app: &Router, method: &str, path: &str, body: Value) -> (u16, Value) {

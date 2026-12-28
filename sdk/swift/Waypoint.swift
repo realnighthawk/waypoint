@@ -9,10 +9,10 @@ enum Waypoint {
 
     /// Starts this device's Pilot, keeping its data in `folder` and sealing it with the key in this device's keychain.
     static func start(in folder: URL, device: String, kind: String, tower: String, wakeUrl: String? = nil, stopped: Bool,
-                      offers: [Offer], observer: any Observer) throws -> Pilot {
+                      offers: [Offer], interface: (any InterfaceAdapter)? = nil, observer: any Observer) throws -> Pilot {
         let settings = Settings(dataDir: folder.path(percentEncoded: false), secretKey: try SecretKey.load(), deviceId: device, kind: kind,
                                 towerUrl: tower, signInRedirect: "\(scheme):/signed-in", wakeUrl: wakeUrl, stopped: stopped)
-        return try Pilot.start(settings: settings, offers: offers, observer: observer)
+        return try Pilot.start(settings: settings, offers: offers, interface: interface, observer: observer)
     }
 
     /// Takes the person through signing in, in the browser (ADR 0009): the address it returned them with, for `finishSignIn`; none if
@@ -25,7 +25,7 @@ enum Waypoint {
     }
 
     /// The capabilities allowed now. One whose permission changed since `before` is opened again, so its tools are offered, or not.
-    static func allowed(_ capabilities: [any OnDevice], since before: Set<String>, on pilot: Pilot?) -> Set<String> {
+    static func allowed(_ capabilities: [any Permitted], since before: Set<String>, on pilot: Pilot?) -> Set<String> {
         let now = Set(capabilities.filter(\.allowed).map(\.name))
         for changed in now.symmetricDifference(before) { pilot?.reopen(name: changed) }
         return now

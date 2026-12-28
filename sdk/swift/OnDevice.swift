@@ -1,19 +1,24 @@
 import Foundation
 
-/// A capability as the app shows and offers it: what it is called, whether the person has allowed it, and how to ask them.
-protocol OnDevice: Capability {
+/// Something on the device the person allows, as the app shows it: what it is called, whether the person has allowed it, and how to ask
+/// them. A capability of the app's, or the interface (ADR 0015).
+protocol Permitted: Sendable {
     /// The connection's name in the Hub, and the prefix of its tools.
     var name: String { get }
     var title: String { get }
     var symbol: String { get }
     var summary: String { get }
-    /// Its tools, a JSON array of MCP definitions.
-    static var definitions: String { get }
     var allowed: Bool { get }
     /// Asks the person. False if they refused, or had before.
     func ask() async -> Bool
     /// Where in System Settings a refusal is changed.
     var privacyPane: String? { get }
+}
+
+/// A capability of the app's, as it offers it: its tools and how each runs.
+protocol OnDevice: Permitted, Capability {
+    /// Its tools, a JSON array of MCP definitions.
+    static var definitions: String { get }
     func run(_ tool: String, _ input: Data) async throws -> any Encodable
     /// Runs one for `caller`: for a capability that says who asked. Most need not.
     func run(_ tool: String, _ input: Data, for caller: Caller) async throws -> any Encodable

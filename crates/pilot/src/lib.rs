@@ -9,6 +9,7 @@ pub mod calls;
 pub mod connections;
 pub mod events;
 pub mod icons;
+pub mod interface;
 pub mod link;
 pub mod links;
 pub mod login;

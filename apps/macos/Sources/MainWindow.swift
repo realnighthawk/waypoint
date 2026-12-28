@@ -171,7 +171,7 @@ struct ConnectionsView: View {
     }
 
     /// The capability behind a connection, if the person has yet to allow it.
-    private func waiting(_ connection: ConnectionRecord) -> (any OnDevice)? {
+    private func waiting(_ connection: ConnectionRecord) -> (any Permitted)? {
         device.capabilities.first { $0.name == connection.name && !device.allowed.contains($0.name) }
     }
 
@@ -217,7 +217,7 @@ struct InterfaceApps: View {
 struct ConnectionRow: View {
     let connection: ConnectionRecord
     let tools: [ToolRecord]
-    let waiting: (any OnDevice)?
+    let waiting: (any Permitted)?
     let isOpen: Bool
     let toggleOpen: () -> Void
     let set: @MainActor (Bool) -> Void

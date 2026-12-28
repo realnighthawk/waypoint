@@ -3,6 +3,7 @@
 //! no other program on the device gets at a capability the person allowed this app alone.
 
 mod capability;
+mod interface;
 mod person;
 mod records;
 mod wake;
@@ -27,6 +28,9 @@ use tower::ServiceExt;
 
 pub use capability::{Caller, Capability, CapabilityError, Changes, ContentBlock};
 use capability::{Capabilities, SCHEME};
+pub use interface::{
+    AppControls, Endpoint, EndpointKind, Hardware, Heard, InterfaceAdapter, InterfaceApp, RecordingFormat, Saying, Showing,
+};
 use person::Told;
 pub use person::{InUse, LinkState, Observer, SessionMode, SessionSign, SessionSigns};
 pub use records::{CallOutcome, CallRecord, ConnectionRecord, ToolRecord, UsageRecord, agent_name, device_id};
@@ -100,10 +104,16 @@ pub struct Pilot {
 #[uniffi::export]
 impl Pilot {
     #[uniffi::constructor]
-    pub fn start(settings: Settings, offers: Vec<Offer>, observer: Arc<dyn Observer>) -> Result<Arc<Self>, StartError> {
+    /// Starts this device's Pilot with the app's capabilities, its hardware as the interface if it has any (ADR 0015), and the app's observer.
+    pub fn start(
+        settings: Settings,
+        offers: Vec<Offer>,
+        interface: Option<Arc<dyn InterfaceAdapter>>,
+        observer: Arc<dyn Observer>,
+    ) -> Result<Arc<Self>, StartError> {
         let started = || {
             let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
-            let (state, login, app) = runtime.block_on(start(settings, offers, observer))?;
+            let (state, login, app) = runtime.block_on(start(settings, offers, interface, observer))?;
             anyhow::Ok(Arc::new(Self { state, login, app, runtime: Some(runtime) }))
         };
         started().map_err(|e| StartError::Failed { reason: format!("{e:#}") })
@@ -217,7 +227,12 @@ impl Drop for Pilot {
     }
 }
 
-async fn start(settings: Settings, offers: Vec<Offer>, observer: Arc<dyn Observer>) -> anyhow::Result<(AppState, Arc<Login>, Router)> {
+async fn start(
+    settings: Settings,
+    offers: Vec<Offer>,
+    interface: Option<Arc<dyn InterfaceAdapter>>,
+    observer: Arc<dyn Observer>,
+) -> anyhow::Result<(AppState, Arc<Login>, Router)> {
     check_connection_name(&settings.device_id).context("the device's name")?;
     let dir = PathBuf::from(settings.data_dir);
     let icons = dir.join("icons");
@@ -228,6 +243,7 @@ async fn start(settings: Settings, offers: Vec<Offer>, observer: Arc<dyn Observe
     let sign_in = Arc::new(SignIn::new(db.clone(), sealer.clone(), None));
     let adapter = Capabilities {
         offered: offers.iter().map(|o| (o.name.clone(), o.capability.clone())).collect(),
+        interface: interface.clone().map(|i| Arc::new(interface::Driven(i)) as Arc<dyn pilot::interface::Interface>),
         servers: McpAdapter::new(sign_in.clone(), CALLER_SESSION_IDLE),
     };
     let icons = Arc::new(object_store::local::LocalFileSystem::new_with_prefix(icons)?);
@@ -237,14 +253,21 @@ async fn start(settings: Settings, offers: Vec<Offer>, observer: Arc<dyn Observe
     state.activity.set_stopped(settings.stopped);
     let app = router(state.clone()).merge(pilot::login::routes(login.clone(), state.signals.clone()));
 
-    for offer in &offers {
+    // The app's capabilities, and the interface, whose words are the core's.
+    let mut connections: Vec<(String, String, String)> =
+        offers.iter().map(|o| (o.name.clone(), o.display_name.clone(), o.description.clone())).collect();
+    if interface.is_some() {
+        let interface = pilot::interface::CONNECTION.to_owned();
+        connections.push((interface, pilot::interface::TITLE.to_owned(), pilot::interface::description(&settings.device_id)));
+    }
+    for (name, display_name, description) in &connections {
         // Connected when first offered. After that the person may have disconnected it in the Hub, and it stays so.
-        let new = services::get(&state.db, &offer.name).await?.is_none();
-        let service = json!({ "display_name": offer.display_name, "description": offer.description, "url": format!("{SCHEME}{}", offer.name),
+        let new = services::get(&state.db, name).await?.is_none();
+        let service = json!({ "display_name": display_name, "description": description, "url": format!("{SCHEME}{name}"),
                               "auth": { "kind": "none" }, "tags": ["device"] });
-        send(&app, "PUT", &format!("/api/services/{}", offer.name), service.to_string()).await?;
+        send(&app, "PUT", &format!("/api/services/{name}"), service.to_string()).await?;
         if new {
-            send(&app, "POST", "/api/connections", json!({ "name": offer.name }).to_string()).await?;
+            send(&app, "POST", "/api/connections", json!({ "name": name }).to_string()).await?;
         }
     }
     state.links.start_all().await?;

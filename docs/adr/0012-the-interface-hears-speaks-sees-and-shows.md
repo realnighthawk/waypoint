@@ -1,6 +1,7 @@
 # ADR 0012 — The interface hears, speaks, sees and shows
 
-- **Status:** accepted, 2026-12-27
+- **Status:** accepted, 2026-12-27; amended by [ADR 0015](0015-the-interface-is-the-cores.md): the interface is the core's, and a device
+says what hardware it has
 - **Builds on:** [ADR 0003](0003-identity-and-capabilities-come-in-through-adapters.md) (capabilities come in through adapters),
   [ADR 0006](0006-a-live-session-is-one-stream-with-modes.md) (follow and progress), [ADR 0011](0011-sessions-are-many-per-device.md) (many
   sessions per device). Apps' own features, a camera app's included, are a later ADR's.
