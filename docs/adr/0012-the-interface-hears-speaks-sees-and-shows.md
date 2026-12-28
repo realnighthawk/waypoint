@@ -3,7 +3,7 @@
 - **Status:** accepted, 2026-12-27
 - **Builds on:** [ADR 0003](0003-identity-and-capabilities-come-in-through-adapters.md) (capabilities come in through adapters),
   [ADR 0006](0006-a-live-session-is-one-stream-with-modes.md) (follow and progress), [ADR 0011](0011-sessions-are-many-per-device.md) (many
-  sessions per device). Apps' own features, a camera app's included, are ADR 0013's, to come.
+  sessions per device). Apps' own features, a camera app's included, are a later ADR's.
 
 ## Context
 
@@ -11,7 +11,7 @@ An agent reads and writes through a person's devices: their calendar, messages, 
 for its own hardware, it reads what a window shows and clicks and types in it. It cannot hear, speak, see or show. An agent that places a call
 through the device's tools has no ears or voice in it; one asked to look at something has no eyes.
 
-A device's hardware is the interface: its microphone and speaker, its camera, its screen. What an app does with them is the app's (ADR 0013). Each
+A device's hardware is the interface: its microphone and speaker, its camera, its screen. What an app does with them is the app's, a later ADR. Each
 platform allows some of the hardware to an app, not all: what is not allowed is not offered.
 
 A capability answers with text today (`Capability::call` gives a string), and so do a follow's changes and a progress step.
