@@ -105,7 +105,9 @@ final class ChromeCapability: Forbiddable, @unchecked Sendable {
           said(node.placeholder || node.getAttribute("aria-placeholder") || node.title || (input && ["button","submit"].includes(node.type) && node.value) || node.name);
         const checked = ["checkbox","radio"].includes(node.type) ? node.checked :
           ["aria-checked","aria-selected","aria-pressed"].map(name => node.getAttribute(name)).filter(v => v === "true" || v === "false").map(v => v === "true")[0];
-        const signature = JSON.stringify([tab, location.href, node.type, node.name, label, node.href, node.form?.action, checked, action]);
+        // What the control is, to tell it has changed since it was listed. Not the page's address: a page such as Maps rewrites it as it
+        // settles, and a page left for another takes its controls, and the ids kept on them, with it.
+        const signature = JSON.stringify([tab, node.type, node.name, label, node.href, node.form?.action, checked, action]);
         if (what === "read") {
           if (find && !label.toLowerCase().includes(find)) continue;
           if (controls.length === 200) { more = true; break; }
@@ -157,17 +159,26 @@ final class ChromeCapability: Forbiddable, @unchecked Sendable {
             if (go && input) node.form?.requestSubmit();
             return {result: "filled, and Return pressed"};
           }
-          // Everything a mouse does: many menus open as the button goes down, not on the click.
+          // Where a mouse would press it: in view, at its centre, on whatever is on top there when that is the control or inside it (an
+          // icon in an icon-only button), which is where a page that handles clicks for the whole document looks for what was pressed.
+          node.scrollIntoView({block: "center", inline: "center"});
           const box = node.getBoundingClientRect();
-          const mouse = {bubbles: true, cancelable: true, composed: true, view, button: 0, detail: 1, clientX: box.x + box.width / 2, clientY: box.y + box.height / 2};
-          for (const type of ["pointerdown", "mousedown", "pointerup", "mouseup"]) {
-            const buttons = type.endsWith("down") ? 1 : 0;
-            node.dispatchEvent(type.startsWith("pointer") ? new view.PointerEvent(type, {...mouse, buttons, pointerId: 1, pointerType: "mouse", isPrimary: true}) : new view.MouseEvent(type, {...mouse, buttons}));
+          const [x, y] = [box.x + box.width / 2, box.y + box.height / 2];
+          const top = node.ownerDocument.elementFromPoint(x, y);
+          const target = top && (top === node || node.contains(top)) ? top : node;
+          // Everything a mouse does, in its order: it comes over the control, goes down, and up. Many menus open as the button goes down.
+          const mouse = {cancelable: true, composed: true, view, button: 0, detail: 1, clientX: x, clientY: y};
+          for (const type of ["pointerover", "pointerenter", "mouseover", "mouseenter", "pointermove", "mousemove", "pointerdown", "mousedown", "pointerup", "mouseup"]) {
+            const [buttons, bubbles] = [type.endsWith("down") ? 1 : 0, !type.endsWith("enter")];
+            target.dispatchEvent(type.startsWith("pointer") ? new view.PointerEvent(type, {...mouse, bubbles, buttons, pointerId: 1, pointerType: "mouse", isPrimary: true})
+              : new view.MouseEvent(type, {...mouse, bubbles, buttons}));
           }
-          node.click();
+          if (typeof target.click === "function") target.click(); else target.dispatchEvent(new view.MouseEvent("click", {...mouse, bubbles: true}));
           return {result: "click dispatched"};
         }
       }
+      // Those whose label is what was asked for come first: "Save" before "Saved".
+      if (find) controls.sort((a, b) => (b.label.toLowerCase() === find) - (a.label.toLowerCase() === find));
       return what === "read" ? {controls, more} : stale;
     }
     """#
@@ -233,7 +244,15 @@ final class ChromeCapability: Forbiddable, @unchecked Sendable {
         if (!result || result.error) throw new Error(result && result.error || "Read the page again before retrying");
         return result;
       }
-      if (["click", "fill", "choose"].includes(what)) return JSON.stringify(interactWithPage());
+      if (["click", "fill", "choose"].includes(what)) {
+        // A page only draws what it shows, and Chrome holds back a hidden tab: what a click opens would never appear. So a tab acted on is
+        // brought to the front of its window first (not the window to the front of the screen), and given a moment to be shown.
+        if (w.activeTabIndex() - 1 !== at) {
+          w.activeTabIndex = at + 1;
+          for (let i = 0; i < 20 && tab.execute({ javascript: "document.visibilityState" }) !== "visible"; i++) delay(0.05);
+        }
+        return JSON.stringify(interactWithPage());
+      }
       if (what === "read") {
         for (let i = 0; i < 40 && tab.loading(); i++) delay(0.25);
         const said = tab.execute({ javascript: "(" + pageText.toString() + ")()" });
@@ -267,19 +286,19 @@ extension ChromeCapability {
     [
       {"name":"list_tabs","title":"List tabs","description":"The tabs open in the person's Chrome, with their ids. active is the one showing in its window. Incognito windows are left out.",
        "inputSchema":{"type":"object","properties":{}},"annotations":{"readOnlyHint":true}},
-      {"name":"open_page","title":"Open a page","description":"Opens a web page in a new tab, signed in as the person is, without moving them from the tab they are on. Waits for it to load, and gives the tab's id.",
+      {"name":"open_page","title":"Open a page","description":"Opens a web page in a new tab, signed in as the person is, without moving them from the tab they are on. Waits for it to load, and gives the tab's id. click, fill and choose bring it to the front of its window, as a page draws only what is shown.",
        "inputSchema":{"type":"object","required":["url"],"properties":{"url":{"type":"string","format":"uri","description":"A whole http or https address."}}},
        "annotations":{"readOnlyHint":false,"destructiveHint":false,"openWorldHint":true}},
-      {"name":"read_page","title":"Read a page","description":"The text of a tab's page. A long page comes in parts: when next is given, ask again with it as start. Set controls to true for up to 200 things to use on it: links and buttons to click, fields to fill, lists to choose from, with what each holds now. When more_controls is true, or on a busy page, give find.",
+      {"name":"read_page","title":"Read a page","description":"The text of a tab's page. A long page comes in parts: when next is given, ask again with it as start. Set controls to true for up to 200 things to use on it: links and buttons to click, fields to fill, lists to choose from, with what each holds now. When more_controls is true, or on a busy page, give find: controls whose label is exactly it come first.",
        "inputSchema":{"type":"object","required":["id"],"properties":{"id":{"type":"string","description":"The tab's id."},"start":{"type":"integer","minimum":0},"controls":{"type":"boolean"},"find":{"type":"string","description":"Only controls with this in their label."}}},
        "annotations":{"readOnlyHint":true,"openWorldHint":true}},
-      {"name":"click","title":"Click a page control","description":"Click a link, button, checkbox, tab or menu item from read_page. May submit a form. Read the page again to check the result: a menu's items are listed only once it is open.",
+      {"name":"click","title":"Click a page control","description":"Click a link, button, checkbox, tab or menu item from read_page, as a mouse would at its centre. Brings its tab to the front of its window first. May submit a form. Read the page again to check the result: a menu's items are listed only once it is open.",
        "inputSchema":{"type":"object","required":["id","element"],"properties":{"id":{"type":"string","description":"Tab id."},"element":{"type":"string","description":"Control id from read_page."}}},
        "annotations":{"readOnlyHint":false,"destructiveHint":true,"openWorldHint":true}},
-      {"name":"fill","title":"Fill a field","description":"Replace what a field or a text editor holds. A date is written 2026-01-31, a time 14:05. Not for passwords. The site may act on changes immediately.",
+      {"name":"fill","title":"Fill a field","description":"Replace what a field or a text editor holds. A date is written 2026-01-31, a time 14:05. Not for passwords. Brings its tab to the front of its window first. The site may act on changes immediately.",
        "inputSchema":{"type":"object","required":["id","element","text"],"properties":{"id":{"type":"string","description":"Tab id."},"element":{"type":"string","description":"Control id from read_page."},"text":{"type":"string"},"enter":{"type":"boolean","description":"Press Return after, which searches, sends or submits on many pages."}}},
        "annotations":{"readOnlyHint":false,"destructiveHint":true,"openWorldHint":true}},
-      {"name":"choose","title":"Choose from a list","description":"Choose an option in a drop-down list from read_page. The site may act on it immediately, and show more fields: read the page again.",
+      {"name":"choose","title":"Choose from a list","description":"Choose an option in a drop-down list from read_page. Brings its tab to the front of its window first. The site may act on it immediately, and show more fields: read the page again.",
        "inputSchema":{"type":"object","required":["id","element","option"],"properties":{"id":{"type":"string","description":"Tab id."},"element":{"type":"string","description":"Control id from read_page."},"option":{"type":"string","description":"As listed in its options."}}},
        "annotations":{"readOnlyHint":false,"destructiveHint":true,"openWorldHint":true}},
       {"name":"close_tab","title":"Close a tab","description":"Closes a tab. What was typed in its page and not sent is lost.",
