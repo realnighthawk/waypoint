@@ -88,7 +88,7 @@ final class Device {
         (pilot, status, inUse, account, sessions) = (nil, .connecting, [], nil, SessionSigns(seq: 0, asks: [], running: []))
         name = Self.ownName
         do {
-            let folder = URL.applicationSupportDirectory.appending(path: "Waypoint", directoryHint: .isDirectory)
+            let folder = URL.applicationSupportDirectory.appending(path: Self.variant.map { "Waypoint \($0)" } ?? "Waypoint", directoryHint: .isDirectory)
             pilot = try Waypoint.start(in: folder, device: name, kind: "mac", tower: tower, stopped: stopped, offers: capabilities.compactMap { ($0 as? any OnDevice)?.offer(on: name) }, interface: capabilities.lazy.compactMap { $0 as? any InterfaceAdapter }.first, observer: Listener { [weak self] state in
                 Task { @MainActor in await self?.linkChanged(to: state) }
             } used: { [weak self] calls in
@@ -137,7 +137,14 @@ final class Device {
     func refreshPermissions() {
         let now = Waypoint.allowed(capabilities, since: allowed, on: pilot)
         allowed = now
+        // A camera plugged in, a microphone refused: the interface's tools are made again from what this Mac has now (ADR 0015).
+        let has = capabilities.lazy.compactMap { $0 as? any InterfaceAdapter }.first?.hardware()
+        if has != hardware {
+            hardware = has
+            pilot?.reopen(name: "interface")
+        }
     }
+    @ObservationIgnored private var hardware: Hardware?
 }
 
 extension Device {
@@ -221,5 +228,14 @@ extension Device {
     }
 
     /// This Mac's own name, as Tower takes one.
-    nonisolated static var ownName: String { deviceId(name: Host.current().localizedName ?? "") ?? "mac" }
+    nonisolated static var ownName: String {
+        let name = deviceId(name: Host.current().localizedName ?? "") ?? "mac"
+        return variant.map { "\(name)-\($0)" } ?? name
+    }
+
+    /// A build to try beside the one in use (`WAYPOINT_VARIANT=test build.sh`): its bundle id ends in it, and it keeps a folder and a name of
+    /// its own, so it is another device, and the one in use is left as it is.
+    nonisolated static let variant: String? = Bundle.main.bundleIdentifier.flatMap { id in
+        id.hasPrefix(Waypoint.scheme + ".") ? deviceId(name: String(id.dropFirst(Waypoint.scheme.count + 1))) : nil
+    }
 }

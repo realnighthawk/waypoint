@@ -24,11 +24,13 @@ final class InterfaceCapability: Permitted, InterfaceAdapter, @unchecked Sendabl
     }
 
     let name = InterfaceCapability.connection, title = "Interface", symbol = "macwindow.and.cursorarrow"
-    let summary = "Read, press and type in the apps you add."
-    // shortcut: no camera, display, microphone, sound, speaker or screen yet (ADR 0015 step 3).
+    let summary = "See, hear, speak and show with this Mac, and read, press and type in the apps you add."
+    /// What this Mac has: its cameras, screen, microphone, sound and speaker as macOS lets Waypoint have them, and apps' controls once
+    /// Accessibility is allowed. The apps are the ones the person added, for their windows and sound too.
     func hardware() -> Hardware {
-        let apps = allowed ? Self.apps.map { InterfaceApp(id: $0, name: Self.name(of: $0)) } : []
-        return Hardware(sees: [], hears: [], speaks: [], shows: [], speechToWords: false, wordsToSpeech: false, formats: [], controls: allowed, apps: apps)
+        let (sees, hears, speaks, shows) = MacHardware.endpoints()
+        return Hardware(sees: sees, hears: hears, speaks: speaks, shows: shows, speechToWords: MacHardware.speechToWords, wordsToSpeech: true,
+                        formats: [.wav, .m4a], controls: allowed, apps: Self.apps.map { InterfaceApp(id: $0, name: Self.name(of: $0)) })
     }
     let privacyPane: String? = "Privacy_Accessibility"
     var allowed: Bool { Accessibility.allowed }
@@ -63,12 +65,14 @@ final class InterfaceCapability: Permitted, InterfaceAdapter, @unchecked Sendabl
         }
     }
 
-    func see(source: Endpoint, app: InterfaceApp?, largest: UInt32) async throws -> Data { throw failed("this Mac does not see yet") }
-    func hear(source: Endpoint, app: InterfaceApp?, seconds: Double, recording: RecordingFormat?, words: Bool) async throws -> Heard {
-        throw failed("this Mac does not hear yet")
+    func see(source: Endpoint, app: InterfaceApp?, largest: UInt32) async throws -> Data {
+        try await answering { try await MacHardware.see(source, app: app, largest: largest) }
     }
-    func speak(sink: Endpoint, what: Saying) async throws { throw failed("this Mac does not speak yet") }
-    func show(sink: Endpoint, what: Showing) async throws { throw failed("this Mac does not show yet") }
+    func hear(source: Endpoint, app: InterfaceApp?, seconds: Double, recording: RecordingFormat?, words: Bool) async throws -> Heard {
+        try await answering { try await MacHardware.hear(source, app: app, seconds: seconds, recording: recording, words: words) }
+    }
+    func speak(sink: Endpoint, what: Saying) async throws { try await answering { try await MacHardware.speak(what) } }
+    func show(sink: Endpoint, what: Showing) async throws { try await answering { try await MacHardware.show(what) } }
 
     /// What went wrong, in words for the agent.
     private func answering<T>(_ work: () async throws -> T) async throws -> T {
