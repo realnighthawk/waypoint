@@ -15,8 +15,8 @@ settings:
     STRIP_STYLE: non-global
     ENABLE_HARDENED_RUNTIME: true
     ARCHS: arm64
-    MARKETING_VERSION: "1.6"
-    CURRENT_PROJECT_VERSION: 6
+    MARKETING_VERSION: "1.7"
+    CURRENT_PROJECT_VERSION: 7
     SWIFT_INCLUDE_PATHS: $(SRCROOT)/Generated/Modules
     LIBRARY_SEARCH_PATHS: $(SRCROOT)/Generated
     OTHER_LDFLAGS: [-lpilot_native, -framework, SystemConfiguration, -framework, Security]
