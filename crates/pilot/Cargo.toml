@@ -26,6 +26,7 @@ serde.workspace = true
 serde_json.workspace = true
 sqlx = { workspace = true, features = ["sqlite"] }
 thiserror.workspace = true
+image.workspace = true
 unicode-normalization.workspace = true
 tokio.workspace = true
 tracing.workspace = true
@@ -42,3 +43,5 @@ testcontainers.workspace = true
 tower.workspace = true
 futures-util.workspace = true
 waypoint-tower.workspace = true
+# Time paused in tests that wait as a device does, with no database to race it.
+tokio = { workspace = true, features = ["test-util"] }

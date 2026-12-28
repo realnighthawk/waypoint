@@ -26,7 +26,7 @@ const TOOLS: usize = 330;
 /// How many changes the agents hear of, each listing the tools again.
 const ROUNDS: u32 = 200;
 
-type Pushes = Arc<Mutex<Option<tokio::sync::mpsc::UnboundedSender<Result<String, String>>>>>;
+type Pushes = Arc<Mutex<Option<tokio::sync::mpsc::UnboundedSender<Result<Vec<rmcp::model::ContentBlock>, String>>>>>;
 
 /// A device as large as a home, with one tool that says its own changes, for follows.
 struct Home {
@@ -132,7 +132,7 @@ async fn tower_under_the_traffic_it_has_in_use() {
             pilot.send(Method::POST, "/api/sessions/accept", None).await;
             pilot.until("/api/sessions", |v| v["session"].is_object()).await;
             for word in 1..=5u64 {
-                pushes.lock().unwrap().clone().unwrap().send(Ok(format!("change {word}"))).unwrap();
+                pushes.lock().unwrap().clone().unwrap().send(Ok(vec![rmcp::model::ContentBlock::text(format!("change {word}"))])).unwrap();
                 one.call("follow", Some(args(json!({ "session": id, "after": word - 1 })))).await.unwrap();
             }
             pilot.send(Method::POST, "/api/sessions/stop", None).await;

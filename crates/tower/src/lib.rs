@@ -62,7 +62,7 @@ impl Tower {
 
     /// Takes what a device said of a session over its link (`Up::Follow`): that the person accepted it, a change, or how it ended. Only of
     /// a session on that device: the link says which device speaks, and another's session is not its to accept or end. False: it was not.
-    pub async fn session_said(&self, device: &str, session: &str, state: FollowState, seq: u64, text: Option<String>) -> bool {
+    pub async fn session_said(&self, device: &str, session: &str, state: FollowState, seq: u64, text: Option<String>, media: u32) -> bool {
         if !self.devices.holds(device, session) {
             // One another took the place of, which a device says the end of again on each link, is simply over; another device's is not
             // this one's to speak of.
@@ -81,7 +81,7 @@ impl Tower {
         if let Err(e) = kept {
             tracing::error!(session, error = %e, "keeping what a device said of a session");
         }
-        self.devices.say(session, state, seq, text);
+        self.devices.say(session, state, seq, text, media);
         // Said to whoever waits on it: an agent's `follow` call, and the Hub's own view of the device.
         self.committed.send_replace(());
         true

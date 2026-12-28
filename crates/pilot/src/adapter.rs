@@ -22,8 +22,9 @@ pub enum AdapterError {
     Failed(#[from] anyhow::Error),
 }
 
-/// What a watched tool says as it changes: each answer, or why it cannot go on (`Session::watch`).
-pub type Watch = tokio::sync::mpsc::UnboundedReceiver<Result<String, String>>;
+/// What a watched tool says as it changes: each answer, as the tool would give it (words, an image, a recording), or why it cannot go on
+/// (`Session::watch`).
+pub type Watch = tokio::sync::mpsc::UnboundedReceiver<Result<Vec<rmcp::model::ContentBlock>, String>>;
 
 #[async_trait]
 pub trait Adapter: Send + Sync + 'static {
