@@ -1,6 +1,6 @@
 import Foundation
 
-// What the Mac's calendar and reminders are used for here, in words for this phone's notification and activity.
+// What the calendar and reminders are used for, in words for the person's log, on a Mac and on a phone alike.
 
 private struct Titled: Decodable { let title: String? }
 

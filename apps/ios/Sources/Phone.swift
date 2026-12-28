@@ -295,14 +295,12 @@ final class Phone {
 
     /// Signs in through the browser. Closing it is an answer, not a problem.
     func signIn(in browser: WebAuthenticationSession) async throws {
-        guard let pilot, let url = URL(string: try await pilot.signIn()) else { throw failed("Waypoint is not running") }
-        do {
-            let returned = try await browser.authenticate(using: url, callback: .customScheme(Station.scheme), additionalHeaderFields: [:])
-            // The app may have slept while the browser was open.
-            if self.pilot == nil { start() }
-            try await (self.pilot ?? pilot).finishSignIn(returned: returned.absoluteString)
-            link = .connecting
-        } catch ASWebAuthenticationSessionError.canceledLogin {} catch is CancellationError {}
+        guard let pilot else { throw failed("Waypoint is not running") }
+        guard let returned = try await Waypoint.signIn(with: pilot, in: browser) else { return }
+        // The app may have slept while the browser was open.
+        if self.pilot == nil { start() }
+        try await (self.pilot ?? pilot).finishSignIn(returned: returned)
+        link = .connecting
     }
 
     func signOut() async throws {
@@ -319,8 +317,7 @@ final class Phone {
     func openSettings() { UIApplication.shared.open(URL(string: UIApplication.openSettingsURLString)!) }
 
     private func refreshPermissions() {
-        let now = Set(capabilities.filter(\.allowed).map(\.name))
-        for changed in now.symmetricDifference(allowed) { pilot?.reopen(name: changed) }
+        let now = Waypoint.allowed(capabilities, since: allowed, on: pilot)
         (allowed, Station.allowed) = (now, now)
     }
 

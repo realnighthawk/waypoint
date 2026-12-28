@@ -275,6 +275,12 @@ final class InterfaceTests: XCTestCase {
 }
 
 final class RecordsTests: XCTestCase {
+    /// The calendar and reminders say what a call is about on a Mac too, as on a phone (ADR 0014).
+    func testTheCalendarSaysWhatACallIsAbout() throws {
+        XCTAssertEqual(try CalendarCapability().about(tool: "create_event", arguments: #"{"title":"Dentist"}"#), "“Dentist” to your calendar")
+        XCTAssertEqual(try RemindersCapability().about(tool: "list_reminders", arguments: "{}"), "your reminders")
+    }
+
     /// Pilot names agents (ADR 0013); the app only shows the name.
     func testAnAgentIsNamedByPilot() {
         XCTAssertEqual(Agent(id: "https://hub.example/oauth/some-app-client.json", connections: [], lastCall: nil).name, "some-app")
