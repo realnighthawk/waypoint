@@ -823,11 +823,12 @@ pub struct Which {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// A Pilot with nothing connected, for a session to run on.
-    async fn state() -> AppState {
+    /// A device's state with nothing connected, for a test.
+    pub(crate) async fn state() -> AppState {
         let dir = tempfile::tempdir().unwrap();
         let db = crate::store::open(&dir.path().join("pilot.db")).await.unwrap();
         let sealer = crate::secrets::Sealer::from_base64("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=").unwrap();

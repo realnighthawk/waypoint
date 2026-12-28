@@ -42,3 +42,5 @@ testcontainers.workspace = true
 tower.workspace = true
 futures-util.workspace = true
 waypoint-tower.workspace = true
+# Time paused in tests that wait as a device does (`wake`).
+tokio = { workspace = true, features = ["test-util"] }

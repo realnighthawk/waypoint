@@ -46,17 +46,8 @@ enum Station {
 
     /// Links for a moment, so Tower hears whether this phone can be woken. False if it could not.
     static func tellTower() async -> Bool {
-        let (states, heard) = AsyncStream.makeStream(of: LinkState.self)
-        guard let pilot = try? start(Listener { heard.yield($0) } used: { _ in }) else { return false }
-        let linked = await withTaskGroup(of: Bool.self) { group in
-            group.addTask { for await state in states where state != .connecting { return state == .linked }; return false }
-            group.addTask { try? await Task.sleep(for: .seconds(10)); return false }
-            defer { group.cancelAll() }
-            return await group.next() ?? false
-        }
-        if linked { try? await Task.sleep(for: .milliseconds(700)) } // what it offers follows the link
-        withExtendedLifetime(pilot) {}
-        return linked
+        guard let pilot = try? start(Listener { _ in } used: { _ in }) else { return false }
+        return await pilot.tellTower()
     }
 
     /// What wakes this phone when posted to, once the hub has given it.

@@ -49,7 +49,7 @@ device's adapters cannot all be Rust crates.
 
 ## Build order
 
-Each step is its own change, from an audit of both apps (2026-12-28).
+Each step is its own change, from an audit of both apps (2026-12-28). All six are done: #58, #59, #60, #61, #62 and the wake.
 
 1. **The person's side, pushed.** A core trait for the link, the calls in use and the sessions and asks; `pilot-native` and `pilot-server`
    take it, and the apps' two-second reading of `/api/sessions` goes. A session keeps who asked, and says its words, its connection and tool,

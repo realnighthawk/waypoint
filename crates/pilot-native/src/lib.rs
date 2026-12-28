@@ -5,6 +5,7 @@
 mod capability;
 mod person;
 mod records;
+mod wake;
 
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
@@ -29,6 +30,7 @@ use capability::{Capabilities, SCHEME};
 use person::Told;
 pub use person::{InUse, LinkState, Observer, SessionMode, SessionSign, SessionSigns};
 pub use records::{CallOutcome, CallRecord, ConnectionRecord, ToolRecord, UsageRecord, agent_name, device_id};
+pub use wake::Woken;
 
 uniffi::setup_scaffolding!();
 

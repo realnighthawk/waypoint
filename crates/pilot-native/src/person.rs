@@ -120,24 +120,28 @@ impl Person for Told {
     }
 
     fn sessions(&self, now: &sessions::Signs) {
-        let sign = |s: &sessions::Sign| SessionSign {
-            id: s.id.clone(),
-            mode: match s.mode {
-                sessions::AskMode::Follow => SessionMode::Follow,
-                sessions::AskMode::Progress => SessionMode::Progress,
-            },
-            connection: s.connection.clone(),
-            tool: s.tool.clone(),
-            agent: s.agent.clone(),
-            agent_name: s.agent_name.clone(),
-            headline: s.headline.clone(),
-            seconds: s.seconds,
-            ends_at: s.ends_at.map(|at| SystemTime::UNIX_EPOCH + Duration::from_secs(at)),
-            step: s.step.clone(),
-        };
         let now = SessionSigns { seq: now.seq, asks: now.asks.iter().map(sign).collect(), running: now.running.iter().map(sign).collect() };
         if let Err(e) = self.0.sessions_changed(now) {
             tracing::warn!(error = %e, "the app did not take the sessions");
         }
+    }
+}
+
+/// A sign in the app's own type.
+pub(crate) fn sign(s: &sessions::Sign) -> SessionSign {
+    SessionSign {
+        id: s.id.clone(),
+        mode: match s.mode {
+            sessions::AskMode::Follow => SessionMode::Follow,
+            sessions::AskMode::Progress => SessionMode::Progress,
+        },
+        connection: s.connection.clone(),
+        tool: s.tool.clone(),
+        agent: s.agent.clone(),
+        agent_name: s.agent_name.clone(),
+        headline: s.headline.clone(),
+        seconds: s.seconds,
+        ends_at: s.ends_at.map(|at| SystemTime::UNIX_EPOCH + Duration::from_secs(at)),
+        step: s.step.clone(),
     }
 }
