@@ -7,15 +7,26 @@ use tokio::time::Instant;
 
 use crate::{api::AppState, link::Linked, person, sessions::Sign};
 
-/// The most a wake may take: iOS gives a notification about 30 seconds.
-const AT_MOST: Duration = Duration::from_secs(24);
-/// How long it stays, once linked, for the call it was woken for; and after the last call, for another.
-const FOR_THE_FIRST: Duration = Duration::from_secs(8);
-const FOR_ANOTHER: Duration = Duration::from_secs(3);
-/// How often it looks.
-const LOOK: Duration = Duration::from_millis(100);
-/// Linked this long while stopped, nothing will run.
-const OFF_AFTER: Duration = Duration::from_secs(1);
+/// How long a wake waits for each thing.
+struct Pace {
+    /// The most it may take: iOS gives a notification about 30 seconds.
+    at_most: Duration,
+    /// How long it stays, once linked, for the call it was woken for; and after the last call, for another.
+    for_the_first: Duration,
+    for_another: Duration,
+    /// How often it looks.
+    look: Duration,
+    /// Linked this long while stopped, nothing will run.
+    off_after: Duration,
+}
+
+const DEVICE: Pace = Pace {
+    at_most: Duration::from_secs(24),
+    for_the_first: Duration::from_secs(8),
+    for_another: Duration::from_secs(3),
+    look: Duration::from_millis(100),
+    off_after: Duration::from_secs(1),
+};
 /// How long telling Tower waits for the link, and after it, for what it offers to follow.
 const TELLING: Duration = Duration::from_secs(10);
 const OFFERED: Duration = Duration::from_millis(700);
@@ -41,15 +52,15 @@ pub enum Woken {
 
 /// Serves what woke this device: stays while it is linked and used, a little after its last call, and says what was done.
 pub async fn serve(state: &AppState) -> Woken {
-    serve_after(state, newest(state).await).await
+    serve_after(state, newest(state).await, &DEVICE).await
 }
 
-/// `serve`, saying the calls after the one with id `before`.
-async fn serve_after(state: &AppState, before: i64) -> Woken {
+/// `serve`, saying the calls after the one with id `before`, at `pace`.
+async fn serve_after(state: &AppState, before: i64, pace: &Pace) -> Woken {
     let (began, mut linked_at, mut last_use) = (Instant::now(), None::<Instant>, None::<Instant>);
     let (mut link, mut activity) = (state.signals.linked.subscribe(), state.activity.subscribe());
-    while began.elapsed() < AT_MOST {
-        tokio::time::sleep(LOOK).await;
+    while began.elapsed() < pace.at_most {
+        tokio::time::sleep(pace.look).await;
         let now = Instant::now();
         match &*link.borrow_and_update() {
             Linked::SignedOut | Linked::Waiting(_) => return Woken::SignedOut,
@@ -65,11 +76,11 @@ async fn serve_after(state: &AppState, before: i64) -> Woken {
         if let Some(ask) = state.sessions.signs().await.asks.pop() {
             return Woken::Asked(ask);
         }
-        if state.activity.stopped() && now - linked_at > OFF_AFTER {
+        if state.activity.stopped() && now - linked_at > pace.off_after {
             return Woken::Off;
         }
         let quiet = now - last_use.map_or(linked_at, |used| used.max(linked_at));
-        if quiet > if last_use.is_none() { FOR_THE_FIRST } else { FOR_ANOTHER } {
+        if quiet > if last_use.is_none() { pace.for_the_first } else { pace.for_another } {
             break;
         }
     }
@@ -126,26 +137,27 @@ mod tests {
     use super::*;
     use crate::calls::{Outcome, record};
 
+    /// A wake's pace, quicker.
+    const QUICK: Pace = Pace {
+        at_most: Duration::from_millis(1500),
+        for_the_first: Duration::from_millis(300),
+        for_another: Duration::from_millis(100),
+        look: Duration::from_millis(10),
+        off_after: Duration::from_millis(100),
+    };
+
     #[tokio::test]
     async fn a_wake_says_what_was_done_or_why_nothing_was() {
-        // Their databases opened with the clock running; then the clock is the test's, so a wake's seconds pass at once.
-        let mut states = Vec::new();
-        for _ in 0..4 {
-            let state = crate::sessions::tests::state().await;
-            newest(&state).await;
-            states.push(state);
-        }
-        tokio::time::pause();
-        let mut states = states.into_iter();
-        let mut next = || states.next().unwrap();
+        let fresh = crate::sessions::tests::state;
+        let serve = async |state: &AppState| serve_after(state, newest(state).await, &QUICK).await;
 
         // Never linked: why not.
-        let state = next();
+        let state = fresh().await;
         state.signals.linked.send_replace(Linked::No("no network".into()));
         assert_eq!(serve(&state).await, Woken::CouldNotConnect("no network".into()));
 
         // Linked, and calls came: each once, oldest first, and the latest.
-        let state = next();
+        let state = fresh().await;
         state.signals.linked.send_replace(Linked::Yes);
         let before = newest(&state).await;
         let agent = Some("https://claude.ai/oauth/claude-client.json");
@@ -153,16 +165,16 @@ mod tests {
             record(&state.db, "location", tool, None, agent, Some(detail), Outcome::Ok).await;
         }
         let said = vec!["claude checked where this phone is.".to_owned(), "claude checked your steps.".to_owned()];
-        assert_eq!(serve_after(&state, before).await, Woken::Used { said, last: "claude checked where this phone is.".into() });
+        assert_eq!(serve_after(&state, before, &QUICK).await, Woken::Used { said, last: "claude checked where this phone is.".into() });
 
         // Linked while stopped: nothing ran.
-        let state = next();
+        let state = fresh().await;
         state.activity.set_stopped(true);
         state.signals.linked.send_replace(Linked::Yes);
         assert_eq!(serve(&state).await, Woken::Off);
 
         // Signed out.
-        let state = next();
+        let state = fresh().await;
         state.signals.linked.send_replace(Linked::SignedOut);
         assert_eq!(serve(&state).await, Woken::SignedOut);
         assert!(!tell_tower(&state).await);
