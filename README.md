@@ -108,6 +108,7 @@ To update, pull, build and install again; the app keeps its settings.
 - [ADR 0013: The core holds what is shared; an adapter holds only its device's](docs/adr/0013-the-core-holds-what-is-shared.md)
 - [ADR 0014: Adapters implement the core's interface, in process, through an SDK per language](docs/adr/0014-adapters-implement-the-core-through-an-sdk.md)
 - [ADR 0015: The interface is the core's; a device says what hardware it has](docs/adr/0015-the-interface-is-the-cores.md)
+- [ADR 0016: A Pilot of your own: the core, served with your adapters, as a device of its own](docs/adr/0016-a-pilot-of-your-own.md)
 
 ## Build
 

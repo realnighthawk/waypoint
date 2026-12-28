@@ -6,7 +6,9 @@ use std::time::{Duration, SystemTime};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::json;
 
-use crate::{Pilot, RequestError, send};
+use pilot::api::send;
+
+use crate::{Pilot, RequestError};
 
 /// How a call went.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, uniffi::Enum)]
