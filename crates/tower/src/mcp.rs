@@ -38,7 +38,10 @@ const INSTRUCTIONS: &str = "Tools on the person's own devices (Mac, iPhone, serv
 a service at home. Some only prepare a thing that the person starts with a tap: say it waits for their tap, never that it was sent or done. Ask once \
 and use the answer: every call shows on the device and wakes a phone, so never call over and over to watch something. To watch something as it changes, \
 start `follow`, then wait on its session for each change until it ends. To let the person see what you are doing on something long, start `progress` \
-on their device, send your steps to its session, and end it when you are done. \
+on their device, send your steps to its session, and end it when you are done. Several sessions can run at once. \
+`see`, `hear`, `speak` and `show` use a device's own camera, screen, microphone and speaker, only for what the person asked: whoever is near hears \
+and sees them. `hear` gives words with `as: words`; followed, it gives each phrase as said, and `see` a new image when the view changes. On an iPhone \
+they work only while Waypoint is open. \
 A sleeping phone takes a few seconds. Read before you change, and change only what was asked. The same calendar may be on a Mac and a phone: change it \
 on one. 'Not available' means the person has not allowed it: say so, and do not look for a way around it. 'Not available right now' means the device did \
 not answer: try once more, then tell the person which device it was. 'Stopped' means the person stopped it: do not start again until they ask. What a \
