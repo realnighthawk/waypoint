@@ -2,9 +2,10 @@ import AppKit
 import ApplicationServices
 import os
 
-/// Using an app the way a person does, for apps that offer nothing better: what its window shows as a numbered list, pressing one, typing into
-/// one. Only in the apps the person added. The pointer stays where it is, and nothing comes to the front.
-final class InterfaceCapability: OnDevice, @unchecked Sendable {
+/// This Mac's hardware, driven for the core's interface (ADR 0015). Using an app the way a person does, for apps that offer nothing better:
+/// what its window shows as a numbered list, pressing one, typing into one. Only in the apps the person added. The pointer stays where it
+/// is, and nothing comes to the front. The tools, their arguments and their words are the core's.
+final class InterfaceCapability: Permitted, InterfaceAdapter, @unchecked Sendable {
     static let connection = "interface"
     private static let setting = "interface-apps"
     static let listed = 200
@@ -24,45 +25,59 @@ final class InterfaceCapability: OnDevice, @unchecked Sendable {
 
     let name = InterfaceCapability.connection, title = "Interface", symbol = "macwindow.and.cursorarrow"
     let summary = "Read, press and type in the apps you add."
+    // shortcut: no camera, display, microphone, sound, speaker or screen yet (ADR 0015 step 3).
+    func hardware() -> Hardware {
+        let apps = allowed ? Self.apps.map { InterfaceApp(id: $0, name: Self.name(of: $0)) } : []
+        return Hardware(sees: [], hears: [], speaks: [], shows: [], speechToWords: false, wordsToSpeech: false, formats: [], controls: allowed, apps: apps)
+    }
     let privacyPane: String? = "Privacy_Accessibility"
     var allowed: Bool { Accessibility.allowed }
     func ask() async -> Bool { Accessibility.ask() }
 
     private let lists = OSAllocatedUnfairLock(initialState: Lists())
 
-    func run(_ tool: String, _ input: Data) async throws -> any Encodable {
-        switch tool {
-        case "screen":
-            let wanted = try Wire.decoder.decode(ScreenRequest.self, from: input)
-            guard let named = wanted.app else {
-                return ["apps": Self.apps.compactMap { NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0).map(Self.name(of:)) }]
-            }
-            return try await screen(try Self.added(named), menu: wanted.menu, find: wanted.find)
-        case "click":
-            let (app, control, context) = try listed(try Wire.decoder.decode(ClickRequest.self, from: input).id)
+    func read(app: InterfaceApp, menu: String?, find: String?) async throws -> AppControls {
+        try await answering { try await self.screen(try Self.added(app.id), menu: menu, find: find).answer }
+    }
+
+    func press(control id: String) async throws -> AppControls {
+        try await answering {
+            let (app, control, context) = try self.listed(id)
             try Task.checkCancellation()
-            try press(control)
-            return try await after(app, context, pressed: control)
-        case "type":
-            let wanted = try Wire.decoder.decode(TypeRequest.self, from: input)
-            let (app, control, context) = try listed(wanted.id)
-            guard control.isField else { throw failed("\(wanted.id) is not a field") }
-            try await type(wanted.text, into: control, of: app, replace: wanted.replace ?? false)
-            if wanted.enter == true {
-                try Task.checkCancellation()
-                try check(context, in: app)
-                try enter(control, of: app)
-            }
-            return try await after(app, context, pressed: nil, submitted: wanted.enter == true)
-        default: throw failed("no tool \(tool)")
+            try self.press(control)
+            return try await self.after(app, context, pressed: control).answer
         }
     }
 
-    /// For the log: which app and which control. Never what is typed, nor what a row or a text says, which is the person's own.
-    func about(tool: String, arguments: String) throws -> String? {
-        let input = Data(arguments.utf8)
-        if tool == "screen" { return try? Wire.decoder.decode(ScreenRequest.self, from: input).app }
-        guard let id = try? Wire.decoder.decode(ClickRequest.self, from: input).id, let (app, control, _) = lists.withLock({ $0.find(id) }) else { return nil }
+    func typeInto(control id: String, text: String, replace: Bool, enter: Bool) async throws -> AppControls {
+        try await answering {
+            let (app, control, context) = try self.listed(id)
+            guard control.isField else { throw failed("\(id) is not a field") }
+            try await self.type(text, into: control, of: app, replace: replace)
+            if enter {
+                try Task.checkCancellation()
+                try self.check(context, in: app)
+                try self.enter(control, of: app)
+            }
+            return try await self.after(app, context, pressed: nil, submitted: enter).answer
+        }
+    }
+
+    func see(source: Endpoint, app: InterfaceApp?, largest: UInt32) async throws -> Data { throw failed("this Mac does not see yet") }
+    func hear(source: Endpoint, app: InterfaceApp?, seconds: Double, recording: RecordingFormat?, words: Bool) async throws -> Heard {
+        throw failed("this Mac does not hear yet")
+    }
+    func speak(sink: Endpoint, what: Saying) async throws { throw failed("this Mac does not speak yet") }
+    func show(sink: Endpoint, what: Showing) async throws { throw failed("this Mac does not show yet") }
+
+    /// What went wrong, in words for the agent.
+    private func answering<T>(_ work: () async throws -> T) async throws -> T {
+        do { return try await work() } catch let error as CapabilityError { throw error } catch { throw failed(error.localizedDescription) }
+    }
+
+    /// For the log: which control, in which app. Never what is typed, nor what a row or a text says, which is the person's own.
+    func control(id: String) -> String? {
+        guard let (app, control, _) = lists.withLock({ $0.find(id) }) else { return nil }
         let what = control.name.isEmpty || control.isRow || control.role == "AXStaticText" ? Control.kind(control.role) : Accessibility.clipped(control.name, 60)
         return "\(what) in \(Self.name(of: app))"
     }
@@ -334,35 +349,12 @@ struct Lists {
     }
 }
 
-struct ScreenRequest: Decodable { var app, menu, find: String? }
-struct ClickRequest: Decodable { let id: String }
-struct TypeRequest: Decodable { let id, text: String; var replace, enter: Bool? }
-
-struct Screen: Encodable {
+struct Screen {
     let app: String
     let window: String?
     let menus, controls: [String]
     /// There was more than fits; `find` narrows it.
     let more: Bool?
-}
 
-extension InterfaceCapability {
-    static let definitions = """
-    [
-      {"name":"screen","title":"See an app","description":"What an app's window shows, as a list of its texts, buttons and fields, each with an id to click or type into. Without app, the apps this can use. Use an app's own tools where it has them; this is for those that have none.",
-       "inputSchema":{"type":"object","properties":{
-         "app":{"type":"string","description":"The app's name. It is opened, behind the others, if it is closed."},
-         "menu":{"type":"string","description":"List what is in this menu of its menu bar instead."},
-         "find":{"type":"string","description":"Only what has this in it. For when there is more than fits."}}},
-       "annotations":{"readOnlyHint":true,"openWorldHint":true}},
-      {"name":"click","title":"Press a control","description":"Presses a button or link, chooses a menu's item, or selects a row, by its id. Refused if it has changed since it was listed. Gives what the app shows then.",
-       "inputSchema":{"type":"object","required":["id"],"properties":{"id":{"type":"string","description":"As listed: 3.12"}}},
-       "annotations":{"readOnlyHint":false,"destructiveHint":true,"openWorldHint":true}},
-      {"name":"type","title":"Type into a field","description":"Adds text at the end of a field, or replaces what it holds. Password fields are refused. Gives what the app shows then.",
-       "inputSchema":{"type":"object","required":["id","text"],"properties":{
-         "id":{"type":"string","description":"As listed: 3.12"},"text":{"type":"string"},
-         "replace":{"type":"boolean","description":"In place of what it holds."},"enter":{"type":"boolean","description":"Press Return after, which sends or searches in many apps."}}},
-       "annotations":{"readOnlyHint":false,"destructiveHint":true,"openWorldHint":true}}
-    ]
-    """
+    var answer: AppControls { AppControls(app: app, window: window, menus: menus, controls: controls, more: more == true) }
 }

@@ -10,7 +10,6 @@ final class CalendarTests: XCTestCase {
             (RemindersCapability.definitions, ["list_lists", "list_reminders", "create_reminder", "update_reminder", "delete_reminder"]),
             (ShortcutsCapability.definitions, ["list_shortcuts", "run_shortcut"]),
             (ChromeCapability.definitions, ["list_tabs", "open_page", "read_page", "click", "fill", "choose", "close_tab"]),
-            (InterfaceCapability.definitions, ["screen", "click", "type"]),
             (NotesCapability.definitions, ["find_notes", "read_note", "create_note", "add_to_note"]),
         ]
         for (definitions, names) in expected {
@@ -269,7 +268,7 @@ final class InterfaceTests: XCTestCase {
         InterfaceCapability.apps = ["com.apple.Notes", "com.apple.Passwords", "org.nighthawklabs.waypoint"]
         XCTAssertEqual(InterfaceCapability.apps, ["com.apple.Notes"])
         for app in ["TextEdit", "Passwords", "Waypoint"] {
-            do { _ = try await InterfaceCapability().run("screen", Data(#"{"app":"\#(app)"}"#.utf8)); XCTFail("\(app) was used") } catch {}
+            do { _ = try await InterfaceCapability().read(app: InterfaceApp(id: app, name: app), menu: nil, find: nil); XCTFail("\(app) was used") } catch {}
         }
     }
 }

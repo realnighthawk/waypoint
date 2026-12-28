@@ -39,7 +39,8 @@ final class Device {
     var shown: Status { stopped && status == .linked ? .stopped : status }
     /// The capabilities the person has allowed, by name.
     private(set) var allowed: Set<String> = []
-    let capabilities: [any OnDevice] = [CalendarCapability(), RemindersCapability(), ShortcutsCapability(), NotesCapability(), ChromeCapability(), InterfaceCapability()]
+    /// What the person allows here: the app's capabilities, and the interface (ADR 0015).
+    let capabilities: [any Permitted] = [CalendarCapability(), RemindersCapability(), ShortcutsCapability(), NotesCapability(), ChromeCapability(), InterfaceCapability()]
     var running: Bool { pilot != nil }
     private var tower: String { ownTower.isEmpty ? Self.hub ?? "" : ownTower }
 
@@ -88,7 +89,7 @@ final class Device {
         name = Self.ownName
         do {
             let folder = URL.applicationSupportDirectory.appending(path: "Waypoint", directoryHint: .isDirectory)
-            pilot = try Waypoint.start(in: folder, device: name, kind: "mac", tower: tower, stopped: stopped, offers: capabilities.map { $0.offer(on: name) }, observer: Listener { [weak self] state in
+            pilot = try Waypoint.start(in: folder, device: name, kind: "mac", tower: tower, stopped: stopped, offers: capabilities.compactMap { ($0 as? any OnDevice)?.offer(on: name) }, interface: capabilities.lazy.compactMap { $0 as? any InterfaceAdapter }.first, observer: Listener { [weak self] state in
                 Task { @MainActor in await self?.linkChanged(to: state) }
             } used: { [weak self] calls in
                 Task { @MainActor in self?.inUse = calls }
@@ -119,7 +120,7 @@ final class Device {
         start() // the open link goes with the old one
     }
 
-    func allow(_ capability: any OnDevice) async {
+    func allow(_ capability: any Permitted) async {
         if !(await capability.ask()), let pane = capability.privacyPane,
            let settings = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(pane)") {
             NSWorkspace.shared.open(settings) // refused, now or before: only there can it be changed
