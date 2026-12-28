@@ -297,10 +297,8 @@ async fn connections(State(tower): State<Tower>) -> Json<Value> {
 }
 
 async fn services(State(tower): State<Tower>) -> Json<Value> {
-    merged(&tower, "/api/services", None, |device, item| {
-        tower.devices.offering_service(item["name"].as_str().unwrap_or_default()).as_deref() == Some(device)
-    })
-    .await
+    // Each device's own, as its connections are (ADR 0008).
+    merged(&tower, "/api/services", None, |device, item| tower.devices.offers(device, item["name"].as_str().unwrap_or_default())).await
 }
 
 #[derive(Debug, Deserialize)]

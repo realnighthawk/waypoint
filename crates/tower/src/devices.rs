@@ -322,6 +322,11 @@ impl Devices {
         serving
     }
 
+    /// Whether `device` offers a service of this name for connecting now.
+    pub fn offers(&self, device: &str, service: &str) -> bool {
+        self.held.lock().unwrap().get(device).is_some_and(|h| h.declared.services.iter().any(|s| s == service))
+    }
+
     /// Whether `device` has a connection of this name now.
     pub fn declares(&self, device: &str, name: &str) -> bool {
         self.held.lock().unwrap().get(device).is_some_and(|h| h.declared.connections.iter().any(|c| c == name))
