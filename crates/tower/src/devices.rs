@@ -214,21 +214,18 @@ impl Devices {
         self.held.lock().unwrap().insert(id, Held { link: None, declared, wake: Some(wake), offers, called: None });
     }
 
-    /// Takes a device's declaration. A name another device already serves stays with that device, and is logged; the rest is kept, and given.
+    /// Takes a device's declaration. Its connections are its own, whatever another device calls its own (ADR 0008); an app API is reached by
+    /// its name alone, so one another device already serves stays with that device, and is logged. The rest is kept, and given.
     pub fn declare(&self, id: &str, mut declared: Declaration) -> Declaration {
         let mut held = self.held.lock().unwrap();
         for (other, holder) in held.iter().filter(|(other, _)| *other != id) {
-            let claimed = |names: &mut Vec<String>, theirs: &[String], what: &str| {
-                names.retain(|n| {
-                    let taken = theirs.contains(n);
-                    if taken {
-                        tracing::error!(device = id, holder = %other, name = %n, "{what} is already served by another device; ignored");
-                    }
-                    !taken
-                });
-            };
-            claimed(&mut declared.connections, &holder.declared.connections, "connection");
-            claimed(&mut declared.apps, &holder.declared.apps, "app");
+            declared.apps.retain(|app| {
+                let taken = holder.declared.apps.contains(app);
+                if taken {
+                    tracing::error!(device = id, holder = %other, name = %app, "app is already served by another device; ignored");
+                }
+                !taken
+            });
         }
         if let Some(entry) = held.get_mut(id) {
             entry.declared = declared.clone();
@@ -306,9 +303,33 @@ impl Devices {
         self.tools.subscribe()
     }
 
-    /// The device that serves a connection now.
+    /// A device that has a connection of this name now: the first, by id, when several do.
     pub fn serving_connection(&self, name: &str) -> Option<String> {
-        self.find(|d| d.connections.iter().any(|c| c == name))
+        self.serving_connections(name).into_iter().next()
+    }
+
+    /// Every device that has a connection of this name now, by id: each names its own (ADR 0008).
+    pub fn serving_connections(&self, name: &str) -> Vec<String> {
+        let mut serving: Vec<String> = self
+            .held
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, h)| h.declared.connections.iter().any(|c| c == name))
+            .map(|(id, _)| id.clone())
+            .collect();
+        serving.sort();
+        serving
+    }
+
+    /// Whether `device` offers a service of this name for connecting now.
+    pub fn offers(&self, device: &str, service: &str) -> bool {
+        self.held.lock().unwrap().get(device).is_some_and(|h| h.declared.services.iter().any(|s| s == service))
+    }
+
+    /// Whether `device` has a connection of this name now.
+    pub fn declares(&self, device: &str, name: &str) -> bool {
+        self.held.lock().unwrap().get(device).is_some_and(|h| h.declared.connections.iter().any(|c| c == name))
     }
 
     /// The device that offers a service for connecting now.
@@ -671,15 +692,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_name_stays_with_the_first_device_and_an_id_with_its_link() {
+    async fn a_connection_s_name_is_each_device_s_own_and_an_app_s_the_first_s() {
         let devices = Devices::default();
         devices.attach("pi", 1, control(), false, None).unwrap();
-        devices.declare("pi", serving(&["broker"]));
-        assert!(devices.attach("pi", 2, control(), false, None).is_err());
+        devices.declare("pi", Declaration { apps: vec!["life".into()], ..serving(&["interface"]) });
+        assert!(devices.attach("pi", 2, control(), false, None).is_err(), "an id stays with its link");
         devices.attach("home", 3, control(), false, None).unwrap();
-        devices.declare("home", serving(&["broker", "life"]));
-        assert_eq!(devices.serving_connection("broker").as_deref(), Some("pi"));
-        assert_eq!(devices.serving_connection("life").as_deref(), Some("home"));
+        let kept = devices.declare("home", Declaration { apps: vec!["life".into()], ..serving(&["interface", "broker"]) });
+        assert_eq!(kept.connections, ["interface", "broker"], "both have an interface (ADR 0008)");
+        assert!(kept.apps.is_empty(), "an app API is reached by its name alone: it stays with the first");
+        assert_eq!(devices.serving_connections("interface"), ["home", "pi"]);
+        assert!(devices.declares("pi", "interface") && !devices.declares("pi", "broker"));
+        assert_eq!(devices.serving_app("life").as_deref(), Some("pi"));
     }
 
     #[tokio::test]
