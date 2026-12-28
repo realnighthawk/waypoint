@@ -161,11 +161,26 @@ async fn merged(tower: &Tower, path: &str, agent: Option<&HeaderValue>, keep: im
     Json(json!({ "items": items, "unreachable": unreachable }))
 }
 
-/// A connection's items belong to the device Tower routes that connection to; a name another device declared first is not listed twice.
+/// A connection's items, from the device that has it: each device's own, though another has one of the same name (ADR 0008).
 fn served_here(tower: &Tower) -> impl Fn(&str, &Value) -> bool + '_ {
     move |device, item| {
         let name = item["connection"].as_str().or_else(|| item["name"].as_str()).unwrap_or_default();
-        tower.devices.serving_connection(name).as_deref() == Some(device)
+        tower.devices.declares(device, name)
+    }
+}
+
+/// The device a change to connection `name` is for: the one named by `?device=`, else the only one that has it. Several have it: the caller
+/// names one.
+fn device_for(tower: &Tower, name: &str, device: Option<String>) -> Result<String, Response> {
+    let serving = tower.devices.serving_connections(name);
+    match (device, serving.as_slice()) {
+        (Some(device), _) if serving.contains(&device) => Ok(device),
+        (Some(device), _) => Err(refuse(StatusCode::NOT_FOUND, format!("{device} has no connection {name:?}"))),
+        (None, [one]) => Ok(one.clone()),
+        (None, []) => Err(not_served("connection", name)),
+        (None, several) => {
+            Err(refuse(StatusCode::CONFLICT, format!("{} each have a connection {name:?}: name one with ?device=", several.join(", "))))
+        }
     }
 }
 
@@ -290,7 +305,7 @@ async fn services(State(tower): State<Tower>) -> Json<Value> {
 
 #[derive(Debug, Deserialize)]
 struct OnDevice {
-    /// For a connection no device offers as a service: the device to make it on.
+    /// The device a connection is on, or for one no device offers as a service, the device to make it on.
     device: Option<String>,
 }
 
@@ -308,23 +323,23 @@ async fn connect(State(tower): State<Tower>, Query(on): Query<OnDevice>, request
         Ok(routed) => routed,
         Err(refused) => return refused,
     };
-    let device = tower.devices.serving_connection(&name).or_else(|| tower.devices.offering_service(&name)).or(on.device);
+    let device = on.device.or_else(|| tower.devices.serving_connection(&name)).or_else(|| tower.devices.offering_service(&name));
     match device {
         Some(device) => forward(&tower, &device, request, "/api/connections").await,
         None => refuse(StatusCode::NOT_FOUND, format!("no linked device offers {name:?}; name one with ?device=")),
     }
 }
 
-/// Disconnects one, or switches it off or on: its device does either.
-async fn connection(State(tower): State<Tower>, Path(name): Path<String>, request: Request) -> Response {
-    match tower.devices.serving_connection(&name) {
-        Some(device) => forward(&tower, &device, request, &format!("/api/connections/{name}")).await,
-        None => not_served("connection", &name),
+/// Disconnects one, or switches it off or on: its device does either, named by `?device=` when several have one of that name.
+async fn connection(State(tower): State<Tower>, Path(name): Path<String>, Query(on): Query<OnDevice>, request: Request) -> Response {
+    match device_for(&tower, &name, on.device) {
+        Ok(device) => forward(&tower, &device, request, &format!("/api/connections/{name}")).await,
+        Err(refused) => refused,
     }
 }
 
-async fn switch(tower: State<Tower>, request: Request) -> Response {
-    to_connection(tower, request, "/api/tool-switches").await
+async fn switch(tower: State<Tower>, on: Query<OnDevice>, request: Request) -> Response {
+    to_connection(tower, on, request, "/api/tool-switches").await
 }
 
 /// Who has used each connection, from its device's call log: how the Hub knows which agents there are.
@@ -337,19 +352,19 @@ async fn rules(State(tower): State<Tower>) -> Json<Value> {
     merged(&tower, "/api/rules", None, served_here(&tower)).await
 }
 
-async fn rule(tower: State<Tower>, request: Request) -> Response {
-    to_connection(tower, request, "/api/rules").await
+async fn rule(tower: State<Tower>, on: Query<OnDevice>, request: Request) -> Response {
+    to_connection(tower, on, request, "/api/rules").await
 }
 
-/// Sends a change about one connection, named in its body, to the device that serves it.
-async fn to_connection(State(tower): State<Tower>, request: Request, path: &str) -> Response {
+/// Sends a change about one connection, named in its body, to the device that has it: named by `?device=` when several do.
+async fn to_connection(State(tower): State<Tower>, Query(on): Query<OnDevice>, request: Request, path: &str) -> Response {
     let (request, connection) = match routed_by(request, "connection").await {
         Ok(routed) => routed,
         Err(refused) => return refused,
     };
-    match tower.devices.serving_connection(&connection) {
-        Some(device) => forward(&tower, &device, request, path).await,
-        None => not_served("connection", &connection),
+    match device_for(&tower, &connection, on.device) {
+        Ok(device) => forward(&tower, &device, request, path).await,
+        Err(refused) => refused,
     }
 }
 
