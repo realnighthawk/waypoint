@@ -91,6 +91,11 @@ pub fn agent_name(id: &str) -> String {
     last.to_owned()
 }
 
+/// Who a call is for, for a sentence: an agent's name, or "You", the person themselves.
+pub fn caller_name(agent: Option<&str>) -> String {
+    agent.map_or_else(|| "You".to_owned(), agent_name)
+}
+
 /// Who asked, for a sentence: an agent's name, or "An agent" when it is not known.
 pub fn by(agent: Option<&str>) -> String {
     agent.map_or_else(|| "An agent".to_owned(), agent_name)
@@ -132,7 +137,7 @@ pub fn call_words(
     error: Option<&str>,
     detail: Option<&str>,
 ) -> CallWords {
-    let by = agent.map_or_else(|| "You".to_owned(), agent_name);
+    let by = caller_name(agent);
     let outcome = if denied {
         Outcome::Denied
     } else if ok {
@@ -163,7 +168,7 @@ pub fn call_words(
 
 /// A call running now, in words: "claude: the time in Goa".
 pub fn in_use_words(connection: &str, tool: &str, agent: Option<&str>, detail: Option<&str>) -> String {
-    let by = agent.map_or_else(|| "You".to_owned(), agent_name);
+    let by = caller_name(agent);
     format!("{by}: {}", detail.map_or_else(|| format!("{connection}, {tool}"), str::to_owned))
 }
 

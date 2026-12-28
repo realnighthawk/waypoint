@@ -17,12 +17,12 @@ async fn an_idle_callers_session_is_closed() {
     let target = Target { url, auth: Auth::None, headers: BTreeMap::new(), caller_header: Some("x-verified-user".into()) };
     let session = McpAdapter::new(sign_in, Duration::from_millis(300)).session("engine", &target).await.unwrap();
 
-    session.call("headers", None, Some("user_7")).await.unwrap();
+    session.call("headers", None, Some("user_7"), None).await.unwrap();
     assert_eq!(session.caller_sessions(), 1);
     tokio::time::sleep(Duration::from_millis(800)).await;
     assert_eq!(session.caller_sessions(), 0, "an unused session must be closed");
 
     // The next call opens a new one.
-    session.call("headers", None, Some("user_7")).await.unwrap();
+    session.call("headers", None, Some("user_7"), None).await.unwrap();
     assert_eq!(session.caller_sessions(), 1);
 }

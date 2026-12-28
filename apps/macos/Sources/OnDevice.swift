@@ -15,6 +15,8 @@ protocol OnDevice: Capability {
     /// Where in System Settings a refusal is changed.
     var privacyPane: String? { get }
     func run(_ tool: String, _ input: Data) async throws -> any Encodable
+    /// Runs one for `caller`: for a capability that says who asked. Most need not.
+    func run(_ tool: String, _ input: Data, for caller: Caller) async throws -> any Encodable
 }
 
 /// One whose permission the app keeps itself, so the app can take it back too. The others are macOS's to take back, in System Settings.
@@ -30,11 +32,14 @@ extension OnDevice {
         return Self.definitions
     }
 
-    func call(tool: String, arguments: String) async throws -> String {
+    func run(_ tool: String, _ input: Data, for caller: Caller) async throws -> any Encodable { try await run(tool, input) }
+
+    func call(tool: String, arguments: String, caller: Caller) async throws -> String {
         // Asked each time: a permission can be taken away while agents still see the tools.
         guard allowed else { throw CapabilityError.Failed(reason: refusal) }
         do {
-            return String(decoding: try Wire.encoder.encode(try await run(tool, Data(arguments.utf8))), as: UTF8.self)
+            let answer: any Encodable = try await run(tool, Data(arguments.utf8), for: caller)
+            return String(decoding: try Wire.encoder.encode(answer), as: UTF8.self)
         } catch let error as CapabilityError {
             throw error
         } catch let error as DecodingError {

@@ -37,8 +37,15 @@ pub trait Session: Send + Sync + 'static {
     /// Every tool agents may be offered, by its own name. Also how the core finds that a session has died.
     async fn tools(&self) -> Result<Vec<Tool>, AdapterError>;
 
-    /// Runs one tool. `caller` is whom the call is for. A tool that fails says so in its result; an error here means it could not be run.
-    async fn call(&self, tool: &str, arguments: Option<JsonObject>, caller: Option<&str>) -> Result<CallToolResult, AdapterError>;
+    /// Runs one tool. `caller` is whom the call is for, and `agent` which agent asks, by the id Tower verified (none: the person
+    /// themselves). A tool that fails says so in its result; an error here means it could not be run.
+    async fn call(
+        &self,
+        tool: &str,
+        arguments: Option<JsonObject>,
+        caller: Option<&str>,
+        agent: Option<&str>,
+    ) -> Result<CallToolResult, AdapterError>;
 
     /// What a call is about, for the person's log: the button it presses, say. Never what the person or the agent wrote.
     fn about(&self, _tool: &str, _arguments: Option<&JsonObject>) -> Option<String> {

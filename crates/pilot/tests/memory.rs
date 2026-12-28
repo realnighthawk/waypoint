@@ -68,6 +68,7 @@ impl pilot::adapter::Session for Home {
         _: &str,
         _: Option<rmcp::model::JsonObject>,
         _: Option<&str>,
+        _: Option<&str>,
     ) -> Result<rmcp::model::CallToolResult, pilot::adapter::AdapterError> {
         Ok(rmcp::model::CallToolResult::success(vec![rmcp::model::ContentBlock::text("done")]))
     }

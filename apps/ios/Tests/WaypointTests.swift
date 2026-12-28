@@ -138,6 +138,6 @@ final class PhoneTests: XCTestCase {
 
     func testWithoutPermissionItOffersNothing() async {
         XCTAssertThrowsError(try LocationCapability().tools())
-        do { _ = try await LocationCapability().call(tool: "current_location", arguments: "{}"); XCTFail("ran without being allowed") } catch {}
+        do { _ = try await LocationCapability().call(tool: "current_location", arguments: "{}", caller: Caller(agent: nil, by: "You")); XCTFail("ran without being allowed") } catch {}
     }
 }

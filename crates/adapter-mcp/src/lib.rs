@@ -170,7 +170,13 @@ impl Session for McpSession {
         Ok(tools)
     }
 
-    async fn call(&self, tool: &str, arguments: Option<JsonObject>, caller: Option<&str>) -> Result<CallToolResult, AdapterError> {
+    async fn call(
+        &self,
+        tool: &str,
+        arguments: Option<JsonObject>,
+        caller: Option<&str>,
+        _: Option<&str>,
+    ) -> Result<CallToolResult, AdapterError> {
         let Some(caller) = caller.filter(|_| self.server.target.caller_header.is_some()) else {
             return self.main.call(tool, arguments).await.map_err(failed);
         };

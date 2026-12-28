@@ -33,14 +33,14 @@ final class CalendarTests: XCTestCase {
         let shortcuts = ShortcutsCapability()
         shortcuts.forbid()
         XCTAssertThrowsError(try shortcuts.tools())
-        do { _ = try await shortcuts.call(tool: "list_shortcuts", arguments: "{}"); XCTFail("ran without being allowed") } catch {}
+        do { _ = try await shortcuts.call(tool: "list_shortcuts", arguments: "{}", caller: Caller(agent: nil, by: "You")); XCTFail("ran without being allowed") } catch {}
         _ = await shortcuts.ask()
         defer { shortcuts.forbid() }
         XCTAssertNoThrow(try shortcuts.tools())
-        let names = try JSONDecoder().decode([String].self, from: Data(try await shortcuts.call(tool: "list_shortcuts", arguments: "{}").utf8))
+        let names = try JSONDecoder().decode([String].self, from: Data(try await shortcuts.call(tool: "list_shortcuts", arguments: "{}", caller: Caller(agent: nil, by: "You")).utf8))
         XCTAssertFalse(names.contains("--help"))
         do {
-            _ = try await shortcuts.call(tool: "run_shortcut", arguments: #"{"name":"--help"}"#)
+            _ = try await shortcuts.call(tool: "run_shortcut", arguments: #"{"name":"--help"}"#, caller: Caller(agent: nil, by: "You"))
             XCTFail("an option was taken for a name")
         } catch CapabilityError.Failed(let reason) { XCTAssertEqual(reason, "no shortcut named --help") }
     }

@@ -830,6 +830,7 @@ impl pilot::adapter::Session for Pushing {
         _: &str,
         _: Option<rmcp::model::JsonObject>,
         _: Option<&str>,
+        _: Option<&str>,
     ) -> Result<rmcp::model::CallToolResult, pilot::adapter::AdapterError> {
         self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(rmcp::model::CallToolResult::success(vec![rmcp::model::ContentBlock::text("asked")]))
