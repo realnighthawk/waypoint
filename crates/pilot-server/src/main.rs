@@ -35,6 +35,8 @@ async fn main() -> anyhow::Result<()> {
     let options = Options { adapter: Arc::new(mcp), events_poll: Duration::from_millis(config.events_poll_millis), icons };
     let state = AppState::new(db.clone(), sealer.clone(), sign_in.clone(), options);
     state.links.start_all().await?;
+    // No screen: the person's side is its log and its API (ADR 0013).
+    pilot::person::tell(&state, Arc::new(pilot::person::Unseen));
     // A device of its own signs in as its person, and waits to be added in the Hub until it is (ADR 0009, ADR 0010): it returns the browser
     // to whoever fronts Tower, there being no app here. One on Tower's own network is known by that instead.
     let login = signs_in.then(|| {

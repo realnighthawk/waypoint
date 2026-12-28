@@ -45,20 +45,13 @@ private struct MenuBarIcon: View {
             .onChange(of: device.needsSignIn, initial: true) { _, needed in
                 if needed, !device.welcomed { open("welcome") }
             }
-            // A followed session shows in the menu bar while it runs, and this is what notices it begin or end.
-            .task(id: device.running) {
-                while !Task.isCancelled, device.running {
-                    await device.refreshFollowing()
-                    try? await Task.sleep(for: .seconds(2))
-                }
-            }
     }
 
     private var symbol: String {
         // An ask waits for the person, so it shows first: the eye and the bubble are for sessions already running.
-        if device.asking != nil { return "hand.raised.fill" }
-        if device.following != nil { return "eye.fill" }
-        if device.progressing != nil { return "text.bubble.fill" }
+        if !device.sessions.asks.isEmpty { return "hand.raised.fill" }
+        if device.sessions.running.contains(where: { $0.mode == .follow }) { return "eye.fill" }
+        if !device.sessions.running.isEmpty { return "text.bubble.fill" }
         return device.inUse.isEmpty ? device.shown.symbol : "bolt.horizontal.circle.fill"
     }
 }

@@ -33,12 +33,8 @@ final class Device {
     var interfaceApps = InterfaceCapability.apps { didSet { InterfaceCapability.apps = interfaceApps } }
     /// The calls running now.
     private(set) var inUse: [InUse] = []
-    /// What this Mac is following for an agent, if anything (ADR 0006).
-    private(set) var following: Following?
-    /// An agent's ask to do something here, waiting for the person's answer, if any (ADR 0006).
-    private(set) var asking: Asking?
-    /// An agent's progress showing on this Mac now, if any (ADR 0006).
-    private(set) var progressing: Progress?
+    /// Agents' asks waiting for the person, and the sessions running, as Pilot tells them (ADR 0011, 0013).
+    private(set) var sessions = SessionSigns(seq: 0, asks: [], running: [])
     /// How this Mac stands, as the person sees it.
     var shown: Status { stopped && status == .linked ? .stopped : status }
     /// The capabilities the person has allowed, by name.
@@ -77,28 +73,20 @@ final class Device {
     /// Tries Tower now, if it is not linked.
     func dial() { pilot?.dial() }
 
-    /// What this Mac is following or showing for an agent, and any ask waiting for the person, read again while the panel is open.
-    func refreshFollowing() async {
-        struct Answer: Decodable { let session: Following?; let ask: Asking?; let progress: Progress? }
-        let answer = try? Wire.decoder.decode(Answer.self, from: Data(try await ask("GET", "/api/sessions").utf8))
-        (following, asking, progressing) = (answer?.session, answer?.ask, answer?.progress)
-    }
+    /// The person ends one session, or declines one ask, by its id; the others go on.
+    func stop(session id: String) async { await pilot?.stop(id: id) }
 
-    /// The person ends what is being followed, or declines the ask waiting for them.
-    func stopFollowing() async {
-        _ = try? await ask("POST", "/api/sessions/stop")
-        await refreshFollowing()
-    }
+    /// The person accepts one ask by its id, so its session runs.
+    func accept(session id: String) async { await pilot?.accept(id: id) }
 
-    /// The person accepts the ask waiting for them, so its session runs.
-    func acceptFollowing() async {
-        _ = try? await ask("POST", "/api/sessions/accept")
-        await refreshFollowing()
+    /// Told by Pilot; one told before another may arrive after it, so the latest is kept.
+    private func told(_ now: SessionSigns) {
+        if now.seq > sessions.seq { sessions = now }
     }
 
     func start() {
         // The old one lets go of its link first, or Tower would refuse this one as already linked.
-        (pilot, status, inUse, account) = (nil, .connecting, [], nil)
+        (pilot, status, inUse, account, sessions) = (nil, .connecting, [], nil, SessionSigns(seq: 0, asks: [], running: []))
         name = Self.ownName
         do {
             let folder = URL.applicationSupportDirectory.appending(path: "Waypoint", directoryHint: .isDirectory)
@@ -107,6 +95,8 @@ final class Device {
                 Task { @MainActor in await self?.linkChanged(to: state) }
             } used: { [weak self] calls in
                 Task { @MainActor in self?.inUse = calls }
+            } sessions: { [weak self] now in
+                Task { @MainActor in self?.told(now) }
             })
         } catch {
             status = .failed(error.localizedDescription)
@@ -243,7 +233,11 @@ extension Device {
 private final class PilotObserver: Observer {
     private let changed: @Sendable (LinkState) -> Void
     private let used: @Sendable ([InUse]) -> Void
-    init(_ changed: @escaping @Sendable (LinkState) -> Void, used: @escaping @Sendable ([InUse]) -> Void) { (self.changed, self.used) = (changed, used) }
+    private let sessions: @Sendable (SessionSigns) -> Void
+    init(_ changed: @escaping @Sendable (LinkState) -> Void, used: @escaping @Sendable ([InUse]) -> Void, sessions: @escaping @Sendable (SessionSigns) -> Void) {
+        (self.changed, self.used, self.sessions) = (changed, used, sessions)
+    }
     func linkChanged(state: LinkState) throws { changed(state) }
     func inUse(calls: [InUse]) throws { used(calls) }
+    func sessionsChanged(now: SessionSigns) throws { sessions(now) }
 }

@@ -14,14 +14,12 @@ struct Home: View {
                         .listRowBackground(Color.clear)
                         .listRowInsets(EdgeInsets())
                 }
-                if let ask = phone.asking {
-                    Section("An agent is asking") { AskRow(ask: ask, phone: phone) }
+                // Each its own, with its own answer and its own Stop (ADR 0011).
+                if !phone.sessions.asks.isEmpty {
+                    Section("Asking") { ForEach(phone.sessions.asks, id: \.id) { AskRow(ask: $0, phone: phone) } }
                 }
-                if let now = phone.following {
-                    Section("Following now") { FollowingRow(following: now, phone: phone) }
-                }
-                if let now = phone.progressing {
-                    Section("Reporting now") { ProgressRow(progress: now, phone: phone) }
+                if !phone.sessions.running.isEmpty {
+                    Section("Now") { ForEach(phone.sessions.running, id: \.id) { SessionRow(now: $0, phone: phone) } }
                 }
                 if !phone.waiting.isEmpty {
                     Section("Waiting for you") {
@@ -116,62 +114,43 @@ private struct PowerSwitch: View {
 
 /// An agent's ask to follow or report here, waiting for the person (ADR 0006 decision 2): who asks, what for, how long.
 private struct AskRow: View {
-    let ask: Asking
+    let ask: SessionSign
     let phone: Phone
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             Label {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(ask.isProgress ? "\(by) wants to report progress" : "\(by) wants to follow \(ask.said)")
-                    Text(ask.seconds >= 60 ? "For up to \(ask.seconds / 60) min." : "For up to \(ask.seconds) sec.").font(.footnote).foregroundStyle(.secondary)
+                    Text(ask.headline)
+                    Text("For up to \(Duration.seconds(ask.seconds).formatted(.units(allowed: [.hours, .minutes, .seconds], width: .wide)))")
+                        .font(.footnote).foregroundStyle(.secondary)
                 }
-            } icon: { Image(systemName: ask.isProgress ? "text.bubble" : ask.tool.hasPrefix("location__") ? "location" : "eye") }
+            } icon: { Image(systemName: ask.mode == .progress ? "text.bubble" : ask.connection == "location" ? "location" : "eye") }
             HStack {
-                Button("Accept") { Task { await phone.acceptSession() } }.buttonStyle(.borderedProminent).tint(.amber)
-                Button("Decline", role: .destructive) { Task { await phone.stopSession() } }
+                Button("Accept") { Task { await phone.acceptSession(ask) } }.buttonStyle(.borderedProminent).tint(.amber)
+                Button("Decline", role: .destructive) { Task { await phone.stopSession(ask.id) } }
             }
         }
         .padding(.vertical, 4)
     }
-
-    private var by: String { ask.agent.map(Agent.name(of:)) ?? "An agent" }
 }
 
-/// What this phone is following for an agent now, with the person's stop (ADR 0006 decision 2).
-private struct FollowingRow: View {
-    let following: Following
+/// A session running on this phone, followed or reporting progress: its latest step, its time, and the person's stop (ADR 0011).
+private struct SessionRow: View {
+    let now: SessionSign
     let phone: Phone
 
     var body: some View {
         HStack {
             Label {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Following \(following.said)")
-                    Text(following.seconds >= 60 ? "For up to \(following.seconds / 60) min." : "For up to \(following.seconds) sec.").font(.footnote).foregroundStyle(.secondary)
+                    Text(now.headline)
+                    if let step = now.step { Text(step) }
+                    if let end = now.endsAt { Text("Ends \(end, style: .relative)").font(.footnote).foregroundStyle(.secondary) }
                 }
-            } icon: { Image(systemName: "eye").foregroundStyle(.green) }
+            } icon: { Image(systemName: now.mode == .progress ? "text.bubble" : "eye").foregroundStyle(.green) }
             Spacer()
-            Button("Stop", role: .destructive) { Task { await phone.stopSession() } }.buttonStyle(.borderless)
-        }
-    }
-}
-
-/// An agent's progress showing on this phone now: its latest step, with the person's stop (ADR 0006).
-private struct ProgressRow: View {
-    let progress: Progress
-    let phone: Phone
-
-    var body: some View {
-        HStack {
-            Label {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(progress.text ?? "Waiting for the first step…")
-                    Text(progress.seconds >= 60 ? "For up to \(progress.seconds / 60) min." : "For up to \(progress.seconds) sec.").font(.footnote).foregroundStyle(.secondary)
-                }
-            } icon: { Image(systemName: "text.bubble").foregroundStyle(.green) }
-            Spacer()
-            Button("Stop", role: .destructive) { Task { await phone.stopSession() } }.buttonStyle(.borderless)
+            Button("Stop", role: .destructive) { Task { await phone.stopSession(now.id) } }.buttonStyle(.borderless)
         }
     }
 }
