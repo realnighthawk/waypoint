@@ -184,7 +184,8 @@ fn device_for(tower: &Tower, name: &str, device: Option<String>) -> Result<Strin
     }
 }
 
-/// Every device the tenant has (`records`), each with its status: `online` while linked and `asleep` if it can be woken, with the connections,
+/// Every device the tenant has (`records`), each with its status: `online` while linked, `stopped` if linked with its person's Stop pressed,
+/// and `asleep` if it can be woken, with the connections,
 /// services and apps it declared; otherwise `offline`, `waiting` or `expired`, with nothing declared, since that lives on the device.
 async fn devices(State(tower): State<Tower>) -> Response {
     let mut known = match records::all(&tower.db).await {
@@ -205,6 +206,7 @@ async fn devices(State(tower): State<Tower>) -> Response {
         .map(|r| {
             let held = live.iter().find(|(id, ..)| *id == r.id);
             let status = match held {
+                Some((_, true, d)) if d.stopped => "stopped",
                 Some((_, true, _)) => "online",
                 Some((_, false, _)) => "asleep",
                 None => r.status.as_str(),
