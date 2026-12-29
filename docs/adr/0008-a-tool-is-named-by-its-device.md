@@ -1,6 +1,6 @@
 # ADR 0008 — A tool is named by its device
 
-- **Status:** accepted, 2026-12-27
+- **Status:** accepted, 2026-12-27; amended 2026-12-29: names are published with underscores (decision 7)
 - **Supersedes:** the tool names of [ADR 0001](0001-tower-is-its-own-service-and-devices-sit-behind-it.md) ("tool names stay
   `<connection>__<tool>`") and [ADR 0003](0003-identity-and-capabilities-come-in-through-adapters.md) decision 7, for the names agents see
   through Tower. A device's own names, its rules and its records are unchanged.
@@ -34,6 +34,12 @@ agent sees should say which device, and Tower should need nothing else to route 
    one whose name is longer, so the person can give that device a shorter id; no tool is cut or dropped.
 6. **One change, once.** Tower lists only the new names from the release that makes it. What an agent kept of the old ones (its
    permissions, a skill, code that imports a tool) is named anew; Tower's instructions and skill say the new shape.
+
+7. **Names are published with underscores** (2026-12-29). Every agent's client takes `_` in a tool's name; some take no `-`. So in the
+   names agents see, each `-` is an `_`: the device's part (`abisheks_macbook_pro__hear` for `abisheks-macbook-pro`), a connection's
+   where a name holds it (`home_server__status`), and the tool's (`get_weather` for an MCP server's `get-weather`). Device and connection
+   names keep their hyphens everywhere else, and hold no underscore of their own, so a published name is one device's or one
+   connection's; Tower and the device take a tool back by its published name alone. `progress` names its device the same way.
 
 ## What does not change
 

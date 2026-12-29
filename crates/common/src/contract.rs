@@ -14,6 +14,12 @@ pub const AGENT_HEADER: &str = "x-waypoint-agent";
 /// Joins a connection's name and one of its tools into the name agents see.
 pub const TOOL_SEPARATOR: &str = "__";
 
+/// A name as agents see it in a tool's name: each `-` an `_`, which every agent's client takes. A device's own name and a connection's
+/// keep their hyphens everywhere else; neither has an underscore of its own, so each published name is one device's or connection's.
+pub fn published(name: &str) -> String {
+    name.replace('-', "_")
+}
+
 /// A tool as agents see it, `<connection>__<tool>`. The connection is the device's name for a service it is connected to; the tool is
 /// that service's own name for the operation. A connection's name never holds the separator, so a tool's name may.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

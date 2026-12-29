@@ -378,6 +378,11 @@ impl Devices {
         self.held.lock().unwrap().contains_key(device)
     }
 
+    /// The device whose published name this is, as its tools' names begin: `abisheks_macbook_pro` is `abisheks-macbook-pro`.
+    pub fn named(&self, published: &str) -> Option<String> {
+        self.held.lock().unwrap().keys().find(|id| common::contract::published(id) == published).cloned()
+    }
+
     /// Asks a device to follow something for a bounded time (ADR 0006), and gives the session's id. Its own words come back as `Up::Follow`.
     /// The ask waits on the device's own link, which is the only stream it reads frames from; one that sleeps is woken first, as for any request.
     pub async fn begin(&self, device: &str, owner: &str, request: FollowRequest) -> Result<String, RequestError> {

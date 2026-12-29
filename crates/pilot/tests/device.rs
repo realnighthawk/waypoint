@@ -485,10 +485,14 @@ async fn an_engines_app_api_is_served_through_pilot() {
 
 /// A Pilot with `broker` connected to a fresh engine (an app too), linked as `pi` to a Tower serving at the returned address.
 async fn linked_broker() -> (Pilot, Tower, String, TestEngine, JoinHandle<()>) {
+    linked_broker_as("pi").await
+}
+
+async fn linked_broker_as(id: &str) -> (Pilot, Tower, String, TestEngine, JoinHandle<()>) {
     let pilot = Pilot::start().await;
     let at = free_port().await;
     let tower = start_tower(at).await;
-    let link = link(&pilot, "pi", at);
+    let link = link(&pilot, id, at);
     let (engine, url) = TestEngine::serve(true).await;
     let app = url.trim_end_matches("/mcp").to_owned() + "/app";
     let service = json!({ "display_name": "Broker", "url": url, "auth": { "kind": "none" }, "app_url": app, "caller_header": "x-user" });
@@ -532,6 +536,21 @@ async fn an_agent_uses_every_device_through_hub_mcp() {
     assert_eq!(switched.status(), 204);
     tokio::time::timeout(Duration::from_secs(5), agent.tools_changed()).await.expect("the agent hears the change");
     assert_eq!(names(agent.tools().await.unwrap()), ["follow", "pi__headers", "progress"]);
+}
+
+/// Agents see every tool's name with underscores for hyphens, the device's name too, and call it by that name alone.
+#[tokio::test]
+async fn an_agent_sees_and_calls_tools_by_their_published_names() {
+    let (_pilot, _tower, base, _engine, _link) = linked_broker_as("home-pi").await;
+    let agent = Upstream::connect(&format!("{base}/hub/mcp"), HashMap::new()).await.unwrap();
+    let names: Vec<String> = agent.tools().await.unwrap().into_iter().map(|t| t.name.to_string()).collect();
+    assert_eq!(names, ["follow", "home_pi__change", "home_pi__headers", "progress"]);
+    assert_ne!(agent.call("home_pi__headers", None).await.unwrap().is_error, Some(true));
+    let hyphened = agent.call("home-pi__headers", None).await.unwrap_err().to_string();
+    assert!(hyphened.contains("is not available"), "only the published name is a tool's: {hyphened}");
+    let progress = |device: &str| Some(json!({ "device": device, "seconds": 60 }).as_object().unwrap().clone());
+    assert_ne!(agent.call("progress", progress("home_pi")).await.unwrap().is_error, Some(true), "progress names the device as its tools do");
+    assert!(agent.call("progress", progress("home-pi")).await.is_err());
 }
 
 /// A session lives as long as it was accepted for, not as long as a link (ADR 0007 decision 3): an ask offered again on a new link is the
