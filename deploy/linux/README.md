@@ -1,4 +1,4 @@
-# Waypoint Pilot on Linux
+# linux-pilot: Waypoint's Pilot on Linux
 
 Any Linux machine can be one of your devices: a Raspberry Pi, a NUC, a NAS, a VPS. It runs Pilot, which links to your Tower, and you add it in
 the Hub with the code it shows ([ADR 0010](../../docs/adr/0010-a-linux-device-is-the-pilot-binary.md), [ADR 0009](../../docs/adr/0009-a-device-joins-from-the-hub.md)).
@@ -9,12 +9,12 @@ ARMv7 and newer: a Pi 2, 3, 4 or 5 or a Zero 2, not the first Pi or the first Ze
 
 ## Install
 
-1. Download `waypoint-pilot-<version>-linux-<arch>.tar.gz` from the latest `pilot-*` release, for your machine (`uname -m`: `x86_64`;
+1. Download `linux-pilot-<version>-<arch>.tar.gz` from the latest `pilot-*` release, for your machine (`uname -m`: `x86_64`;
    `aarch64`, which is `arm64`; or `armv7l`, which is `armv7`), with `SHA256SUMS`, and check it:
 
    ```sh
    sha256sum --check --ignore-missing SHA256SUMS
-   tar -xzf waypoint-pilot-*-linux-*.tar.gz && cd waypoint-pilot-*/
+   tar -xzf linux-pilot-*.tar.gz && cd linux-pilot-*/
    ```
 
 2. Put Pilot in place, with a user of its own:
