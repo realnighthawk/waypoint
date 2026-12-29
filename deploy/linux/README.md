@@ -3,13 +3,14 @@
 Any Linux machine can be one of your devices: a Raspberry Pi, a NUC, a NAS, a VPS. It runs Pilot, which links to your Tower, and you add it in
 the Hub with the code it shows ([ADR 0010](../../docs/adr/0010-a-linux-device-is-the-pilot-binary.md), [ADR 0009](../../docs/adr/0009-a-device-joins-from-the-hub.md)).
 
-It needs a 64-bit Linux with glibc 2.36 or newer, systemd, and the system's CA certificates (`ca-certificates`, there on any standard
-install; a minimal image may lack it): Debian 12, Raspberry Pi OS (bookworm), Ubuntu 24.04, or newer.
+It needs a Linux with glibc 2.36 or newer, systemd, and the system's CA certificates (`ca-certificates`, there on any standard
+install; a minimal image may lack it): Debian 12, Raspberry Pi OS (bookworm, 64-bit or 32-bit), Ubuntu 24.04, or newer. A 32-bit build is for
+ARMv7 and newer: a Pi 2, 3, 4 or 5 or a Zero 2, not the first Pi or the first Zero.
 
 ## Install
 
-1. Download `waypoint-pilot-<version>-linux-<arch>.tar.gz` from the latest `pilot-*` release, for your machine (`uname -m`: `x86_64`, or
-   `aarch64`, which is `arm64`), with `SHA256SUMS`, and check it:
+1. Download `waypoint-pilot-<version>-linux-<arch>.tar.gz` from the latest `pilot-*` release, for your machine (`uname -m`: `x86_64`;
+   `aarch64`, which is `arm64`; or `armv7l`, which is `armv7`), with `SHA256SUMS`, and check it:
 
    ```sh
    sha256sum --check --ignore-missing SHA256SUMS
