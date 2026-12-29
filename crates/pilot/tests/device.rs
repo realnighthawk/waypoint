@@ -1100,6 +1100,21 @@ async fn consumers_read_the_event_log_by_pull_and_by_stream() {
     assert!(seen.contains(&format!("id: {}", cursor + 1)), "{seen}");
 }
 
+/// The person's Stop shows in the Hub: a stopped device stays linked, and is listed as stopped until they resume.
+#[tokio::test]
+async fn a_stopped_device_is_listed_as_stopped_until_it_resumes() {
+    let (pilot, _tower, base, _engine, _link) = linked_broker().await;
+    let http = reqwest::Client::new();
+    let status = async || -> String {
+        let devices: Value = http.get(format!("{base}/hub/api/devices")).send().await.unwrap().json().await.unwrap();
+        devices["items"][0]["status"].as_str().unwrap_or_default().to_owned()
+    };
+    assert_eq!(status().await, "online");
+    pilot.state.activity.set_stopped(true);
+    eventually("the Hub lists it as stopped", async || status().await == "stopped").await;
+    pilot.state.activity.set_stopped(false);
+    eventually("the Hub lists it as online again", async || status().await == "online").await;
+}
 #[tokio::test]
 async fn apps_and_management_reach_the_device_through_the_hub() {
     let (pilot, _tower, base, _engine, _link) = linked_broker().await;

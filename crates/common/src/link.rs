@@ -93,6 +93,10 @@ pub struct Declaration {
     pub services: Vec<String>,
     /// Services whose app API the device serves at `/apps/<name>/`.
     pub apps: Vec<String>,
+    /// The person pressed Stop on the device: it stays linked, and refuses every call until they resume. A device from before says
+    /// nothing, which is not stopped.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stopped: bool,
 }
 
 /// The tools a device offers, by whom to, for Tower to list while it sleeps. The device's own rules have been applied.

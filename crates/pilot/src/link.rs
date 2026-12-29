@@ -13,7 +13,7 @@ use hyper_util::{rt::TokioIo, service::TowerToHyperService};
 use tokio::task::JoinHandle;
 use tokio_yamux::StreamHandle;
 
-use crate::{api::AppState, events, login::Login, oauth::NotSignedIn, sessions, store::Db, tools};
+use crate::{api::AppState, events, login::Login, oauth::NotSignedIn, sessions, tools};
 
 const RETRY_MIN: Duration = Duration::from_secs(1);
 const RETRY_MAX: Duration = Duration::from_secs(60);
@@ -291,8 +291,10 @@ async fn serve_request(stream: StreamHandle, router: Router) {
     }
 }
 
-async fn declaration(db: &Db) -> sqlx::Result<Declaration> {
+async fn declaration(state: &AppState) -> sqlx::Result<Declaration> {
+    let db = &state.db;
     Ok(Declaration {
+        stopped: state.activity.stopped(),
         connections: sqlx::query_scalar("SELECT name FROM connections ORDER BY name").fetch_all(db).await?,
         services: sqlx::query_scalar("SELECT name FROM services ORDER BY name").fetch_all(db).await?,
         apps: sqlx::query_scalar("SELECT name FROM services WHERE app_url IS NOT NULL ORDER BY name").fetch_all(db).await?,
@@ -314,7 +316,7 @@ async fn talk(state: &AppState, frames: &mut Frames, sleeps: bool, Said { say, s
     for again in state.sessions.again() {
         frames.send(&again).await?;
     }
-    let mut declared = declaration(&state.db).await?;
+    let mut declared = declaration(state).await?;
     frames.send(&Up::Declare(declared.clone())).await?;
     if sleeps {
         frames.send(&Up::Offered(tools::offers(state).await?)).await?;
@@ -324,6 +326,8 @@ async fn talk(state: &AppState, frames: &mut Frames, sleeps: bool, Said { say, s
     let mut batches = 0;
     // Only a sign-out asked for while this link runs is said on it.
     let mut leaving = state.signals.leaving.subscribe();
+    // The person's Stop, and their resume, are declared as they happen: the Hub shows the device as stopped.
+    let mut activity = state.activity.subscribe();
     loop {
         if in_flight.is_none() {
             let events = events::oldest(&state.db, BATCH).await?;
@@ -335,8 +339,16 @@ async fn talk(state: &AppState, frames: &mut Frames, sleeps: bool, Said { say, s
         }
         tokio::select! {
             Ok(()) = leaving.changed() => frames.send(&Up::SignedOut).await?,
+            Ok(()) = activity.changed() => {
+                // Calls starting and ending change it too; only the stop is declared.
+                if activity.borrow_and_update().stopped != declared.stopped {
+                    let now = declaration(state).await?;
+                    frames.send(&Up::Declare(now.clone())).await?;
+                    declared = now;
+                }
+            }
             () = state.signals.catalog.notified() => {
-                let now = declaration(&state.db).await?;
+                let now = declaration(state).await?;
                 if now != declared {
                     frames.send(&Up::Declare(now.clone())).await?;
                     declared = now;
