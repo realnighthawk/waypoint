@@ -98,12 +98,10 @@ impl Hub {
     }
 
     /// Which device a tool's name is on, and the name that device gave it (ADR 0008 decision 2): the name up to its first `__` is the device.
-    /// A client that allows no hyphen in a tool's name gives underscores for them; a device's name has none of its own, so they are read
-    /// back. None: no device of this tenant is named so.
+    /// None: no device of this tenant is named so.
     fn device_of(&self, name: &str) -> Option<(String, String)> {
         let (device, theirs) = name.split_once(TOOL_SEPARATOR)?;
-        let device = [device.to_owned(), device.replace('_', "-")].into_iter().find(|d| self.tower.devices.knows(d))?;
-        (!theirs.is_empty()).then(|| (device, theirs.to_owned()))
+        (self.tower.devices.knows(device) && !theirs.is_empty()).then(|| (device.to_owned(), theirs.to_owned()))
     }
 
     /// The tool that follows something as it changes (ADR 0006): start it, then wait for its next word inside the same session.
