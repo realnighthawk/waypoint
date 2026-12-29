@@ -538,14 +538,23 @@ async fn an_agent_uses_every_device_through_hub_mcp() {
     assert_eq!(names(agent.tools().await.unwrap()), ["follow", "pi__headers", "progress"]);
 }
 
-/// A client that allows no hyphen in a tool's name gives underscores for them, and the call still reaches the device.
+/// Agents see every tool's name with underscores for hyphens, the device's name too, and call it by that name alone.
 #[tokio::test]
-async fn a_tool_called_with_underscores_for_its_devices_hyphens_is_called() {
+async fn an_agent_sees_and_calls_tools_by_their_published_names() {
     let (_pilot, _tower, base, _engine, _link) = linked_broker_as("home-pi").await;
     let agent = Upstream::connect(&format!("{base}/hub/mcp"), HashMap::new()).await.unwrap();
-    assert!(agent.tools().await.unwrap().iter().any(|t| t.name == "home-pi__headers"));
-    let result = agent.call("home_pi__headers", None).await.unwrap();
-    assert_ne!(result.is_error, Some(true));
+    let names: Vec<String> = agent.tools().await.unwrap().into_iter().map(|t| t.name.to_string()).collect();
+    assert_eq!(names, ["follow", "home_pi__change", "home_pi__headers", "progress"]);
+    assert_ne!(agent.call("home_pi__headers", None).await.unwrap().is_error, Some(true));
+    let hyphened = agent.call("home-pi__headers", None).await.unwrap_err().to_string();
+    assert!(hyphened.contains("is not available"), "only the published name is a tool's: {hyphened}");
+    let progress = |device: &str| Some(json!({ "device": device, "seconds": 60 }).as_object().unwrap().clone());
+    assert_ne!(
+        agent.call("progress", progress("home_pi")).await.unwrap().is_error,
+        Some(true),
+        "progress names the device as its tools do"
+    );
+    assert!(agent.call("progress", progress("home-pi")).await.is_err());
 }
 
 /// A session lives as long as it was accepted for, not as long as a link (ADR 0007 decision 3): an ask offered again on a new link is the

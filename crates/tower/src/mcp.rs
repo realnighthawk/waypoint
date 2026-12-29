@@ -3,7 +3,7 @@
 //! declares, or says its tools changed: to a subscription on the 2026 protocol, to the session itself on older ones.
 
 use common::{
-    contract::{AGENT_HEADER, CALL_TOOL_PATH, CALLER_HEADER, OFFERED_TOOLS_PATH, OfferedTools, TOOL_SEPARATOR, ToolCall},
+    contract::{AGENT_HEADER, CALL_TOOL_PATH, CALLER_HEADER, OFFERED_TOOLS_PATH, OfferedTools, TOOL_SEPARATOR, ToolCall, published},
     link::{Down, FollowRequest},
 };
 use futures_util::future::join_all;
@@ -84,10 +84,11 @@ fn caller(context: &RequestContext<RoleServer>) -> HeaderMap {
 }
 
 impl Hub {
-    /// A device's tools as an agent sees them: those of the connections Tower routes to it, each saying which device it is on.
+    /// A device's tools as an agent sees them: those of the connections Tower routes to it, each saying which device it is on, by its
+    /// published name.
     fn on(&self, device: &str, tools: Vec<Tool>) -> Vec<Tool> {
         let named = |mut tool: Tool| {
-            tool.name = format!("{device}{TOOL_SEPARATOR}{}", tool.name).into();
+            tool.name = format!("{}{TOOL_SEPARATOR}{}", published(device), tool.name).into();
             if tool.name.len() > LONGEST_NAME {
                 // Listed whole: a shorter id for the device shortens its names (ADR 0008 decision 5).
                 tracing::warn!(device, tool = %tool.name, "a tool's name is longer than some agents take");
@@ -97,12 +98,11 @@ impl Hub {
         tools.into_iter().map(named).collect()
     }
 
-    /// Which device a tool's name is on, and the name that device gave it (ADR 0008 decision 2): the name up to its first `__` is the device.
-    /// A client that allows no hyphen in a tool's name gives underscores for them; a device's name has none of its own, so they are read
-    /// back. None: no device of this tenant is named so.
+    /// Which device a tool's name is on, and the name that device gave it (ADR 0008 decision 2): the name up to its first `__` is the device's
+    /// published name. None: no device of this tenant is named so.
     fn device_of(&self, name: &str) -> Option<(String, String)> {
         let (device, theirs) = name.split_once(TOOL_SEPARATOR)?;
-        let device = [device.to_owned(), device.replace('_', "-")].into_iter().find(|d| self.tower.devices.knows(d))?;
+        let device = self.tower.devices.named(device)?;
         (!theirs.is_empty()).then(|| (device, theirs.to_owned()))
     }
 
@@ -480,10 +480,13 @@ impl Hub {
         owner: &str,
         agent: Option<String>,
     ) -> Result<CallToolResponse, ErrorData> {
-        let device = arguments
+        let given = arguments
             .get("device")
             .and_then(|v| v.as_str())
             .ok_or_else(|| invalid("device is required when starting a progress session"))?;
+        // Named as its tools are: `abisheks_macbook_pro`.
+        let device = &self.tower.devices.named(given).ok_or_else(|| invalid(format!("{given} is not available right now")))?;
+        let device = device.as_str();
         let seconds = arguments
             .get("seconds")
             .and_then(|v| v.as_u64())

@@ -8,7 +8,7 @@ use axum::{
     extract::{Query, State},
     http::{HeaderMap, StatusCode},
 };
-use common::contract::{AGENT_HEADER, CALLER_HEADER, OfferedTools, TOOL_SEPARATOR, ToolCall, ToolName, ToolNameError};
+use common::contract::{AGENT_HEADER, CALLER_HEADER, OfferedTools, TOOL_SEPARATOR, ToolCall, ToolName, ToolNameError, published};
 use common::link::Offers;
 use rmcp::model::{CallToolResult, JsonObject, Tool};
 use serde::Deserialize;
@@ -111,7 +111,8 @@ async fn allowed(state: &AppState, agent: Option<&str>, asleep: bool) -> anyhow:
 }
 
 /// The names this device gives its tools, for agents reaching it through Tower (ADR 0008 decision 3): a tool keeps the name its service gave
-/// it, unless another of this device's tools would have the same name; then each of those is `<connection>__<tool>`. Made from every tool
+/// it, unless another of this device's tools would have the same name; then each of those is `<connection>__<tool>`. Each is published,
+/// its hyphens as underscores. Made from every tool
 /// the device has, offered now or not, so a tool's name does not change with what is switched on or reachable.
 pub struct Names {
     of: HashMap<(String, String), String>,
@@ -131,7 +132,8 @@ impl Names {
         loop {
             let mut given: HashMap<String, Vec<&(String, String)>> = HashMap::new();
             for tool in &tools {
-                let name = if qualified.contains(tool) { format!("{}{TOOL_SEPARATOR}{}", tool.0, tool.1) } else { tool.1.clone() };
+                let name =
+                    published(&if qualified.contains(tool) { format!("{}{TOOL_SEPARATOR}{}", tool.0, tool.1) } else { tool.1.clone() });
                 given.entry(name).or_default().push(tool);
             }
             let shared: Vec<(String, String)> = given
@@ -163,18 +165,8 @@ impl Names {
 
     /// Which tool a name is: one this device gave, or `<connection>__<tool>`, as its own endpoint names them and as an agent or Tower from
     /// before ADR 0008 does.
-    /// The tool of this name; else the one whose name differs only in giving underscores for hyphens, as a client that allows no hyphen
-    /// names it. Two such are neither.
     pub fn find(&self, name: &str) -> Result<ToolName, ToolNameError> {
-        if let Some(tool) = self.by.get(name) {
-            return Ok(tool.clone());
-        }
-        let plain = |s: &str| s.replace('-', "_");
-        let mut alike = self.by.iter().filter(|(theirs, _)| plain(theirs) == plain(name));
-        match (alike.next(), alike.next()) {
-            (Some((_, tool)), None) => Ok(tool.clone()),
-            _ => ToolName::parse(name),
-        }
+        self.by.get(name).cloned().map_or_else(|| ToolName::parse(name), Ok)
     }
 }
 
@@ -393,20 +385,6 @@ pub async fn switch(State(state): State<AppState>, Json(req): Json<Switch>) -> A
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_tool_named_with_underscores_for_its_hyphens_is_found_unless_two_are() {
-        let tool = |c: &str, t: &str| ToolName { connection: c.into(), tool: t.into() };
-        let by = HashMap::from([
-            ("get-weather".to_owned(), tool("weather", "get-weather")),
-            ("a-b".to_owned(), tool("x", "a-b")),
-            ("a_b".to_owned(), tool("y", "a_b")),
-        ]);
-        let names = Names { of: HashMap::new(), by };
-        assert_eq!(names.find("get_weather").unwrap(), tool("weather", "get-weather"));
-        assert_eq!(names.find("a_b").unwrap(), tool("y", "a_b"), "its own name first");
-        assert!(names.find("a_c").is_err());
-    }
-
     fn tool(name: &str, description: &str) -> Tool {
         serde_json::from_value(serde_json::json!({ "name": name, "description": description, "inputSchema": { "type": "object" } }))
             .unwrap()
@@ -464,6 +442,19 @@ mod tests {
         let given: HashSet<&str> = ["a", "b", "c"].iter().zip(["x", "x", "a__x"]).filter_map(|(c, t)| names.name(c, t)).collect();
         assert_eq!(given.len(), 3, "{given:?}");
         assert_eq!(names.name("c", "a__x"), Some("c__a__x"));
+    }
+
+    /// A tool's published name has its hyphens as underscores, the connection's too where it is given, and is taken back as published.
+    #[test]
+    fn a_device_publishes_its_tools_names_with_underscores() {
+        let tools = |all: &[(&str, &str)]| all.iter().map(|(c, t)| (c.to_string(), t.to_string())).collect::<Vec<_>>();
+        let names = Names::of_tools(tools(&[("weather", "get-weather"), ("home-server", "status"), ("garage-pi", "status")]));
+        assert_eq!(names.name("weather", "get-weather"), Some("get_weather"));
+        assert_eq!(names.name("home-server", "status"), Some("home_server__status"), "two share it: each with its connection");
+        let found = |name: &str| names.find(name).map(|t| (t.connection, t.tool)).ok();
+        assert_eq!(found("get_weather"), Some(("weather".into(), "get-weather".into())));
+        assert_eq!(found("garage_pi__status"), Some(("garage-pi".into(), "status".into())));
+        assert_eq!(found("get-weather"), None, "only as published");
     }
 
     /// Agents are told to list their tools again only when what they see changed: rereading the same tools is not a change.

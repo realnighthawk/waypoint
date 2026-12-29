@@ -41,7 +41,7 @@ An iPhone joins with an app too, **ios-pilot**, which for now you [build and sid
 Any Linux machine (a Raspberry Pi, a NUC, a NAS, a VPS, a cloud box) joins with **linux-pilot**: [`deploy/linux`](deploy/linux) has the steps, and each `pilot-*`
 release the binary. Not signed in, a device shows a code, and you add it in the Hub with that.
 
-Each device is named by its own name (a Mac's in System Settings, Sharing; a Linux machine's hostname), and its tools by it: `anas-macbook-air__list_events`.
+Each device is named by its own name (a Mac's in System Settings, Sharing; a Linux machine's hostname), and its tools by it, with underscores for hyphens: `anas_macbook_air__list_events`.
 An agent that wants to keep following something, or report its progress, asks the person on that device first, and each such session shows there
 until it ends.
 
