@@ -1,5 +1,5 @@
 #!/bin/sh
-# Makes Pilot for Linux as people install it: the binary for x86_64 and arm64, each packed with its service unit, settings and steps, in
+# Makes Pilot for Linux as people install it: the binary for x86_64, arm64 and armv7 (a 32-bit Raspberry Pi OS), each packed with its service unit, settings and steps, in
 # target/linux-release, with their checksums. Built with the repository's Dockerfile (its pilot-binary stage, which cross-compiles), by
 # docker or podman (CONTAINER=podman). Each binary is looked into: one of the other kind would pack without a word, and not start.
 #   deploy/linux/release.sh <version>
@@ -11,11 +11,11 @@ out=$PWD/target/linux-release
 rm -rf "$out"
 mkdir -p "$out"
 # platform, the name people know it by, and its ELF machine (the byte at offset 18).
-for triple in amd64:x86_64:3e arm64:arm64:b7; do
+for triple in amd64:x86_64:3e arm64:arm64:b7 arm/v7:armv7:28; do
     platform=${triple%%:*} rest=${triple#*:}
     arch=${rest%%:*} machine=${rest#*:}
     name=waypoint-pilot-$version-linux-$arch
-    image=localhost/waypoint-pilot-binary-$platform
+    image=localhost/waypoint-pilot-binary-$arch
     "$engine" build --platform "linux/$platform" --target pilot-binary -t "$image" .
     mkdir "$out/$name"
     container=$("$engine" create --platform "linux/$platform" "$image" /pilot)
