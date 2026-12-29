@@ -549,7 +549,11 @@ async fn an_agent_sees_and_calls_tools_by_their_published_names() {
     let hyphened = agent.call("home-pi__headers", None).await.unwrap_err().to_string();
     assert!(hyphened.contains("is not available"), "only the published name is a tool's: {hyphened}");
     let progress = |device: &str| Some(json!({ "device": device, "seconds": 60 }).as_object().unwrap().clone());
-    assert_ne!(agent.call("progress", progress("home_pi")).await.unwrap().is_error, Some(true), "progress names the device as its tools do");
+    assert_ne!(
+        agent.call("progress", progress("home_pi")).await.unwrap().is_error,
+        Some(true),
+        "progress names the device as its tools do"
+    );
     assert!(agent.call("progress", progress("home-pi")).await.is_err());
 }
 
