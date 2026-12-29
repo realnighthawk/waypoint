@@ -485,10 +485,14 @@ async fn an_engines_app_api_is_served_through_pilot() {
 
 /// A Pilot with `broker` connected to a fresh engine (an app too), linked as `pi` to a Tower serving at the returned address.
 async fn linked_broker() -> (Pilot, Tower, String, TestEngine, JoinHandle<()>) {
+    linked_broker_as("pi").await
+}
+
+async fn linked_broker_as(id: &str) -> (Pilot, Tower, String, TestEngine, JoinHandle<()>) {
     let pilot = Pilot::start().await;
     let at = free_port().await;
     let tower = start_tower(at).await;
-    let link = link(&pilot, "pi", at);
+    let link = link(&pilot, id, at);
     let (engine, url) = TestEngine::serve(true).await;
     let app = url.trim_end_matches("/mcp").to_owned() + "/app";
     let service = json!({ "display_name": "Broker", "url": url, "auth": { "kind": "none" }, "app_url": app, "caller_header": "x-user" });
@@ -532,6 +536,16 @@ async fn an_agent_uses_every_device_through_hub_mcp() {
     assert_eq!(switched.status(), 204);
     tokio::time::timeout(Duration::from_secs(5), agent.tools_changed()).await.expect("the agent hears the change");
     assert_eq!(names(agent.tools().await.unwrap()), ["follow", "pi__headers", "progress"]);
+}
+
+/// A client that allows no hyphen in a tool's name gives underscores for them, and the call still reaches the device.
+#[tokio::test]
+async fn a_tool_called_with_underscores_for_its_devices_hyphens_is_called() {
+    let (_pilot, _tower, base, _engine, _link) = linked_broker_as("home-pi").await;
+    let agent = Upstream::connect(&format!("{base}/hub/mcp"), HashMap::new()).await.unwrap();
+    assert!(agent.tools().await.unwrap().iter().any(|t| t.name == "home-pi__headers"));
+    let result = agent.call("home_pi__headers", None).await.unwrap();
+    assert_ne!(result.is_error, Some(true));
 }
 
 /// A session lives as long as it was accepted for, not as long as a link (ADR 0007 decision 3): an ask offered again on a new link is the

@@ -163,8 +163,18 @@ impl Names {
 
     /// Which tool a name is: one this device gave, or `<connection>__<tool>`, as its own endpoint names them and as an agent or Tower from
     /// before ADR 0008 does.
+    /// The tool of this name; else the one whose name differs only in giving underscores for hyphens, as a client that allows no hyphen
+    /// names it. Two such are neither.
     pub fn find(&self, name: &str) -> Result<ToolName, ToolNameError> {
-        self.by.get(name).cloned().map_or_else(|| ToolName::parse(name), Ok)
+        if let Some(tool) = self.by.get(name) {
+            return Ok(tool.clone());
+        }
+        let plain = |s: &str| s.replace('-', "_");
+        let mut alike = self.by.iter().filter(|(theirs, _)| plain(theirs) == plain(name));
+        match (alike.next(), alike.next()) {
+            (Some((_, tool)), None) => Ok(tool.clone()),
+            _ => ToolName::parse(name),
+        }
     }
 }
 
@@ -382,6 +392,20 @@ pub async fn switch(State(state): State<AppState>, Json(req): Json<Switch>) -> A
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tool_named_with_underscores_for_its_hyphens_is_found_unless_two_are() {
+        let tool = |c: &str, t: &str| ToolName { connection: c.into(), tool: t.into() };
+        let by = HashMap::from([
+            ("get-weather".to_owned(), tool("weather", "get-weather")),
+            ("a-b".to_owned(), tool("x", "a-b")),
+            ("a_b".to_owned(), tool("y", "a_b")),
+        ]);
+        let names = Names { of: HashMap::new(), by };
+        assert_eq!(names.find("get_weather").unwrap(), tool("weather", "get-weather"));
+        assert_eq!(names.find("a_b").unwrap(), tool("y", "a_b"), "its own name first");
+        assert!(names.find("a_c").is_err());
+    }
 
     fn tool(name: &str, description: &str) -> Tool {
         serde_json::from_value(serde_json::json!({ "name": name, "description": description, "inputSchema": { "type": "object" } }))
