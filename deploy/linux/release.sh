@@ -1,5 +1,5 @@
 #!/bin/sh
-# Makes Pilot for Linux as people install it: the binary for x86_64, arm64 and armv7 (a 32-bit Raspberry Pi OS), each packed with its service unit, settings and steps, in
+# Makes linux-pilot, Pilot for Linux, as people install it: the binary for x86_64, arm64 and armv7 (a 32-bit Raspberry Pi OS), each packed with its service unit, settings and steps, in
 # target/linux-release, with their checksums. Built with the repository's Dockerfile (its pilot-binary stage, which cross-compiles), by
 # docker or podman (CONTAINER=podman). Each binary is looked into: one of the other kind would pack without a word, and not start.
 #   deploy/linux/release.sh <version>
@@ -14,7 +14,7 @@ mkdir -p "$out"
 for triple in amd64:x86_64:3e arm64:arm64:b7 arm/v7:armv7:28; do
     platform=${triple%%:*} rest=${triple#*:}
     arch=${rest%%:*} machine=${rest#*:}
-    name=waypoint-pilot-$version-linux-$arch
+    name=linux-pilot-$version-$arch
     image=localhost/waypoint-pilot-binary-$arch
     "$engine" build --platform "linux/$platform" --target pilot-binary -t "$image" .
     mkdir "$out/$name"

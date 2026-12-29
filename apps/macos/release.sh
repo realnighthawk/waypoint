@@ -1,5 +1,6 @@
 #!/bin/sh
-# Makes the app as people install it: signed with Developer ID, notarized by Apple, in build/release/Waypoint.dmg.
+# Makes macos-pilot, the app as people install it: signed with Developer ID, notarized by Apple, in build/release/macos-pilot.dmg
+# and, under the name earlier releases had, Waypoint.dmg.
 # Signing uses the Apple account in Xcode (Settings > Accounts). Notarizing uses a login kept in this Mac's keychain, saved once with:
 #   xcrun notarytool store-credentials waypoint
 # (Not Xcode's own upload, which has the login already: in Xcode 26.6 it crashes sending the file.)
@@ -34,6 +35,8 @@ spctl --assess --type execute --verbose "$app"
 mkdir "$out/dmg"
 ditto "$app" "$out/dmg/Waypoint.app"
 ln -s /Applications "$out/dmg/Applications"
-hdiutil create -volname Waypoint -srcfolder "$out/dmg" -fs HFS+ -format UDZO -quiet "$out/Waypoint.dmg"
-# To publish it: gh release create mac-<version> "$out/Waypoint.dmg". The website links to this name in the latest release.
-echo "$out/Waypoint.dmg"
+hdiutil create -volname Waypoint -srcfolder "$out/dmg" -fs HFS+ -format UDZO -quiet "$out/macos-pilot.dmg"
+cp "$out/macos-pilot.dmg" "$out/Waypoint.dmg"
+# To publish it: gh release create mac-<version> --title "macos-pilot <version>" "$out/macos-pilot.dmg" "$out/Waypoint.dmg". The website
+# links to macos-pilot.dmg in the latest release; Waypoint.dmg keeps the links people saved working.
+echo "$out/macos-pilot.dmg"
